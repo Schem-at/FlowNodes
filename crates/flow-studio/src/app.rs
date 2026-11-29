@@ -25,13 +25,12 @@ use crate::code_editor::{
     analyze_flow_script, configure_flow_editor,
 };
 use crate::flow_doc::{
-    FlowDocument, FlowField, FlowType, InterfaceItem, InterfaceKind, NodeCategory, NodeTemplate,
-    add_bundle_field, create_node_from_template, extract_node_ports, flow_type_from_port_tag,
-    is_field_visible, merge_fields, next_port_type_tag, normalize_interface,
-    port_tag_for_flow_type, remove_bundle_field, remove_code_node_port, rename_section,
-    reorder_interface_item, reorder_section_member, set_code_node_port, set_node_data_type,
-    sync_code_node_ports_from_source, toggle_output_section_bundle, unmerge_section,
-    validate_field_name,
+    FlowDocument, FlowField, FlowType, InterfaceItem, NodeCategory, NodeTemplate, add_bundle_field,
+    create_node_from_template, extract_node_ports, flow_type_from_port_tag, is_field_visible,
+    merge_fields, next_port_type_tag, normalize_interface, port_tag_for_flow_type,
+    remove_bundle_field, remove_code_node_port, rename_section, reorder_section_member,
+    set_code_node_port, set_node_data_type, sync_code_node_ports_from_source,
+    toggle_output_section_bundle, unmerge_section, validate_field_name,
 };
 use crate::host::{InitialContext, SampleEntry, is_web};
 #[cfg(target_arch = "wasm32")]
@@ -54,9 +53,8 @@ use crate::viewers::panel::ViewerPanelView;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RightTab {
-    Inspector,
-    ToolForm,
-    Viewers,
+    Inspect,
+    Run,
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +105,7 @@ pub struct FlowStudioView {
     suppress_editor_sync: bool,
     // Studio UI state
     active_tab: RightTab,
+    run_inputs_collapsed: bool,
     sidebar_width: f32,
     sidebar_resizing: Option<(Pixels, f32)>,
     selected_output_key: Option<String>,
@@ -256,7 +255,7 @@ impl FlowStudioView {
                 GraphCanvasEvent::NodeDoubleClicked(_id) => {
                     this.add_menu = None;
                     this.examples_menu_open = false;
-                    this.active_tab = RightTab::Inspector;
+                    this.active_tab = RightTab::Inspect;
                     this.sync_inspector_from_selection(window, cx);
                     cx.notify();
                 }
@@ -273,7 +272,7 @@ impl FlowStudioView {
                 GraphCanvasEvent::NodeContextMenu { .. } => {
                     this.add_menu = None;
                     this.examples_menu_open = false;
-                    this.active_tab = RightTab::Inspector;
+                    this.active_tab = RightTab::Inspect;
                     this.sync_inspector_from_selection(window, cx);
                     cx.notify();
                 }
@@ -630,7 +629,8 @@ impl FlowStudioView {
             field_name_error: None,
             block_search_query: String::new(),
             suppress_editor_sync: false,
-            active_tab: RightTab::ToolForm,
+            active_tab: RightTab::Run,
+            run_inputs_collapsed: false,
             sidebar_width: 460.0,
             sidebar_resizing: None,
             selected_output_key: None,
@@ -1165,7 +1165,7 @@ impl FlowStudioView {
                 .select_only_node(NodeId::new(target_canvas_node));
             cx.notify();
         });
-        self.active_tab = RightTab::Inspector;
+        self.active_tab = RightTab::Inspect;
         self.sync_inspector_from_selection(window, cx);
         self.load_field_authoring_inputs(node_id, window, cx);
         cx.notify();
@@ -1345,7 +1345,7 @@ impl FlowStudioView {
             c.graph.selection.select_only_node(NodeId::new(new_id));
             cx.notify();
         });
-        self.active_tab = RightTab::Inspector;
+        self.active_tab = RightTab::Inspect;
         self.sync_inspector_from_selection(window, cx);
         cx.notify();
     }
@@ -1582,7 +1582,7 @@ impl FlowStudioView {
         let flow_snapshot = self.flow.clone();
         self.is_running = true;
         if switch_to_viewers {
-            self.active_tab = RightTab::Viewers;
+            self.active_tab = RightTab::Run;
         }
         self.status = format!("Running {}...", flow_snapshot.name);
         cx.notify();
@@ -2460,13 +2460,7 @@ impl FlowStudioView {
                             rgba(TEXT_PRIMARY)
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.canvas.update(cx, |c, cx| {
-                                c.graph.selection.select_only_node(NodeId::new(nid_sel.clone()));
-                                cx.notify();
-                            });
-                            this.active_tab = RightTab::Inspector;
-                            this.sync_inspector_from_selection(window, cx);
-                            cx.notify();
+                            this.focus_field_in_inspector(&nid_sel, window, cx);
                         }))
                         .child(if cur.is_empty() {
                             "(click to edit text)".to_owned()
@@ -2515,30 +2509,53 @@ impl FlowStudioView {
         let can_undo = self.canvas.read(cx).commands.can_undo();
         let can_redo = self.canvas.read(cx).commands.can_redo();
         let snap_on = self.canvas.read(cx).graph.snap_to_grid;
-        let selected_nodes: Vec<String> = self
-            .canvas
-            .read(cx)
-            .graph
-            .selection
-            .nodes
-            .iter()
-            .map(|id| id.as_str().to_owned())
-            .collect();
-        let selected_section = if selected_nodes.len() == 1
-            && self.projection.section_members.contains_key(&selected_nodes[0])
-        {
-            Some(selected_nodes[0].clone())
-        } else {
-            None
-        };
+        let pan_on = self.canvas.read(cx).pan_mode;
+        let selected_count = self.canvas.read(cx).graph.selection.nodes.len();
 
         let web_mode = is_web();
         let run_tool_id = self.flow_id.clone();
         let has_samples = !self.samples.is_empty();
         let examples_open = self.examples_menu_open;
 
+        type ClickCb = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>;
+        let seg_btn = |id: &'static str, label: &'static str, active: bool, on_click: ClickCb| {
+            div()
+                .id(id)
+                .px_2()
+                .py(px(3.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .whitespace_nowrap()
+                .bg(if active {
+                    rgba(BG_SURFACE_ACTIVE)
+                } else {
+                    rgba(0x00000000)
+                })
+                .hover(move |s| {
+                    if active {
+                        s.bg(rgba(BG_SURFACE_ACTIVE))
+                    } else {
+                        s.bg(rgba(BG_SURFACE_HOVER)).text_color(rgba(TEXT_PRIMARY))
+                    }
+                })
+                .active(|s| s.opacity(0.82))
+                .text_xs()
+                .font_weight(if active {
+                    gpui::FontWeight::MEDIUM
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    rgba(TEXT_PRIMARY)
+                } else {
+                    rgba(TEXT_MUTED)
+                })
+                .on_click(move |ev, win, app| on_click(ev, win, app))
+                .child(label)
+        };
+
         div()
-            .h(px(44.0))
+            .h(px(46.0))
             .w_full()
             .px_3()
             .bg(rgba(BG_PANEL))
@@ -2549,7 +2566,7 @@ impl FlowStudioView {
             .justify_between()
             .gap_2()
             .child(
-                // Left: back button (web), flow title, compact Examples dropdown trigger
+                // Left: back (web), flow title + dirty dot, compact Examples picker
                 div()
                     .flex()
                     .items_center()
@@ -2570,18 +2587,30 @@ impl FlowStudioView {
                     }))
                     .child(
                         div()
-                            .max_w(px(180.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_sm()
-                            .text_color(rgba(TEXT_PRIMARY))
-                            .truncate()
-                            .child(if self.dirty && web_mode {
-                                format!("{} •", self.flow.name)
-                            } else if web_mode && !self.flow.name.is_empty() {
-                                self.flow.name.clone()
-                            } else {
-                                "Flow Studio".to_owned()
-                            }),
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .max_w(px(185.0))
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_sm()
+                                    .text_color(rgba(TEXT_PRIMARY))
+                                    .truncate()
+                                    .child(if web_mode && !self.flow.name.is_empty() {
+                                        self.flow.name.clone()
+                                    } else {
+                                        "Flow Studio".to_owned()
+                                    }),
+                            )
+                            .children((self.dirty && web_mode).then(|| {
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(rgba(SEMANTIC_MODIFIED))
+                            })),
                     )
                     .children(has_samples.then(|| {
                         div()
@@ -2611,60 +2640,133 @@ impl FlowStudioView {
                     })),
             )
             .child(
-                // Center/right: editing controls (shrinkable) + pinned flush-right Run cluster
+                // Center: modern lean canvas tool bar (no Frame/Reroute/disabled clutter)
                 div()
                     .flex()
                     .items_center()
                     .justify_end()
-                    .gap_1p5()
+                    .gap_2()
                     .flex_1()
                     .min_w_0()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
                             .overflow_hidden()
                             .min_w_0()
-                            .child(toolbar_btn(
-                                "btn-add-node",
-                                "+ Node",
-                                true,
-                                self.add_menu.is_some(),
-                                cx.listener(|this, _, window, cx| {
-                                    if this.add_menu.is_some() {
-                                        this.add_menu = None;
-                                        cx.notify();
+                            .child(
+                                // Primary Add Node pill
+                                div()
+                                    .id("btn-add-node")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .bg(if self.add_menu.is_some() {
+                                        rgba(ACCENT_INVERT_BG)
                                     } else {
-                                        let vp = this.canvas.read(cx).viewport;
-                                        let world_pos = vp.screen_to_world(Vec2::new(360.0, 220.0));
-                                        this.open_add_node_menu(
-                                            Vec2::new(24.0, 56.0),
-                                            world_pos,
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                }),
-                            ))
-                            .child(toolbar_btn(
-                                "btn-undo",
-                                "Undo",
-                                can_undo,
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.canvas.update(cx, |c, cx| c.undo(cx));
-                                }),
-                            ))
-                            .child(toolbar_btn(
-                                "btn-redo",
-                                "Redo",
-                                can_redo,
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.canvas.update(cx, |c, cx| c.redo(cx));
-                                }),
-                            ))
+                                        rgba(BG_SURFACE)
+                                    })
+                                    .hover(|s| {
+                                        s.bg(rgba(BG_SURFACE_HOVER))
+                                            .border_color(rgba(BORDER_STRONG))
+                                            .text_color(rgba(TEXT_PRIMARY))
+                                    })
+                                    .active(|s| s.opacity(0.82))
+                                    .border_color(if self.add_menu.is_some() {
+                                        rgba(ACCENT_INVERT_BG)
+                                    } else {
+                                        rgba(BORDER_CONTROL)
+                                    })
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if self.add_menu.is_some() {
+                                        rgba(ACCENT_INVERT_TEXT)
+                                    } else {
+                                        rgba(TEXT_PRIMARY)
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if this.add_menu.is_some() {
+                                            this.add_menu = None;
+                                            cx.notify();
+                                        } else {
+                                            let vp = this.canvas.read(cx).viewport;
+                                            let world_pos =
+                                                vp.screen_to_world(Vec2::new(360.0, 220.0));
+                                            this.open_add_node_menu(
+                                                Vec2::new(24.0, 56.0),
+                                                world_pos,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                                    .child("+ Node"),
+                            )
+                            .child(
+                                // Segmented Select / Hand pointer switcher (V / H)
+                                div()
+                                    .flex_shrink_0()
+                                    .p(px(2.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgba(BG_INSET))
+                                    .border_1()
+                                    .border_color(rgba(BORDER_SUBTLE))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .child(seg_btn(
+                                        "tool-select",
+                                        "Select",
+                                        !pan_on,
+                                        Box::new(cx.listener(|this, _, _, cx| {
+                                            this.canvas.update(cx, |c, cx| c.set_pan_mode(false, cx));
+                                            cx.notify();
+                                        })),
+                                    ))
+                                    .child(seg_btn(
+                                        "tool-hand",
+                                        "Hand",
+                                        pan_on,
+                                        Box::new(cx.listener(|this, _, _, cx| {
+                                            this.canvas.update(cx, |c, cx| c.set_pan_mode(true, cx));
+                                            cx.notify();
+                                        })),
+                                    )),
+                            )
+                            .child(
+                                // Segmented Undo / Redo group
+                                div()
+                                    .flex_shrink_0()
+                                    .p(px(2.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgba(BG_INSET))
+                                    .border_1()
+                                    .border_color(rgba(BORDER_SUBTLE))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .child(toolbar_seg_action(
+                                        "btn-undo",
+                                        "Undo",
+                                        can_undo,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.canvas.update(cx, |c, cx| c.undo(cx));
+                                        }),
+                                    ))
+                                    .child(toolbar_seg_action(
+                                        "btn-redo",
+                                        "Redo",
+                                        can_redo,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.canvas.update(cx, |c, cx| c.redo(cx));
+                                        }),
+                                    )),
+                            )
                             .child(toolbar_btn(
                                 "btn-fit",
                                 "Fit",
@@ -2677,55 +2779,62 @@ impl FlowStudioView {
                                     });
                                 }),
                             ))
-                            .child(toolbar_btn(
-                                "btn-snap",
-                                if snap_on { "Snap: ON" } else { "Snap" },
-                                true,
-                                snap_on,
-                                cx.listener(|this, _, _, cx| {
-                                    this.canvas.update(cx, |c, cx| c.toggle_snap_to_grid(cx));
-                                }),
-                            ))
-                            .child(toolbar_btn(
-                                "btn-frame",
-                                "+Frame",
-                                true,
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.canvas
-                                        .update(cx, |c, cx| c.add_frame_around_selection("Stage", cx));
-                                }),
-                            ))
-                            .child(toolbar_btn(
-                                "btn-reroute",
-                                "+Reroute",
-                                true,
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.canvas.update(cx, |c, cx| c.add_reroute_at_center(cx));
-                                }),
-                            ))
-                            .child(toolbar_btn(
-                                "btn-merge",
-                                "Merge",
-                                selected_nodes.len() >= 2,
-                                false,
-                                cx.listener(|this, _, _, cx| this.merge_selected_nodes(cx)),
-                            ))
-                            .child({
-                                let sec = selected_section.clone();
+                            .child(
+                                div()
+                                    .id("btn-snap")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .bg(if snap_on {
+                                        rgba(BG_SURFACE_ACTIVE)
+                                    } else {
+                                        rgba(BG_SURFACE)
+                                    })
+                                    .hover(|s| {
+                                        s.bg(rgba(BG_SURFACE_HOVER))
+                                            .border_color(rgba(BORDER_STRONG))
+                                            .text_color(rgba(TEXT_PRIMARY))
+                                    })
+                                    .active(|s| s.opacity(0.82))
+                                    .border_color(if snap_on {
+                                        rgba(BORDER_ACTIVE)
+                                    } else {
+                                        rgba(BORDER_CONTROL)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .text_color(if snap_on {
+                                        rgba(TEXT_PRIMARY)
+                                    } else {
+                                        rgba(TEXT_SECONDARY)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.canvas.update(cx, |c, cx| c.toggle_snap_to_grid(cx));
+                                    }))
+                                    .children(snap_on.then(|| {
+                                        div()
+                                            .w(px(5.5))
+                                            .h(px(5.5))
+                                            .rounded_full()
+                                            .bg(rgba(SEMANTIC_OK))
+                                    }))
+                                    .child("Snap"),
+                            )
+                            .children((selected_count >= 2).then(|| {
                                 toolbar_btn(
-                                    "btn-unmerge",
-                                    "Unmerge",
-                                    sec.is_some(),
-                                    false,
-                                    cx.listener(move |this, _, _, cx| {
-                                        if let Some(id) = &sec {
-                                            this.unmerge_section_by_id(id, cx);
-                                        }
-                                    }),
+                                    "btn-merge",
+                                    "Merge Section",
+                                    true,
+                                    true,
+                                    cx.listener(|this, _, _, cx| this.merge_selected_nodes(cx)),
                                 )
-                            })
+                            }))
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -2788,11 +2897,11 @@ impl FlowStudioView {
                             })),
                     )
                     .child(
-                        // Pinned flush-right run cluster: never shrinks or clips at 1280-1500px
+                        // Pinned flush-right run cluster: never shrinks or clips
                         div()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
                             .flex_shrink_0()
                             .child(
                                 div()
@@ -2806,9 +2915,9 @@ impl FlowStudioView {
                                     .id("btn-autorun")
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .px_2()
+                                    .px_2p5()
                                     .py_1()
-                                    .rounded(px(4.0))
+                                    .rounded(px(6.0))
                                     .cursor_pointer()
                                     .border_1()
                                     .bg(if self.auto_run {
@@ -2816,7 +2925,11 @@ impl FlowStudioView {
                                     } else {
                                         rgba(BG_SURFACE)
                                     })
-                                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                    .hover(|s| {
+                                        s.bg(rgba(BG_SURFACE_HOVER))
+                                            .border_color(rgba(BORDER_STRONG))
+                                    })
+                                    .active(|s| s.opacity(0.82))
                                     .border_color(if self.auto_run {
                                         rgba(BORDER_ACTIVE)
                                     } else {
@@ -2865,7 +2978,7 @@ impl FlowStudioView {
                                     .whitespace_nowrap()
                                     .px_3()
                                     .py_1()
-                                    .rounded(px(4.0))
+                                    .rounded(px(6.0))
                                     .cursor_pointer()
                                     .border_1()
                                     .bg(if self.is_running {
@@ -2880,6 +2993,7 @@ impl FlowStudioView {
                                             s.bg(rgba(SEMANTIC_RUN_HOVER))
                                         }
                                     })
+                                    .active(|s| s.opacity(0.85))
                                     .border_color(if self.is_running {
                                         rgba(SEMANTIC_WARN)
                                     } else {
@@ -2896,13 +3010,17 @@ impl FlowStudioView {
                                         rgba(SEMANTIC_RUN_TEXT)
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| this.run_current_flow(cx)))
-                                    .children(self.is_running.then(|| {
+                                    .child(
                                         div()
                                             .w(px(6.0))
                                             .h(px(6.0))
                                             .rounded_full()
-                                            .bg(rgba(SEMANTIC_WARN))
-                                    }))
+                                            .bg(if self.is_running {
+                                                rgba(SEMANTIC_WARN)
+                                            } else {
+                                                rgba(SEMANTIC_RUN_TEXT)
+                                            }),
+                                    )
                                     .child(if self.is_running {
                                         "Running..."
                                     } else {
@@ -3464,39 +3582,177 @@ impl FlowStudioView {
             let desc = self
                 .flow
                 .description()
-                .unwrap_or("Select any node or section card on the canvas to inspect or edit it.")
+                .unwrap_or("Click any node, section, or output below (or on the canvas) to focus and edit it.")
                 .to_owned();
+
+            let build_focus_chip = |id_prefix: &'static str,
+                                    node_id: String,
+                                    label: String,
+                                    accent: u32,
+                                    sub: String| {
+                let target_id = node_id.clone();
+                div()
+                    .id(SharedString::from(format!("ov-{id_prefix}-{node_id}")))
+                    .px_2()
+                    .py_1()
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .bg(rgba(BG_SURFACE))
+                    .hover(|s| {
+                        s.bg(rgba(BG_SURFACE_HOVER))
+                            .border_color(rgba(BORDER_STRONG))
+                    })
+                    .active(|s| s.opacity(0.82))
+                    .border_1()
+                    .border_color(rgba(BORDER_SUBTLE))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus_field_in_inspector(&target_id, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(rgba(accent)),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgba(TEXT_PRIMARY))
+                                    .truncate()
+                                    .child(label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_color(rgba(TEXT_MUTED))
+                            .child(sub),
+                    )
+            };
+
+            let input_chips: Vec<_> = self
+                .flow
+                .nodes
+                .iter()
+                .filter(|n| n.is_field_node())
+                .map(|n| {
+                    let sub = n
+                        .field()
+                        .map(|f| f.field_type.display_name())
+                        .unwrap_or_else(|| "input".to_owned());
+                    build_focus_chip("in", n.id.clone(), n.label(), PIGMENT_NUMBER, sub)
+                })
+                .collect();
+
+            let code_chips: Vec<_> = self
+                .flow
+                .nodes
+                .iter()
+                .filter(|n| n.node_type == "code")
+                .map(|n| {
+                    let p = extract_node_ports(n);
+                    build_focus_chip(
+                        "code",
+                        n.id.clone(),
+                        n.label(),
+                        PIGMENT_SCHEMATIC,
+                        format!("{}→{}", p.inputs.len(), p.outputs.len()),
+                    )
+                })
+                .collect();
+
+            let output_chips: Vec<_> = self
+                .flow
+                .nodes
+                .iter()
+                .filter(|n| matches!(n.node_type.as_str(), "output" | "preview" | "export"))
+                .map(|n| {
+                    let sub = self
+                        .last_run
+                        .as_ref()
+                        .and_then(|r| r.node_viewers.get(&n.id))
+                        .map(|v| v.kind_label().to_owned())
+                        .unwrap_or_else(|| n.node_type.clone());
+                    build_focus_chip("out", n.id.clone(), n.label(), PIGMENT_STRING, sub)
+                })
+                .collect();
+
             return div()
+                .id("inspector-overview-scroll")
                 .flex_1()
                 .p_3()
                 .flex()
                 .flex_col()
                 .gap_3()
+                .overflow_y_scroll()
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgba(TEXT_PRIMARY))
-                        .child(self.flow.name.clone()),
-                )
-                .child(div().text_xs().text_color(rgba(TEXT_SECONDARY)).child(desc))
-                .child(
-                    div()
-                        .p_2()
-                        .rounded(px(6.0))
-                        .bg(rgba(BG_INSET))
-                        .border_1()
-                        .border_color(rgba(BORDER_SUBTLE))
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .text_xs()
-                        .text_color(rgba(TEXT_SECONDARY))
-                        .child(format!("Format: {}", self.flow.format))
-                        .child(format!("Nodes: {}", self.flow.nodes.len()))
-                        .child(format!("Edges: {}", self.flow.edges.len()))
-                        .child("Right-click the canvas to insert new nodes, or switch to Tool Form to tweak inputs live."),
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgba(TEXT_PRIMARY))
+                                .child(self.flow.name.clone()),
+                        )
+                        .child(div().text_xs().text_color(rgba(TEXT_SECONDARY)).child(desc)),
                 )
+                .children((!input_chips.is_empty()).then(|| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgba(TEXT_MUTED))
+                                .child(format!("INPUTS ({})", input_chips.len())),
+                        )
+                        .children(input_chips)
+                }))
+                .children((!code_chips.is_empty()).then(|| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgba(TEXT_MUTED))
+                                .child(format!("SCRIPTS ({})", code_chips.len())),
+                        )
+                        .children(code_chips)
+                }))
+                .children((!output_chips.is_empty()).then(|| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgba(TEXT_MUTED))
+                                .child(format!("OUTPUTS ({})", output_chips.len())),
+                        )
+                        .children(output_chips)
+                }))
                 .into_any_element();
         }
 
@@ -4512,9 +4768,32 @@ impl FlowStudioView {
                         .bg(rgba(BG_INSET))
                         .border_1()
                         .border_color(rgba(BORDER_SUBTLE))
-                        .text_xs()
-                        .text_color(rgba(TEXT_MUTED))
-                        .child("Click \"Run Flow\" to decode and inspect live schematics, images, heightmaps, and data for this node."),
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(TEXT_MUTED))
+                                .child("Run the flow to preview this output live (3D schematic, image, heightmap, table, or JSON)."),
+                        )
+                        .child(
+                            div()
+                                .id("insp-output-run-btn")
+                                .self_start()
+                                .px_3()
+                                .py_1()
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .bg(rgba(SEMANTIC_RUN_BG))
+                                .hover(|s| s.bg(rgba(SEMANTIC_RUN_HOVER)))
+                                .active(|s| s.opacity(0.85))
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgba(SEMANTIC_RUN_TEXT))
+                                .on_click(cx.listener(|this, _, _, cx| this.run_current_flow(cx)))
+                                .child(if self.is_running { "Running..." } else { "Run Flow" }),
+                        ),
                 );
             }
         } else if node.is_field_node()
@@ -4772,10 +5051,12 @@ impl FlowStudioView {
         panel.into_any_element()
     }
 
-    fn render_tool_form_tab(&self, cx: &Context<Self>) -> gpui::AnyElement {
+    fn render_run_tab(&self, cx: &Context<Self>) -> gpui::AnyElement {
         let iface = self.flow.normalized_interface();
         let eff_vals = self.flow.effective_input_values();
+        let inputs_collapsed = self.run_inputs_collapsed;
 
+        // 1. Grouped INPUTS (live tool interface)
         let input_els: Vec<_> = iface
             .inputs
             .iter()
@@ -4794,16 +5075,13 @@ impl FlowStudioView {
                             node.effective_value(),
                             node.is_overridden(),
                             node.input_file_path(),
-                            "form",
+                            "run",
                             cx,
                         )
                         .into_any_element(),
                     )
                 }
                 InterfaceItem::Section { section } => {
-                    let emit_on = section.emit_object == Some(true);
-                    let sid_emit = section.id.clone();
-                    let sid_unmerge = section.id.clone();
                     let member_els: Vec<_> = section
                         .items
                         .iter()
@@ -4819,7 +5097,7 @@ impl FlowStudioView {
                                 node.effective_value(),
                                 node.is_overridden(),
                                 node.input_file_path(),
-                                "form",
+                                "run",
                                 cx,
                             ))
                         })
@@ -4829,6 +5107,7 @@ impl FlowStudioView {
                         return None;
                     }
 
+                    let sec_id = section.id.clone();
                     Some(
                         div()
                             .p_2()
@@ -4853,114 +5132,29 @@ impl FlowStudioView {
                                     )
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .id(SharedString::from(format!("tf-up-{idx}")))
-                                                    .px_1p5()
-                                                    .rounded(px(3.0))
-                                                    .cursor_pointer()
-                                                    .bg(rgba(BG_SURFACE))
-                                                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
-                                                    .border_1()
-                                                    .border_color(rgba(BORDER_CONTROL))
-                                                    .text_xs()
-                                                    .text_color(rgba(TEXT_SECONDARY))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if reorder_interface_item(
-                                                            &mut this.flow,
-                                                            InterfaceKind::Inputs,
-                                                            idx,
-                                                            -1,
-                                                        ) {
-                                                            this.reproject_canvas(false, cx);
-                                                        }
-                                                    }))
-                                                    .child("↑"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(SharedString::from(format!("tf-dn-{idx}")))
-                                                    .px_1p5()
-                                                    .rounded(px(3.0))
-                                                    .cursor_pointer()
-                                                    .bg(rgba(BG_SURFACE))
-                                                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
-                                                    .border_1()
-                                                    .border_color(rgba(BORDER_CONTROL))
-                                                    .text_xs()
-                                                    .text_color(rgba(TEXT_SECONDARY))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if reorder_interface_item(
-                                                            &mut this.flow,
-                                                            InterfaceKind::Inputs,
-                                                            idx,
-                                                            1,
-                                                        ) {
-                                                            this.reproject_canvas(false, cx);
-                                                        }
-                                                    }))
-                                                    .child("↓"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "tf-emit-{}",
-                                                        section.id
-                                                    )))
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded(px(3.0))
-                                                    .cursor_pointer()
-                                                    .border_1()
-                                                    .bg(if emit_on {
-                                                        rgba(BG_SURFACE_ACTIVE)
-                                                    } else {
-                                                        rgba(BG_SURFACE)
-                                                    })
-                                                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
-                                                    .border_color(if emit_on {
-                                                        rgba(BORDER_ACTIVE)
-                                                    } else {
-                                                        rgba(BORDER_CONTROL)
-                                                    })
-                                                    .text_xs()
-                                                    .text_color(if emit_on {
-                                                        rgba(TEXT_PRIMARY)
-                                                    } else {
-                                                        rgba(TEXT_SECONDARY)
-                                                    })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.toggle_section_emit_object(
-                                                            &sid_emit, cx,
-                                                        );
-                                                    }))
-                                                    .child("{ }"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "tf-unm-{}",
-                                                        section.id
-                                                    )))
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded(px(3.0))
-                                                    .cursor_pointer()
-                                                    .bg(rgba(SEMANTIC_ERR_BG))
-                                                    .border_1()
-                                                    .border_color(rgba(SEMANTIC_ERR_BORDER))
-                                                    .text_xs()
-                                                    .text_color(rgba(SEMANTIC_ERR_TEXT))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.unmerge_section_by_id(
-                                                            &sid_unmerge, cx,
-                                                        );
-                                                    }))
-                                                    .child("Unmerge"),
-                                            ),
+                                            .id(SharedString::from(format!("run-sec-insp-{idx}")))
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded(px(3.0))
+                                            .cursor_pointer()
+                                            .bg(rgba(BG_SURFACE))
+                                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                            .border_1()
+                                            .border_color(rgba(BORDER_CONTROL))
+                                            .text_xs()
+                                            .text_color(rgba(TEXT_SECONDARY))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.canvas.update(cx, |c, cx| {
+                                                    c.graph
+                                                        .selection
+                                                        .select_only_node(NodeId::new(sec_id.clone()));
+                                                    cx.notify();
+                                                });
+                                                this.active_tab = RightTab::Inspect;
+                                                this.sync_inspector_from_selection(window, cx);
+                                                cx.notify();
+                                            }))
+                                            .child("Edit Group"),
                                     ),
                             )
                             .children(member_els)
@@ -4970,51 +5164,252 @@ impl FlowStudioView {
             })
             .collect();
 
-        let output_els: Vec<_> = iface
-            .outputs
-            .iter()
-            .map(|item| match item {
-                InterfaceItem::Field(r) => {
-                    let lbl = self
-                        .flow
-                        .find_node(&r.field)
-                        .map(|n| n.label())
-                        .unwrap_or_else(|| r.field.clone());
-                    let summary = self
-                        .last_run
-                        .as_ref()
-                        .and_then(|run| run.node_viewers.get(&r.field))
-                        .map(|v| format!(" — {}", v.short_summary()))
-                        .unwrap_or_default();
+        let total_inputs = self.flow.nodes.iter().filter(|n| n.is_field_node()).count();
+
+        let mut container = div()
+            .id("run-tab-scroll")
+            .flex_1()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .overflow_y_scroll();
+
+        if let Some(res) = &self.last_run {
+            let stats_banner = if let Some(stats) = &res.stats {
+                format!(
+                    "{} nodes • {:.1}ms run • {:.1}ms total",
+                    stats.node_count, stats.run_ms, stats.total_ms
+                )
+            } else {
+                format!("Runner: {}", res.runner_label)
+            };
+
+            container = container
+                .child(
                     div()
-                        .p_2()
+                        .px_2p5()
+                        .py_1p5()
                         .rounded(px(6.0))
-                        .bg(rgba(BG_SURFACE))
+                        .bg(if res.success {
+                            rgba(SEMANTIC_OK_BG)
+                        } else {
+                            rgba(SEMANTIC_ERR_BG)
+                        })
                         .border_1()
-                        .border_color(rgba(BORDER_SUBTLE))
+                        .border_color(if self.is_running {
+                            rgba(SEMANTIC_WARN)
+                        } else if res.success {
+                            rgba(SEMANTIC_OK_BORDER)
+                        } else {
+                            rgba(SEMANTIC_ERR_BORDER)
+                        })
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .justify_between()
+                        .gap_2()
                         .text_xs()
+                        .text_color(rgba(TEXT_PRIMARY))
                         .child(
                             div()
-                                .w(px(6.0))
-                                .h(px(6.0))
-                                .rounded_full()
-                                .bg(rgba(SEMANTIC_OK)),
+                                .font_family(FONT_MONO)
+                                .truncate()
+                                .child(stats_banner),
                         )
-                        .child(
+                        .children(self.is_running.then(|| {
                             div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(3.0))
+                                .bg(rgba(BG_SURFACE_ACTIVE))
+                                .border_1()
+                                .border_color(rgba(SEMANTIC_WARN))
+                                .text_xs()
                                 .text_color(rgba(TEXT_PRIMARY))
-                                .child(format!("{lbl}{summary}")),
-                        )
-                }
-                InterfaceItem::Section { section } => {
-                    let bundle_on = section.bundle.as_deref() == Some("zip");
-                    let sid_b = section.id.clone();
+                                .child("Updating...")
+                        })),
+                )
+                .children(res.error.as_ref().map(|err| {
                     div()
                         .p_2()
                         .rounded(px(6.0))
+                        .bg(rgba(SEMANTIC_ERR_BG))
+                        .border_1()
+                        .border_color(rgba(SEMANTIC_ERR_BORDER))
+                        .text_xs()
+                        .text_color(rgba(SEMANTIC_ERR_TEXT))
+                        .child(err.clone())
+                }));
+        }
+
+        // Inputs section (collapsible so the 3D viewer / outputs can expand freely)
+        if !input_els.is_empty() {
+            container = container.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("run-toggle-inputs")
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .py_0p5()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.run_inputs_collapsed = !this.run_inputs_collapsed;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgba(TEXT_MUTED))
+                                    .child(if inputs_collapsed { "›" } else { "↓" })
+                                    .child(format!("INPUTS ({total_inputs})")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgba(TEXT_DISABLED))
+                                    .child(if inputs_collapsed { "Show" } else { "Hide" }),
+                            ),
+                    )
+                    .when(!inputs_collapsed, |el| {
+                        el.child(div().flex().flex_col().gap_2().children(input_els))
+                    }),
+            );
+        }
+
+        // 2. Grouped OUTPUTS (live viewer + output pills, or declared outputs pre-run)
+        if let Some(res) = &self.last_run {
+            let output_pills: Vec<_> = res
+                .output_viewers
+                .iter()
+                .map(|(key, data)| {
+                    let is_sel = self.selected_output_key.as_deref() == Some(key.as_str());
+                    let k_clone = key.clone();
+                    let d_clone = data.clone();
+                    div()
+                        .id(SharedString::from(format!("out-pill-{key}")))
+                        .px_2()
+                        .py_1()
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .border_1()
+                        .bg(if is_sel {
+                            rgba(ACCENT_INVERT_BG)
+                        } else {
+                            rgba(BG_SURFACE)
+                        })
+                        .hover(|s| {
+                            if is_sel {
+                                s.bg(rgba(ACCENT_INVERT_BG))
+                            } else {
+                                s.bg(rgba(BG_SURFACE_HOVER))
+                            }
+                        })
+                        .active(|s| s.opacity(0.82))
+                        .border_color(if is_sel {
+                            rgba(ACCENT_INVERT_BG)
+                        } else {
+                            rgba(BORDER_CONTROL)
+                        })
+                        .text_xs()
+                        .font_weight(if is_sel {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if is_sel {
+                            rgba(ACCENT_INVERT_TEXT)
+                        } else {
+                            rgba(TEXT_SECONDARY)
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_output_key = Some(k_clone.clone());
+                            this.viewer_panel.update(cx, |vp, cx| {
+                                vp.set_data(k_clone.clone(), Some(d_clone.clone()), cx);
+                            });
+                            cx.notify();
+                        }))
+                        .child(format!("{key} ({})", data.kind_label()))
+                })
+                .collect();
+
+            container = container
+                .child(
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(rgba(BORDER_SUBTLE))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgba(TEXT_MUTED))
+                                .child(format!("OUTPUTS ({})", res.output_viewers.len())),
+                        )
+                        .child(div().flex().flex_wrap().gap_1().children(output_pills))
+                        .child(div().flex_1().child(self.viewer_panel.clone())),
+                )
+                .children((!res.logs.is_empty()).then(|| {
+                    div()
+                        .p_2()
+                        .rounded(px(6.0))
+                        .bg(rgba(BG_INSET))
+                        .border_1()
+                        .border_color(rgba(BORDER_SUBTLE))
+                        .font_family(FONT_MONO)
+                        .text_xs()
+                        .text_color(rgba(TEXT_SECONDARY))
+                        .child(res.logs.join("\n"))
+                }));
+        } else {
+            let output_nodes: Vec<_> = iface
+                .outputs
+                .iter()
+                .map(|item| match item {
+                    InterfaceItem::Field(r) => {
+                        let lbl = self
+                            .flow
+                            .find_node(&r.field)
+                            .map(|n| n.label())
+                            .unwrap_or_else(|| r.field.clone());
+                        let target_id = r.field.clone();
+                        div()
+                            .id(SharedString::from(format!("run-out-pre-{}", r.field)))
+                            .p_2()
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .bg(rgba(BG_SURFACE))
+                            .hover(|s| {
+                                s.bg(rgba(BG_SURFACE_HOVER))
+                                    .border_color(rgba(BORDER_STRONG))
+                            })
+                            .border_1()
+                            .border_color(rgba(BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.focus_field_in_inspector(&target_id, window, cx);
+                            }))
+                            .child(div().text_color(rgba(TEXT_PRIMARY)).child(lbl))
+                            .child(div().text_color(rgba(TEXT_MUTED)).child("Inspect ›"))
+                    }
+                    InterfaceItem::Section { section } => div()
+                        .id(SharedString::from(format!("run-out-sec-{}", section.id)))
+                        .p_2()
+                        .rounded(px(5.0))
                         .bg(rgba(BG_SURFACE))
                         .border_1()
                         .border_color(rgba(BORDER_SUBTLE))
@@ -5027,207 +5422,72 @@ impl FlowStudioView {
                                 .text_color(rgba(TEXT_PRIMARY))
                                 .child(format!("{} ({} outputs)", section.label, section.items.len())),
                         )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("tf-zip-{}", section.id)))
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(px(3.0))
-                                .cursor_pointer()
-                                .border_1()
-                                .bg(if bundle_on { rgba(BG_SURFACE_ACTIVE) } else { rgba(BG_SURFACE) })
-                                .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
-                                .border_color(if bundle_on { rgba(BORDER_ACTIVE) } else { rgba(BORDER_CONTROL) })
-                                .text_color(if bundle_on { rgba(TEXT_PRIMARY) } else { rgba(TEXT_SECONDARY) })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    toggle_output_section_bundle(&mut this.flow, &sid_b);
-                                    this.reproject_canvas(false, cx);
-                                    cx.notify();
-                                }))
-                                .child(if bundle_on { "zip: ON" } else { "zip" }),
-                        )
-                }
-            })
-            .collect();
-
-        div()
-            .id("tool-form-scroll")
-            .flex_1()
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .overflow_y_scroll()
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgba(TEXT_MUTED))
-                    .child("TOOL INPUTS (LIVE INTERFACE)"),
-            )
-            .child(div().flex().flex_col().gap_2().children(input_els))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgba(TEXT_MUTED))
-                    .child("OUTPUTS"),
-            )
-            .child(div().flex().flex_col().gap_1().children(output_els))
-            .into_any_element()
-    }
-
-    fn render_viewers_tab(&self, cx: &Context<Self>) -> gpui::AnyElement {
-        let Some(res) = &self.last_run else {
-            return div()
-                .flex_1()
-                .p_3()
-                .text_xs()
-                .text_color(if self.is_running {
-                    rgba(SEMANTIC_WARN)
-                } else {
-                    rgba(TEXT_MUTED)
+                        .child(div().text_color(rgba(TEXT_MUTED)).child("section")),
                 })
-                .child(if self.is_running {
-                    "Executing flow via @flow/runtime (--out-dir --trace --json)..."
-                } else {
-                    "Click \"Run Flow\" (or enable Auto-run) to execute the graph and inspect live 3D schematics, images, heightmaps, tables, and JSON outputs."
-                })
-                .into_any_element();
-        };
+                .collect();
 
-        let stats_banner = if let Some(stats) = &res.stats {
-            format!(
-                "Nodes: {} • Compile: {:.1}ms • Run: {:.1}ms • Total: {:.1}ms • #{}",
-                stats.node_count, stats.compile_ms, stats.run_ms, stats.total_ms, stats.hash
-            )
-        } else {
-            format!("Runner: {}", res.runner_label)
-        };
-
-        let output_pills: Vec<_> = res
-            .output_viewers
-            .iter()
-            .map(|(key, data)| {
-                let is_sel = self.selected_output_key.as_deref() == Some(key.as_str());
-                let k_clone = key.clone();
-                let d_clone = data.clone();
+            container = container.child(
                 div()
-                    .id(SharedString::from(format!("out-pill-{key}")))
-                    .px_2()
-                    .py_1()
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .border_1()
-                    .bg(if is_sel {
-                        rgba(ACCENT_INVERT_BG)
-                    } else {
-                        rgba(BG_SURFACE)
-                    })
-                    .hover(|s| {
-                        if is_sel {
-                            s.bg(rgba(ACCENT_INVERT_BG))
-                        } else {
-                            s.bg(rgba(BG_SURFACE_HOVER))
-                        }
-                    })
-                    .border_color(if is_sel {
-                        rgba(ACCENT_INVERT_BG)
-                    } else {
-                        rgba(BORDER_CONTROL)
-                    })
-                    .text_xs()
-                    .font_weight(if is_sel {
-                        gpui::FontWeight::SEMIBOLD
-                    } else {
-                        gpui::FontWeight::NORMAL
-                    })
-                    .text_color(if is_sel {
-                        rgba(ACCENT_INVERT_TEXT)
-                    } else {
-                        rgba(TEXT_SECONDARY)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_output_key = Some(k_clone.clone());
-                        this.viewer_panel.update(cx, |vp, cx| {
-                            vp.set_data(k_clone.clone(), Some(d_clone.clone()), cx);
-                        });
-                        cx.notify();
-                    }))
-                    .child(format!("{key} ({})", data.kind_label()))
-            })
-            .collect();
-
-        div()
-            .id("viewers-tab-scroll")
-            .flex_1()
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .overflow_y_scroll()
-            .child(
-                div()
-                    .p_2()
-                    .rounded(px(6.0))
-                    .bg(if res.success {
-                        rgba(SEMANTIC_OK_BG)
-                    } else {
-                        rgba(SEMANTIC_ERR_BG)
-                    })
-                    .border_1()
-                    .border_color(if self.is_running {
-                        rgba(SEMANTIC_WARN)
-                    } else if res.success {
-                        rgba(SEMANTIC_OK_BORDER)
-                    } else {
-                        rgba(SEMANTIC_ERR_BORDER)
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(rgba(TEXT_PRIMARY))
-                    .child(div().truncate().child(stats_banner))
-                    .children(self.is_running.then(|| {
-                        div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded(px(3.0))
-                            .bg(rgba(BG_SURFACE_ACTIVE))
-                            .border_1()
-                            .border_color(rgba(SEMANTIC_WARN))
-                            .text_xs()
-                            .text_color(rgba(TEXT_PRIMARY))
-                            .child("Updating...")
-                    })),
-            )
-            .children(res.error.as_ref().map(|err| {
-                div()
-                    .p_2()
-                    .rounded(px(6.0))
-                    .bg(rgba(SEMANTIC_ERR_BG))
-                    .border_1()
-                    .border_color(rgba(SEMANTIC_ERR_BORDER))
-                    .text_xs()
-                    .text_color(rgba(SEMANTIC_ERR_TEXT))
-                    .child(err.clone())
-            }))
-            .child(div().flex().flex_wrap().gap_1().children(output_pills))
-            .child(div().flex_1().child(self.viewer_panel.clone()))
-            .children((!res.logs.is_empty()).then(|| {
-                div()
-                    .p_2()
-                    .rounded(px(6.0))
-                    .bg(rgba(BG_INSET))
-                    .border_1()
+                    .pt_2()
+                    .border_t_1()
                     .border_color(rgba(BORDER_SUBTLE))
-                    .text_xs()
-                    .text_color(rgba(TEXT_SECONDARY))
-                    .child(res.logs.join("\n"))
-            }))
-            .into_any_element()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgba(TEXT_MUTED))
+                            .child(format!("OUTPUTS ({})", output_nodes.len())),
+                    )
+                    .children(output_nodes)
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded(px(6.0))
+                            .bg(rgba(BG_INSET))
+                            .border_1()
+                            .border_color(rgba(BORDER_SUBTLE))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if self.is_running {
+                                        rgba(SEMANTIC_WARN)
+                                    } else {
+                                        rgba(TEXT_MUTED)
+                                    })
+                                    .child(if self.is_running {
+                                        "Executing flow..."
+                                    } else {
+                                        "Run the flow (or toggle Auto-run) to render 3D schematics, images, heightmaps, and data outputs here."
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("run-tab-cta-btn")
+                                    .self_start()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(rgba(SEMANTIC_RUN_BG))
+                                    .hover(|s| s.bg(rgba(SEMANTIC_RUN_HOVER)))
+                                    .active(|s| s.opacity(0.85))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgba(SEMANTIC_RUN_TEXT))
+                                    .on_click(cx.listener(|this, _, _, cx| this.run_current_flow(cx)))
+                                    .child(if self.is_running { "Running..." } else { "Run Flow" }),
+                            ),
+                    ),
+            );
+        }
+
+        container.into_any_element()
     }
 
     fn render_add_node_palette(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
@@ -5641,9 +5901,8 @@ impl Render for FlowStudioView {
         };
 
         let right_content = match self.active_tab {
-            RightTab::Inspector => self.render_inspector_tab(cx).into_any_element(),
-            RightTab::ToolForm => self.render_tool_form_tab(cx).into_any_element(),
-            RightTab::Viewers => self.render_viewers_tab(cx).into_any_element(),
+            RightTab::Inspect => self.render_inspector_tab(cx).into_any_element(),
+            RightTab::Run => self.render_run_tab(cx).into_any_element(),
         };
 
         let add_palette = self.render_add_node_palette(cx);
@@ -5651,7 +5910,7 @@ impl Render for FlowStudioView {
 
         #[cfg(target_arch = "wasm32")]
         {
-            let inspector_shows_viewer = self.active_tab == RightTab::Inspector && {
+            let inspector_shows_viewer = self.active_tab == RightTab::Inspect && {
                 let sel = &self.canvas.read(cx).graph.selection.nodes;
                 sel.len() == 1
                     && sel.iter().next().is_some_and(|id| {
@@ -5668,7 +5927,7 @@ impl Render for FlowStudioView {
                     })
             };
             let viewer_mounted =
-                (self.active_tab == RightTab::Viewers && self.last_run.is_some())
+                (self.active_tab == RightTab::Run && self.last_run.is_some())
                     || inspector_shows_viewer;
             let blocked = !viewer_mounted || add_palette.is_some() || examples_menu.is_some();
             self.viewer_panel.update(cx, |vp, _| {
@@ -5771,23 +6030,16 @@ impl Render for FlowStudioView {
                                             .child(if sidebar_wide { "→" } else { "←" }),
                                     )
                                     .child(tab_btn(
-                                        "tab-toolform",
-                                        "Tool Form",
-                                        RightTab::ToolForm,
+                                        "tab-inspect",
+                                        "Inspect",
+                                        RightTab::Inspect,
                                         self.active_tab,
                                         cx,
                                     ))
                                     .child(tab_btn(
-                                        "tab-inspector",
-                                        "Inspector & Code",
-                                        RightTab::Inspector,
-                                        self.active_tab,
-                                        cx,
-                                    ))
-                                    .child(tab_btn(
-                                        "tab-viewers",
-                                        "Viewers & Run",
-                                        RightTab::Viewers,
+                                        "tab-run",
+                                        "Run & Outputs",
+                                        RightTab::Run,
                                         self.active_tab,
                                         cx,
                                     )),
@@ -5808,10 +6060,40 @@ impl Render for FlowStudioView {
                     .text_xs()
                     .text_color(rgba(TEXT_MUTED))
                     .child(SharedString::from(self.status.clone()))
-                    .child("Right-click: add node • Drag ports: connect • Alt+Drag: cut wires • Dbl-click wire: reroute • Cmd/Ctrl+Scroll: zoom"),
+                    .child("Hand (H) / Space+Drag: pan • Right-click: add node • Drag ports: connect • Alt+Drag: cut wires • Cmd/Ctrl+Scroll: zoom"),
             )
             .children(add_palette)
             .children(examples_menu)
+    }
+}
+
+fn toolbar_seg_action(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let fg = if enabled {
+        rgba(TEXT_SECONDARY)
+    } else {
+        rgba(TEXT_DISABLED)
+    };
+    let el = div()
+        .id(id)
+        .px_2()
+        .py(px(3.0))
+        .rounded(px(4.0))
+        .whitespace_nowrap()
+        .text_xs()
+        .text_color(fg)
+        .child(label);
+    if enabled {
+        el.cursor_pointer()
+            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)).text_color(rgba(TEXT_PRIMARY)))
+            .active(|s| s.opacity(0.8))
+            .on_click(on_click)
+    } else {
+        el
     }
 }
 
@@ -5849,7 +6131,7 @@ fn toolbar_btn(
         .whitespace_nowrap()
         .px_2()
         .py_1()
-        .rounded(px(4.0))
+        .rounded(px(6.0))
         .border_1()
         .border_color(border)
         .bg(bg)
@@ -5858,7 +6140,12 @@ fn toolbar_btn(
         .child(label);
     if enabled {
         el.cursor_pointer()
-            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)).text_color(rgba(TEXT_PRIMARY)))
+            .hover(|s| {
+                s.bg(rgba(BG_SURFACE_HOVER))
+                    .border_color(rgba(BORDER_STRONG))
+                    .text_color(rgba(TEXT_PRIMARY))
+            })
+            .active(|s| s.opacity(0.82))
             .on_click(on_click)
     } else {
         el

@@ -1,6 +1,6 @@
 use gpui::{
-    AnyElement, Bounds, Context, ElementId, EventEmitter, FocusHandle, Focusable, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
+    AnyElement, Bounds, Context, CursorStyle, ElementId, EventEmitter, FocusHandle, Focusable,
+    Hsla, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, ScrollDelta,
     ScrollEvent, SharedString, Styled, Window, canvas, div, fill, point, px, quad, rgba, size,
 };
@@ -110,6 +110,7 @@ pub struct GraphCanvasView {
     clipboard_fallback: Option<String>,
     needs_initial_fit: bool,
     space_panning: bool,
+    pub pan_mode: bool,
 }
 
 impl EventEmitter<GraphCanvasEvent> for GraphCanvasView {}
@@ -138,6 +139,14 @@ impl GraphCanvasView {
             clipboard_fallback: None,
             needs_initial_fit: true,
             space_panning: false,
+            pan_mode: false,
+        }
+    }
+
+    pub fn set_pan_mode(&mut self, pan: bool, cx: &mut Context<Self>) {
+        if self.pan_mode != pan {
+            self.pan_mode = pan;
+            cx.notify();
         }
     }
 
@@ -495,10 +504,10 @@ impl GraphCanvasView {
         let local = self.window_to_local(event.position);
         let world = self.viewport.screen_to_world(local);
 
-        // Middle button, Space+Left, or Right button starts pan (Shift+Right starts wire cut;
+        // Middle button, Space+Left, Hand mode+Left, or Right button starts pan (Shift+Right starts wire cut;
         // quick right-click without dragging emits ContextMenu on mouse-up).
         if event.button == MouseButton::Middle
-            || (event.button == MouseButton::Left && self.space_panning)
+            || (event.button == MouseButton::Left && (self.space_panning || self.pan_mode))
             || (event.button == MouseButton::Right && !event.modifiers.shift)
         {
             self.interaction = Interaction::Panning {
@@ -1176,8 +1185,11 @@ impl GraphCanvasView {
                 cx.emit(GraphCanvasEvent::SelectionChanged);
                 cx.notify();
             }
-            "space" => {
+            "h" if !cmd => self.set_pan_mode(true, cx),
+            "v" if !cmd => self.set_pan_mode(false, cx),
+            "space" if !self.space_panning => {
                 self.space_panning = true;
+                cx.notify();
             }
             _ => {}
         }
@@ -1187,10 +1199,11 @@ impl GraphCanvasView {
         &mut self,
         event: &KeyUpEvent,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
-        if event.keystroke.key.as_str() == "space" {
+        if event.keystroke.key.as_str() == "space" && self.space_panning {
             self.space_panning = false;
+            cx.notify();
         }
     }
 
@@ -1531,6 +1544,11 @@ impl GraphCanvasView {
                 let header = div()
                     .h(px(NODE_HEADER_HEIGHT * z))
                     .px(px(pad_x))
+                    .cursor(if matches!(self.interaction, Interaction::DraggingNodes { .. } | Interaction::Panning { .. }) {
+                        CursorStyle::ClosedHand
+                    } else {
+                        CursorStyle::OpenHand
+                    })
                     .bg(self.theme.node_header_bg)
                     .border_b_1()
                     .border_color(self.theme.node_border)
@@ -1776,6 +1794,11 @@ impl GraphCanvasView {
                 let header = div()
                     .h(px(NODE_HEADER_HEIGHT * z))
                     .px(px(pad_x))
+                    .cursor(if matches!(self.interaction, Interaction::DraggingNodes { .. } | Interaction::Panning { .. }) {
+                        CursorStyle::ClosedHand
+                    } else {
+                        CursorStyle::OpenHand
+                    })
                     .bg(self.theme.node_header_bg)
                     .border_b_1()
                     .border_color(self.theme.node_border)
@@ -2045,19 +2068,36 @@ impl Render for GraphCanvasView {
             _ => None,
         };
 
-        // HUD zoom + snap indicator in bottom-left
+        // HUD zoom + mode indicator in bottom-left
         let zoom_pct = (self.viewport.zoom * 100.0).round() as i32;
         let hud_text = format!(
-            "{}%  •  {} nodes  •  {} edges{}",
+            "{}%  •  {} nodes  •  {} edges{}{}",
             zoom_pct,
             self.graph.nodes.len(),
             self.graph.edges.len(),
+            if self.pan_mode || self.space_panning {
+                "  •  HAND"
+            } else {
+                ""
+            },
             if self.graph.snap_to_grid {
                 "  •  SNAP"
             } else {
                 ""
             }
         );
+
+        let canvas_cursor = match &self.interaction {
+            Interaction::Panning { .. }
+            | Interaction::DraggingNodes { .. }
+            | Interaction::DraggingFrame { .. } => CursorStyle::ClosedHand,
+            Interaction::Connecting { .. } | Interaction::CuttingWires { .. } => {
+                CursorStyle::Crosshair
+            }
+            _ if self.hovered_port.is_some() => CursorStyle::Crosshair,
+            _ if self.pan_mode || self.space_panning => CursorStyle::OpenHand,
+            _ => CursorStyle::Arrow,
+        };
 
         let bg_canvas = canvas(
             move |bounds, _window, _cx| {
@@ -2078,6 +2118,7 @@ impl Render for GraphCanvasView {
             .size_full()
             .relative()
             .overflow_hidden()
+            .cursor(canvas_cursor)
             .bg(self.theme.canvas_bg)
             .when_some(self.theme.font_family.clone(), |el, f| el.font_family(f))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
