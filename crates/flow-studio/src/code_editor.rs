@@ -17,18 +17,18 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::Result;
-use gpui::{App, Context, HighlightStyle, SharedString, Task, Window, px};
+use gpui::{App, Context, Entity, HighlightStyle, SharedString, Task, Window, px};
 use gpui_component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_component::input::{
-    CompletionProvider, DocumentColorProvider, EditorState, FoldRange, HighlightStyleResolver,
-    HoverProvider, InputEdit, InputHighlighter, InputHighlighterFactory, Position, Rope, RopeExt,
-    TabSize, highlight_contains,
+    CodeActionProvider, CompletionProvider, DefinitionProvider, DocumentColorProvider,
+    EditorState, FoldRange, HighlightStyleResolver, HoverProvider, InputEdit, InputHighlighter,
+    InputHighlighterFactory, Position, Rope, RopeExt, TabSize, highlight_contains,
 };
 use lsp_types::{
-    Color, ColorInformation, CompletionContext, CompletionItem, CompletionItemKind,
-    CompletionResponse, CompletionTextEdit, Documentation, Hover, HoverContents,
+    CodeAction, CodeActionKind, Color, ColorInformation, CompletionContext, CompletionItem,
+    CompletionItemKind, CompletionResponse, CompletionTextEdit, Documentation, Hover, HoverContents,
     InlineCompletionContext, InlineCompletionItem, InlineCompletionResponse, InsertTextFormat,
-    MarkupContent, MarkupKind, TextEdit,
+    LocationLink, MarkupContent, MarkupKind, TextEdit, Uri,
 };
 
 use crate::catalog::catalog;
@@ -51,16 +51,18 @@ pub struct EditorNodeContext {
 }
 
 /// Summary counts returned by [`analyze_flow_script`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScriptDiagnosticsSummary {
     pub errors: usize,
     pub warnings: usize,
     pub hints: usize,
+    pub positions: Vec<Position>,
 }
 
 /// Configure a `gpui-component` [`EditorState`] with Flow syntax highlighting,
-/// autocomplete, inline ghost suggestions, hover documentation, inline hex color
-/// swatches, folding, search (`Cmd+F`), and smart indentation.
+/// autocomplete, indentation-aware snippets, inline ghost suggestions, hover
+/// documentation, Go to Definition (`Cmd+Click`), Quick Fixes (`Cmd+.`),
+/// inline hex color swatches, folding, search (`Cmd+F`), and smart indentation.
 pub fn configure_flow_editor(
     state: &mut EditorState,
     node_ctx: Arc<RwLock<EditorNodeContext>>,
@@ -79,9 +81,13 @@ pub fn configure_flow_editor(
     lsp.completion_provider = Some(Rc::new(FlowCompletionProvider {
         ctx: node_ctx.clone(),
     }));
-    lsp.hover_provider = Some(Rc::new(FlowHoverProvider { ctx: node_ctx }));
+    lsp.hover_provider = Some(Rc::new(FlowHoverProvider {
+        ctx: node_ctx.clone(),
+    }));
+    lsp.definition_provider = Some(Rc::new(FlowDefinitionProvider));
+    lsp.code_action_providers = vec![Rc::new(FlowCodeActionProvider { ctx: node_ctx })];
     lsp.document_color_provider = Some(Rc::new(FlowDocumentColorProvider));
-    lsp.completion_menu.max_width = px(380.0);
+    lsp.completion_menu.max_width = px(400.0);
     lsp.set_completion_highlighter(Rc::new(highlight_contains));
 }
 
@@ -1489,11 +1495,188 @@ const TOP_LEVEL_GLOBALS: &[ApiEntry] = &[
     ApiEntry { name: "Math", kind: CompletionItemKind::MODULE, signature: "Math", insert: "Math.", doc: "Standard JavaScript Math object." },
     ApiEntry { name: "const", kind: CompletionItemKind::KEYWORD, signature: "const name = value;", insert: "const ", doc: "Declares a block-scoped constant binding." },
     ApiEntry { name: "let", kind: CompletionItemKind::KEYWORD, signature: "let name = value;", insert: "let ", doc: "Declares a mutable block-scoped variable." },
-    ApiEntry { name: "return", kind: CompletionItemKind::KEYWORD, signature: "return { outputPort: value };", insert: "return { ", doc: "Returns this node's named output port map." },
-    ApiEntry { name: "for", kind: CompletionItemKind::KEYWORD, signature: "for (let i = 0; i < n; i++) { ... }", insert: "for (let ", doc: "For loop statement." },
-    ApiEntry { name: "if", kind: CompletionItemKind::KEYWORD, signature: "if (condition) { ... }", insert: "if (", doc: "Conditional branch statement." },
-    ApiEntry { name: "function", kind: CompletionItemKind::KEYWORD, signature: "function name(params) { ... }", insert: "function ", doc: "Declares a helper function." },
+    ApiEntry { name: "else", kind: CompletionItemKind::KEYWORD, signature: "else { ... }", insert: "else {\n  \n}", doc: "Alternative branch for an `if` statement." },
+    ApiEntry { name: "while", kind: CompletionItemKind::KEYWORD, signature: "while (condition) { ... }", insert: "while (condition) {\n  \n}", doc: "While loop statement." },
 ];
+
+struct SnippetEntry {
+    trigger: &'static str,
+    label: &'static str,
+    detail: &'static str,
+    doc: &'static str,
+    /// Lines joined with `\n{indent}` when inserted.
+    lines: &'static [&'static str],
+}
+
+const CODE_SNIPPETS: &[SnippetEntry] = &[
+    SnippetEntry {
+        trigger: "for",
+        label: "for",
+        detail: "for (let i = 0; i < count; i++) { ... }",
+        doc: "Indexed `for` loop template.",
+        lines: &["for (let i = 0; i < count; i++) {", "  ", "}"],
+    },
+    SnippetEntry {
+        trigger: "forof",
+        label: "forof",
+        detail: "for (const item of items) { ... }",
+        doc: "`for..of` iteration loop.",
+        lines: &["for (const item of items) {", "  ", "}"],
+    },
+    SnippetEntry {
+        trigger: "forxyz",
+        label: "forxyz",
+        detail: "3D voxel loop (x, y, z)",
+        doc: "Nested 3D `x / y / z` voxel iteration loop.",
+        lines: &[
+            "for (let y = 0; y < height; y++) {",
+            "  for (let z = 0; z < depth; z++) {",
+            "    for (let x = 0; x < width; x++) {",
+            "      ",
+            "    }",
+            "  }",
+            "}",
+        ],
+    },
+    SnippetEntry {
+        trigger: "if",
+        label: "if",
+        detail: "if (condition) { ... }",
+        doc: "Conditional `if` block.",
+        lines: &["if (condition) {", "  ", "}"],
+    },
+    SnippetEntry {
+        trigger: "ifelse",
+        label: "ifelse",
+        detail: "if (condition) { ... } else { ... }",
+        doc: "Conditional `if / else` block.",
+        lines: &["if (condition) {", "  ", "} else {", "  ", "}"],
+    },
+    SnippetEntry {
+        trigger: "function",
+        label: "function",
+        detail: "function name(params) { ... }",
+        doc: "Declares a helper function.",
+        lines: &["function helper(x) {", "  return x;", "}"],
+    },
+    SnippetEntry {
+        trigger: "fn",
+        label: "fn",
+        detail: "function helper(x) { ... }",
+        doc: "Quick helper function template.",
+        lines: &["function helper(x) {", "  return x;", "}"],
+    },
+    SnippetEntry {
+        trigger: "try",
+        label: "try",
+        detail: "try { ... } catch (err) { ... }",
+        doc: "Error-handling `try / catch` block.",
+        lines: &["try {", "  ", "} catch (err) {", "  Logger.warn(String(err));", "}"],
+    },
+    SnippetEntry {
+        trigger: "gradient",
+        label: "gradient",
+        detail: "Material.oklabGradient('#38bdf8', '#1e3a8a', { ... })",
+        doc: "Creates a smooth Oklab block-palette gradient material.",
+        lines: &[
+            "const mat = Material.oklabGradient('#38bdf8', '#1e3a8a', {",
+            "  family: 'concrete',",
+            "  axis: 'y',",
+            "  min: -16,",
+            "  max: 16,",
+            "  dither: true,",
+            "});",
+        ],
+    },
+    SnippetEntry {
+        trigger: "voxelize",
+        label: "voxelize",
+        detail: "field.voxelize(mat, { name: 'Output' })",
+        doc: "Voxelizes an SDF Field into a Minecraft schematic.",
+        lines: &["const schematic = field.voxelize(mat, { name: 'Output' });"],
+    },
+];
+
+struct OptionPropEntry {
+    name: &'static str,
+    insert: &'static str,
+    detail: &'static str,
+    doc: &'static str,
+}
+
+const GRADIENT_OPTION_PROPS: &[OptionPropEntry] = &[
+    OptionPropEntry { name: "family", insert: "family: 'concrete'", detail: "'concrete' | 'terracotta' | 'wool' | 'stone' | 'wood' | 'glass'", doc: "Block family filter for palette matching." },
+    OptionPropEntry { name: "axis", insert: "axis: 'y'", detail: "'x' | 'y' | 'z'", doc: "World axis along which the gradient interpolates." },
+    OptionPropEntry { name: "min", insert: "min: -16", detail: "number", doc: "Start coordinate along the gradient axis." },
+    OptionPropEntry { name: "max", insert: "max: 16", detail: "number", doc: "End coordinate along the gradient axis." },
+    OptionPropEntry { name: "dither", insert: "dither: true", detail: "boolean", doc: "Apply ordered dithering to soften block transitions." },
+    OptionPropEntry { name: "palette", insert: "palette: []", detail: "string[]", doc: "Explicit list of Minecraft block IDs to sample from." },
+    OptionPropEntry { name: "stops", insert: "stops: []", detail: "ColorStop[]", doc: "Custom multi-stop color ramp." },
+];
+
+const VOXELIZE_OPTION_PROPS: &[OptionPropEntry] = &[
+    OptionPropEntry { name: "name", insert: "name: 'Output'", detail: "string", doc: "Display name stored in the schematic metadata." },
+    OptionPropEntry { name: "bounds", insert: "bounds: { min: [-32, -32, -32], max: [32, 32, 32] }", detail: "Bounds3D", doc: "Explicit bounding box override for voxel sampling." },
+    OptionPropEntry { name: "padding", insert: "padding: 2", detail: "number", doc: "Extra voxel padding around inferred SDF bounds." },
+    OptionPropEntry { name: "origin", insert: "origin: [0, 0, 0]", detail: "[number, number, number]", doc: "Schematic placement origin offset." },
+];
+
+const FIELD_OPTION_PROPS: &[OptionPropEntry] = &[
+    OptionPropEntry { name: "center", insert: "center: [0, 0, 0]", detail: "[number, number, number]", doc: "Center point of the primitive." },
+    OptionPropEntry { name: "size", insert: "size: [16, 16, 16]", detail: "[number, number, number]", doc: "Box dimensions `[w, h, d]`." },
+    OptionPropEntry { name: "radius", insert: "radius: 8", detail: "number", doc: "Primitive radius in blocks." },
+    OptionPropEntry { name: "height", insert: "height: 16", detail: "number", doc: "Height along the Y axis." },
+    OptionPropEntry { name: "seed", insert: "seed: 42", detail: "number", doc: "Deterministic noise seed." },
+    OptionPropEntry { name: "scale", insert: "scale: 0.05", detail: "number", doc: "Spatial frequency multiplier." },
+    OptionPropEntry { name: "octaves", insert: "octaves: 4", detail: "number", doc: "Number of fBm noise octaves." },
+];
+
+const BUILD_OPTION_PROPS: &[OptionPropEntry] = &[
+    OptionPropEntry { name: "name", insert: "name: 'Build'", detail: "string", doc: "Schematic name." },
+    OptionPropEntry { name: "author", insert: "author: ''", detail: "string", doc: "Optional author metadata." },
+    OptionPropEntry { name: "description", insert: "description: ''", detail: "string", doc: "Optional description metadata." },
+];
+
+fn expand_snippet_with_indent(lines: &[&str], indent: &str) -> String {
+    let mut out = String::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+            out.push_str(indent);
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// Map a Flow port's type name to the canonical `input.<method>('<id>')` declaration line.
+pub fn input_snippet_for_port(port: &PortHint) -> String {
+    let method = match port.type_name.to_ascii_lowercase().as_str() {
+        "number" | "integer" | "int" | "float" => "number",
+        "string" | "text" | "enum" => "string",
+        "boolean" | "bool" => "boolean",
+        "block" => "block",
+        "field" => "field",
+        "schematic" | "build" => "schematic",
+        "grid" | "heightmap" => "grid",
+        "image" => "image",
+        "vec3" => "vec3",
+        "color" => "color",
+        "file" => "file",
+        _ => "get",
+    };
+    let var_name: String = port
+        .id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    let var_name = if var_name.is_empty() || var_name.as_bytes()[0].is_ascii_digit() {
+        format!("_{var_name}")
+    } else {
+        var_name
+    };
+    format!("const {var_name} = input.{method}('{}');", port.id)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InferredType {
@@ -1501,6 +1684,184 @@ enum InferredType {
     Schematic,
     Grid,
     Material,
+}
+
+#[derive(Clone, Debug)]
+struct LocalDecl {
+    name: String,
+    kind: CompletionItemKind,
+    detail: String,
+    span: Range<usize>,
+}
+
+fn collect_local_decls(src: &str) -> Vec<LocalDecl> {
+    let mut decls: Vec<LocalDecl> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let var_types = infer_local_var_types(src);
+
+    let mut push_decl = |name: String, kind: CompletionItemKind, detail: String, span: Range<usize>| {
+        if !name.is_empty() && seen.insert(name.clone()) {
+            decls.push(LocalDecl {
+                name,
+                kind,
+                detail,
+                span,
+            });
+        }
+    };
+
+    let mut line_offset = 0usize;
+    for raw_line in src.split_inclusive('\n') {
+        let trimmed_start = raw_line.len() - raw_line.trim_start().len();
+        let trimmed = raw_line.trim();
+        let abs_trimmed = line_offset + trimmed_start;
+
+        // `function foo(a, b)`
+        if let Some(rest) = trimmed.strip_prefix("function ") {
+            let fn_off = abs_trimmed + "function ".len();
+            let ws = rest.len() - rest.trim_start().len();
+            let rest_t = &rest[ws..];
+            let name_len = rest_t
+                .bytes()
+                .take_while(|b| is_ident_continue(*b))
+                .count();
+            if name_len > 0 {
+                let name = rest_t[..name_len].to_owned();
+                let sig_end = rest_t.find('{').unwrap_or(rest_t.len());
+                let sig = format!("function {}", rest_t[..sig_end].trim());
+                push_decl(
+                    name,
+                    CompletionItemKind::FUNCTION,
+                    sig,
+                    (fn_off + ws)..(fn_off + ws + name_len),
+                );
+                // Extract parameter names inside `(...)`
+                if let (Some(lp), Some(rp)) = (rest_t.find('('), rest_t.find(')'))
+                    && lp < rp
+                {
+                    let params_str = &rest_t[lp + 1..rp];
+                    let params_base = fn_off + ws + lp + 1;
+                    let mut p_cursor = 0usize;
+                    for part in params_str.split(',') {
+                        let p_ws = part.len() - part.trim_start().len();
+                        let p_clean = part[p_ws..].trim_start_matches("...");
+                        let dot_shift = part[p_ws..].len() - p_clean.len();
+                        let pname_len = p_clean
+                            .bytes()
+                            .take_while(|b| is_ident_continue(*b))
+                            .count();
+                        if pname_len > 0 {
+                            let pname = p_clean[..pname_len].to_owned();
+                            let start = params_base + p_cursor + p_ws + dot_shift;
+                            push_decl(
+                                pname,
+                                CompletionItemKind::VARIABLE,
+                                "parameter".to_owned(),
+                                start..(start + pname_len),
+                            );
+                        }
+                        p_cursor += part.len() + 1;
+                    }
+                }
+            }
+        } else if let Some((kw_len, rest)) = trimmed
+            .strip_prefix("const ")
+            .map(|r| (6, r))
+            .or_else(|| trimmed.strip_prefix("let ").map(|r| (4, r)))
+            .or_else(|| trimmed.strip_prefix("var ").map(|r| (4, r)))
+        {
+            let rest_off = abs_trimmed + kw_len;
+            let ws = rest.len() - rest.trim_start().len();
+            let rest_t = &rest[ws..];
+            if rest_t.starts_with('{') {
+                // Destructuring: `const { a, b: alias } = ...`
+                if let Some(close) = rest_t.find('}') {
+                    let inside = &rest_t[1..close];
+                    let base = rest_off + ws + 1;
+                    let mut cur = 0usize;
+                    for part in inside.split(',') {
+                        let p_ws = part.len() - part.trim_start().len();
+                        let p_trim = &part[p_ws..];
+                        let (ident_slice, extra_off) = if let Some((_, rhs)) = p_trim.split_once(':') {
+                            let rhs_ws = rhs.len() - rhs.trim_start().len();
+                            let colon_idx = p_trim.find(':').unwrap_or(0);
+                            (&rhs[rhs_ws..], colon_idx + 1 + rhs_ws)
+                        } else {
+                            (p_trim, 0)
+                        };
+                        let id_len = ident_slice
+                            .bytes()
+                            .take_while(|b| is_ident_continue(*b))
+                            .count();
+                        if id_len > 0 {
+                            let name = ident_slice[..id_len].to_owned();
+                            let start = base + cur + p_ws + extra_off;
+                            push_decl(
+                                name,
+                                CompletionItemKind::VARIABLE,
+                                "local variable".to_owned(),
+                                start..(start + id_len),
+                            );
+                        }
+                        cur += part.len() + 1;
+                    }
+                }
+            } else {
+                let name_len = rest_t
+                    .bytes()
+                    .take_while(|b| is_ident_continue(*b))
+                    .count();
+                if name_len > 0 {
+                    let name = rest_t[..name_len].to_owned();
+                    let detail = match var_types.get(&name) {
+                        Some(InferredType::Field) => "const: Field".to_owned(),
+                        Some(InferredType::Schematic) => "const: Schematic".to_owned(),
+                        Some(InferredType::Grid) => "const: Grid".to_owned(),
+                        Some(InferredType::Material) => "const: Material".to_owned(),
+                        None => "local variable".to_owned(),
+                    };
+                    push_decl(
+                        name,
+                        CompletionItemKind::VARIABLE,
+                        detail,
+                        (rest_off + ws)..(rest_off + ws + name_len),
+                    );
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("for") {
+            // `for (let i = 0; ...)` or `for (const item of items)`
+            if let Some(lp) = rest.find('(') {
+                let inside = &rest[lp + 1..];
+                let ws = inside.len() - inside.trim_start().len();
+                let inside_t = &inside[ws..];
+                if let Some((kw_len, after_kw)) = inside_t
+                    .strip_prefix("let ")
+                    .map(|r| (4, r))
+                    .or_else(|| inside_t.strip_prefix("const ").map(|r| (6, r)))
+                    .or_else(|| inside_t.strip_prefix("var ").map(|r| (4, r)))
+                {
+                    let name_len = after_kw
+                        .bytes()
+                        .take_while(|b| is_ident_continue(*b))
+                        .count();
+                    if name_len > 0 {
+                        let name = after_kw[..name_len].to_owned();
+                        let start = abs_trimmed + 3 + lp + 1 + ws + kw_len;
+                        push_decl(
+                            name,
+                            CompletionItemKind::VARIABLE,
+                            "loop variable".to_owned(),
+                            start..(start + name_len),
+                        );
+                    }
+                }
+            }
+        }
+
+        line_offset += raw_line.len();
+    }
+
+    decls
 }
 
 fn infer_local_var_types(src: &str) -> HashMap<String, InferredType> {
@@ -1526,7 +1887,13 @@ fn infer_local_var_types(src: &str) -> HashMap<String, InferredType> {
             continue;
         }
         let rhs = rhs.trim();
-        if rhs.starts_with("Field.") || rhs.starts_with("input.field(") {
+        if rhs.starts_with("Field.")
+            || rhs.starts_with("input.field(")
+            || rhs.contains(".smoothUnion(")
+            || rhs.contains(".smoothSubtract(")
+            || rhs.contains(".translate(")
+            || rhs.contains(".rotate")
+        {
             map.insert(var_name, InferredType::Field);
         } else if rhs.starts_with("Build.")
             || rhs.starts_with("new Schematic")
@@ -1540,7 +1907,12 @@ fn infer_local_var_types(src: &str) -> HashMap<String, InferredType> {
             || rhs.contains("Blocks.statue(")
         {
             map.insert(var_name, InferredType::Schematic);
-        } else if rhs.starts_with("Grid.") || rhs.starts_with("input.grid(") {
+        } else if rhs.starts_with("Grid.")
+            || rhs.starts_with("input.grid(")
+            || rhs.contains(".normalize(")
+            || rhs.contains(".erode(")
+            || rhs.contains(".terrace(")
+        {
             map.insert(var_name, InferredType::Grid);
         } else if rhs.starts_with("Material.") {
             map.insert(var_name, InferredType::Material);
@@ -1549,26 +1921,51 @@ fn infer_local_var_types(src: &str) -> HashMap<String, InferredType> {
     map
 }
 
-fn collect_local_identifiers(src: &str) -> Vec<String> {
-    let mut locals = Vec::new();
-    for line in src.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed
-            .strip_prefix("const ")
-            .or_else(|| trimmed.strip_prefix("let "))
-            .or_else(|| trimmed.strip_prefix("var "))
-            .or_else(|| trimmed.strip_prefix("function "))
-        {
-            let name: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
-                .collect();
-            if !name.is_empty() && !locals.contains(&name) {
-                locals.push(name);
+fn enclosing_options_call(before: &str) -> Option<&'static [OptionPropEntry]> {
+    // Walk backward to find an unclosed `{` whose enclosing call is a known Flow API.
+    let bytes = before.as_bytes();
+    let mut brace_depth = 0i32;
+    let mut open_brace = None;
+    for idx in (0..bytes.len()).rev() {
+        match bytes[idx] {
+            b'}' => brace_depth += 1,
+            b'{' => {
+                if brace_depth == 0 {
+                    open_brace = Some(idx);
+                    break;
+                }
+                brace_depth -= 1;
             }
+            _ => {}
         }
     }
-    locals
+    let brace_idx = open_brace?;
+    // Look up to 200 bytes before `{` for the enclosing function call name.
+    let lookback_start = brace_idx.saturating_sub(200);
+    let prefix_ctx = &before[lookback_start..brace_idx];
+    // Skip if this `{` is a statement block (`for (...) {`, `if (...) {`, `function ... {`, `return {`)
+    let trimmed_pre = prefix_ctx.trim_end();
+    if trimmed_pre.ends_with("return")
+        || trimmed_pre.ends_with("else")
+        || trimmed_pre.ends_with("try")
+        || trimmed_pre.ends_with(')')
+    {
+        // Only treat `)` as statement block; call options look like `fn(a, {` or `fn({`
+        if trimmed_pre.ends_with(')') || trimmed_pre.ends_with("return") || trimmed_pre.ends_with("else") || trimmed_pre.ends_with("try") {
+            return None;
+        }
+    }
+    if prefix_ctx.contains("oklabGradient(") || prefix_ctx.contains("Material.gradient(") {
+        Some(GRADIENT_OPTION_PROPS)
+    } else if prefix_ctx.contains(".voxelize(") {
+        Some(VOXELIZE_OPTION_PROPS)
+    } else if prefix_ctx.contains("Build.create(") {
+        Some(BUILD_OPTION_PROPS)
+    } else if prefix_ctx.contains("Field.") {
+        Some(FIELD_OPTION_PROPS)
+    } else {
+        None
+    }
 }
 
 fn members_for_receiver<'a>(
@@ -1758,6 +2155,49 @@ pub fn compute_completions(
             }
         }
 
+        // A1b: Option enum values inside `{ family: '...', axis: '...' }`
+        if before_quote.ends_with("family:") {
+            let families = ["concrete", "terracotta", "wool", "stone", "wood", "glass", "copper", "prismarine"];
+            let mut items = Vec::new();
+            for (idx, fam) in families.iter().enumerate() {
+                if typed.is_empty() || fam.contains(&typed.to_ascii_lowercase()) {
+                    items.push(make_completion_item(
+                        rope,
+                        str_start..safe_offset,
+                        (*fam).to_owned(),
+                        (*fam).to_owned(),
+                        CompletionItemKind::ENUM_MEMBER,
+                        Some("Material block family".to_owned()),
+                        Some(format!("Restricts Oklab gradient matching to **`{fam}`** blocks.")),
+                        &format!("0{idx:02}"),
+                    ));
+                }
+            }
+            if !items.is_empty() {
+                return items;
+            }
+        }
+        if before_quote.ends_with("axis:") {
+            let axes = [("y", "Vertical gradient (bottom -> top)"), ("x", "East-West gradient"), ("z", "North-South gradient")];
+            return axes
+                .iter()
+                .enumerate()
+                .filter(|(_, (ax, _))| typed.is_empty() || ax.starts_with(&typed.to_ascii_lowercase()))
+                .map(|(idx, (ax, desc))| {
+                    make_completion_item(
+                        rope,
+                        str_start..safe_offset,
+                        (*ax).to_owned(),
+                        (*ax).to_owned(),
+                        CompletionItemKind::ENUM_MEMBER,
+                        Some((*desc).to_owned()),
+                        None,
+                        &format!("0{idx}"),
+                    )
+                })
+                .collect();
+        }
+
         // A2: Minecraft block IDs from Blockpedia catalog when in block context or typing a block prefix
         let looks_like_block_ctx = before_quote.contains("block(")
             || before_quote.contains(".box(")
@@ -1889,17 +2329,49 @@ pub fn compute_completions(
         return Vec::new();
     }
 
-    // Case C: Top-level / identifier completion (local vars + output port hints + Flow globals + keywords)
+    // Case C: Top-level / identifier / option-object / snippet completion
+    let line_indent: String = line_before
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+
+    // C0: Option-object properties inside `{ ... }` calls like `Material.oklabGradient(..., { | })`
+    if let Some(opt_props) = enclosing_options_call(before) {
+        let mut opt_items = Vec::new();
+        for (idx, prop) in opt_props.iter().enumerate() {
+            if prefix_lower.is_empty() || prop.name.to_ascii_lowercase().contains(&prefix_lower) {
+                let rank = if prop.name.to_ascii_lowercase().starts_with(&prefix_lower) {
+                    format!("0{idx:02}")
+                } else {
+                    format!("1{idx:02}")
+                };
+                opt_items.push(make_completion_item(
+                    rope,
+                    word_start..safe_offset,
+                    prop.name.to_owned(),
+                    prop.insert.to_owned(),
+                    CompletionItemKind::PROPERTY,
+                    Some(prop.detail.to_owned()),
+                    Some(format!("```ts\n{}: {}\n```\n\n{}", prop.name, prop.detail, prop.doc)),
+                    &rank,
+                ));
+            }
+        }
+        if !opt_items.is_empty() {
+            return opt_items;
+        }
+    }
+
     if prefix.is_empty() {
         return Vec::new();
     }
 
     let mut items = Vec::new();
 
-    // C1: Local variables declared in script
-    for local in collect_local_identifiers(src) {
-        if local != prefix && local.to_ascii_lowercase().contains(&prefix_lower) {
-            let rank = if local.to_ascii_lowercase().starts_with(&prefix_lower) {
+    // C1: Local variables, helper functions, parameters, and loop bindings declared in script
+    for decl in collect_local_decls(src) {
+        if decl.name != prefix && decl.name.to_ascii_lowercase().contains(&prefix_lower) {
+            let rank = if decl.name.to_ascii_lowercase().starts_with(&prefix_lower) {
                 "0"
             } else {
                 "2"
@@ -1907,10 +2379,10 @@ pub fn compute_completions(
             items.push(make_completion_item(
                 rope,
                 word_start..safe_offset,
-                local.clone(),
-                local,
-                CompletionItemKind::VARIABLE,
-                Some("local variable".to_owned()),
+                decl.name.clone(),
+                decl.name,
+                decl.kind,
+                Some(decl.detail),
                 None,
                 rank,
             ));
@@ -1935,6 +2407,51 @@ pub fn compute_completions(
                     "0",
                 ));
             }
+        }
+    }
+
+    // C2b: Smart `return` completion expanding declared output ports
+    if "return".contains(&prefix_lower) {
+        let insert_ret = if node_ctx.outputs.is_empty() {
+            "return { };".to_owned()
+        } else {
+            let names: Vec<&str> = node_ctx.outputs.iter().map(|p| p.id.as_str()).collect();
+            format!("return {{ {} }};", names.join(", "))
+        };
+        let rank = if "return".starts_with(&prefix_lower) { "0" } else { "2" };
+        items.push(make_completion_item(
+            rope,
+            word_start..safe_offset,
+            "return".to_owned(),
+            insert_ret.clone(),
+            CompletionItemKind::SNIPPET,
+            Some(insert_ret.clone()),
+            Some(format!("```ts\n{insert_ret}\n```\n\nReturns this node's named output port map.")),
+            rank,
+        ));
+    }
+
+    // C2c: Indentation-aware multi-line code snippets (`for`, `forof`, `forxyz`, `if`, `ifelse`, `fn`, `try`, `gradient`, `voxelize`)
+    for snip in CODE_SNIPPETS {
+        if snip.trigger.to_ascii_lowercase().contains(&prefix_lower)
+            || snip.label.to_ascii_lowercase().contains(&prefix_lower)
+        {
+            let expanded = expand_snippet_with_indent(snip.lines, &line_indent);
+            let rank = if snip.trigger.to_ascii_lowercase().starts_with(&prefix_lower) {
+                "0"
+            } else {
+                "2"
+            };
+            items.push(make_completion_item(
+                rope,
+                word_start..safe_offset,
+                snip.label.to_owned(),
+                expanded.clone(),
+                CompletionItemKind::SNIPPET,
+                Some(snip.detail.to_owned()),
+                Some(format!("```ts\n{expanded}\n```\n\n{}", snip.doc)),
+                rank,
+            ));
         }
     }
 
@@ -1997,8 +2514,13 @@ fn compute_inline_ghost(src: &str, offset: usize, node_ctx: &EditorNodeContext) 
         return None;
     }
     let line_start = src[..safe].rfind('\n').map_or(0, |i| i + 1);
-    let line = src[line_start..safe].trim_start();
-    if line.len() < 4 {
+    let raw_line = &src[line_start..safe];
+    let indent: String = raw_line
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    let line = raw_line.trim_start();
+    if line.len() < 2 {
         return None;
     }
 
@@ -2007,6 +2529,24 @@ fn compute_inline_ghost(src: &str, offset: usize, node_ctx: &EditorNodeContext) 
         let names: Vec<&str> = node_ctx.outputs.iter().map(|p| p.id.as_str()).collect();
         let lead = if line.ends_with(' ') { "" } else { " " };
         return Some(format!("{lead}{{ {} }};", names.join(", ")));
+    }
+    // Suggest next unused wired input declaration when typing `const `
+    if line == "const "
+        && let Some(port) = node_ctx.inputs.iter().find(|p| {
+            !src.contains(&format!("'{}'", p.id)) && !src.contains(&format!("\"{}\"", p.id))
+        })
+        && let Some(rest) = input_snippet_for_port(port).strip_prefix("const ")
+    {
+        return Some(rest.to_owned());
+    }
+    // Full loop / branch ghost preview when typing `for` or `if`
+    if line == "for" || line == "for " {
+        let lead = if line.ends_with(' ') { "" } else { " " };
+        return Some(format!("{lead}(let i = 0; i < count; i++) {{\n{indent}  \n{indent}}}"));
+    }
+    if line == "if" || line == "if " {
+        let lead = if line.ends_with(' ') { "" } else { " " };
+        return Some(format!("{lead}(condition) {{\n{indent}  \n{indent}}}"));
     }
     if line == "progress(" {
         return Some("0.5, 'Working...');".to_owned());
@@ -2112,15 +2652,23 @@ pub fn compute_hover(
         ))
     } else {
         let var_types = infer_local_var_types(src);
-        var_types.get(word).map(|ty| {
-            let name = match ty {
-                InferredType::Field => "Field",
-                InferredType::Schematic => "Schematic / Build",
-                InferredType::Grid => "Grid",
-                InferredType::Material => "Material",
-            };
-            format!("```ts\nconst {word}: {name}\n```\n\nInferred native Nucleation `{name}` handle.")
-        })
+        var_types
+            .get(word)
+            .map(|ty| {
+                let name = match ty {
+                    InferredType::Field => "Field",
+                    InferredType::Schematic => "Schematic / Build",
+                    InferredType::Grid => "Grid",
+                    InferredType::Material => "Material",
+                };
+                format!("```ts\nconst {word}: {name}\n```\n\nInferred native Nucleation `{name}` handle.")
+            })
+            .or_else(|| {
+                collect_local_decls(src)
+                    .into_iter()
+                    .find(|d| d.name == word)
+                    .map(|d| format!("```ts\n{}\n```\n\nLocal declaration in this script.", d.detail))
+            })
     }?;
 
     let range = lsp_types::Range::new(
@@ -2134,6 +2682,597 @@ pub fn compute_hover(
         }),
         range: Some(range),
     })
+}
+
+// ============================================================================
+// 4b. Go to Definition Provider (`Cmd+Click` / `F12`)
+// ============================================================================
+
+struct FlowDefinitionProvider;
+
+impl DefinitionProvider for FlowDefinitionProvider {
+    fn definitions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Task<Result<Vec<LocationLink>>> {
+        let src = text.to_string();
+        Task::ready(Ok(compute_definition(&src, text, offset)))
+    }
+}
+
+/// Resolve a symbol under `offset` to its local declaration inside `src`.
+pub fn compute_definition(src: &str, rope: &Rope, offset: usize) -> Vec<LocationLink> {
+    if offset >= src.len() || !src.is_char_boundary(offset) {
+        return Vec::new();
+    }
+    let bytes = src.as_bytes();
+    if !is_ident_continue(bytes[offset]) {
+        return Vec::new();
+    }
+    let mut start = offset;
+    while start > 0 && is_ident_continue(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = offset;
+    while end < bytes.len() && is_ident_continue(bytes[end]) {
+        end += 1;
+    }
+    let word = &src[start..end];
+    let Some(decl) = collect_local_decls(src).into_iter().find(|d| d.name == word) else {
+        return Vec::new();
+    };
+    let Ok(uri) = "file:///flow-script.ts".parse::<Uri>() else {
+        return Vec::new();
+    };
+    let target_range = lsp_types::Range::new(
+        rope.offset_to_position(decl.span.start),
+        rope.offset_to_position(decl.span.end),
+    );
+    let origin_range = lsp_types::Range::new(
+        rope.offset_to_position(start),
+        rope.offset_to_position(end),
+    );
+    vec![LocationLink {
+        origin_selection_range: Some(origin_range),
+        target_uri: uri,
+        target_range,
+        target_selection_range: target_range,
+    }]
+}
+
+// ============================================================================
+// 4c. Code Actions / Quick Fixes (`Cmd+.`)
+// ============================================================================
+
+struct FlowCodeActionProvider {
+    ctx: Arc<RwLock<EditorNodeContext>>,
+}
+
+impl CodeActionProvider for FlowCodeActionProvider {
+    fn id(&self) -> SharedString {
+        "flow-code-actions".into()
+    }
+
+    fn code_actions(
+        &self,
+        state: Entity<EditorState>,
+        range: Range<usize>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Vec<CodeAction>>> {
+        let src = state.read(cx).value().to_string();
+        let node_ctx = self.ctx.read().map(|g| g.clone()).unwrap_or_default();
+        Task::ready(Ok(compute_code_actions(&src, range, &node_ctx)))
+    }
+
+    fn perform_code_action(
+        &self,
+        state: Entity<EditorState>,
+        action: CodeAction,
+        _push_to_history: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        let Some(data) = action.data.as_ref() else {
+            return Task::ready(Ok(()));
+        };
+        let kind = data.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        let src = state.read(cx).value().to_string();
+        let node_ctx = self.ctx.read().map(|g| g.clone()).unwrap_or_default();
+
+        let next_src: Option<String> = match kind {
+            "format" => Some(format_flow_script(&src)),
+            "insert_return" => {
+                let names: Vec<&str> = node_ctx.outputs.iter().map(|p| p.id.as_str()).collect();
+                let ret_line = format!("return {{ {} }};", names.join(", "));
+                let sep = if src.is_empty() || src.ends_with('\n') { "" } else { "\n" };
+                Some(format!("{src}{sep}{ret_line}\n"))
+            }
+            "insert_missing_inputs" => {
+                let missing: Vec<String> = node_ctx
+                    .inputs
+                    .iter()
+                    .filter(|p| {
+                        !src.contains(&format!("'{}'", p.id))
+                            && !src.contains(&format!("\"{}\"", p.id))
+                    })
+                    .map(input_snippet_for_port)
+                    .collect();
+                if missing.is_empty() {
+                    None
+                } else {
+                    let prefix = missing.join("\n");
+                    if src.trim().is_empty() {
+                        Some(format!("{prefix}\n"))
+                    } else {
+                        Some(format!("{prefix}\n{src}"))
+                    }
+                }
+            }
+            "fix_port_typo" => {
+                let start = data.get("start").and_then(|v| v.as_u64()).map(|n| n as usize);
+                let end = data.get("end").and_then(|v| v.as_u64()).map(|n| n as usize);
+                let replacement = data.get("replacement").and_then(|v| v.as_str());
+                if let (Some(s), Some(e), Some(rep)) = (start, end, replacement)
+                    && s <= e
+                    && e <= src.len()
+                    && src.is_char_boundary(s)
+                    && src.is_char_boundary(e)
+                {
+                    let mut out = String::with_capacity(src.len() + rep.len());
+                    out.push_str(&src[..s]);
+                    out.push_str(rep);
+                    out.push_str(&src[e..]);
+                    Some(out)
+                } else {
+                    None
+                }
+            }
+            "wrap_for" | "wrap_if" | "wrap_try" => {
+                let start = data.get("start").and_then(|v| v.as_u64()).map(|n| n as usize);
+                let end = data.get("end").and_then(|v| v.as_u64()).map(|n| n as usize);
+                if let (Some(s), Some(e)) = (start, end)
+                    && s < e
+                    && e <= src.len()
+                    && src.is_char_boundary(s)
+                    && src.is_char_boundary(e)
+                {
+                    let line_start = src[..s].rfind('\n').map_or(0, |idx| idx + 1);
+                    let indent: String = src[line_start..s]
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .collect();
+                    let body = src[s..e]
+                        .lines()
+                        .map(|l| format!("{indent}  {}", l.trim_start()))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let wrapped = match kind {
+                        "wrap_for" => format!("for (let i = 0; i < count; i++) {{\n{body}\n{indent}}}"),
+                        "wrap_if" => format!("if (condition) {{\n{body}\n{indent}}}"),
+                        _ => format!("try {{\n{body}\n{indent}}} catch (err) {{\n{indent}  Logger.warn(String(err));\n{indent}}}"),
+                    };
+                    let mut out = String::with_capacity(src.len() + wrapped.len());
+                    out.push_str(&src[..s]);
+                    out.push_str(&wrapped);
+                    out.push_str(&src[e..]);
+                    Some(out)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        if let Some(updated) = next_src {
+            state.update(cx, |editor, cx| {
+                editor.replace_all(updated, window, cx);
+            });
+        }
+        Task::ready(Ok(()))
+    }
+}
+
+/// Pure Quick Fix / Code Action generator (also unit-tested directly).
+pub fn compute_code_actions(
+    src: &str,
+    range: Range<usize>,
+    node_ctx: &EditorNodeContext,
+) -> Vec<CodeAction> {
+    let mut actions = Vec::new();
+
+    // 1. Typo fix for an unknown `input.*('...')` port near the cursor
+    for call in find_input_port_calls(src) {
+        let known = node_ctx.inputs.iter().any(|p| p.id == call.port_name);
+        if !known
+            && call.span.start.saturating_sub(8) <= range.end
+            && range.start <= call.span.end + 8
+            && let Some(best) = closest_port_name(&call.port_name, &node_ctx.inputs)
+        {
+            actions.push(CodeAction {
+                title: format!("Replace '{}' with wired input '{best}'", call.port_name),
+                kind: Some(CodeActionKind::QUICKFIX),
+                is_preferred: Some(true),
+                data: Some(serde_json::json!({
+                    "kind": "fix_port_typo",
+                    "start": call.span.start,
+                    "end": call.span.end,
+                    "replacement": best,
+                })),
+                ..Default::default()
+            });
+        }
+    }
+
+    // 2. Missing `return { ... };` statement when node has declared outputs
+    if !node_ctx.outputs.is_empty() && !src.contains("return") {
+        let names: Vec<&str> = node_ctx.outputs.iter().map(|p| p.id.as_str()).collect();
+        actions.push(CodeAction {
+            title: format!("Insert `return {{ {} }};`", names.join(", ")),
+            kind: Some(CodeActionKind::QUICKFIX),
+            is_preferred: Some(true),
+            data: Some(serde_json::json!({ "kind": "insert_return" })),
+            ..Default::default()
+        });
+    }
+
+    // 3. Insert missing wired input declarations
+    let missing_count = node_ctx
+        .inputs
+        .iter()
+        .filter(|p| {
+            !src.contains(&format!("'{}'", p.id)) && !src.contains(&format!("\"{}\"", p.id))
+        })
+        .count();
+    if missing_count > 0 {
+        actions.push(CodeAction {
+            title: if missing_count == 1 {
+                "Insert missing wired input declaration".to_owned()
+            } else {
+                format!("Insert {missing_count} missing wired input declarations")
+            },
+            kind: Some(CodeActionKind::QUICKFIX),
+            data: Some(serde_json::json!({ "kind": "insert_missing_inputs" })),
+            ..Default::default()
+        });
+    }
+
+    // 4. Wrap non-empty selection in `for`, `if`, or `try / catch`
+    if range.start < range.end && range.end <= src.len() {
+        actions.push(CodeAction {
+            title: "Wrap selection in `for` loop".to_owned(),
+            kind: Some(CodeActionKind::REFACTOR),
+            data: Some(serde_json::json!({ "kind": "wrap_for", "start": range.start, "end": range.end })),
+            ..Default::default()
+        });
+        actions.push(CodeAction {
+            title: "Wrap selection in `if` block".to_owned(),
+            kind: Some(CodeActionKind::REFACTOR),
+            data: Some(serde_json::json!({ "kind": "wrap_if", "start": range.start, "end": range.end })),
+            ..Default::default()
+        });
+        actions.push(CodeAction {
+            title: "Wrap selection in `try / catch`".to_owned(),
+            kind: Some(CodeActionKind::REFACTOR),
+            data: Some(serde_json::json!({ "kind": "wrap_try", "start": range.start, "end": range.end })),
+            ..Default::default()
+        });
+    }
+
+    // 5. Format document
+    if !src.trim().is_empty() {
+        let formatted = format_flow_script(src);
+        if formatted != src {
+            actions.push(CodeAction {
+                title: "Format script".to_owned(),
+                kind: Some(CodeActionKind::SOURCE),
+                data: Some(serde_json::json!({ "kind": "format" })),
+                ..Default::default()
+            });
+        }
+    }
+
+    actions
+}
+
+// ============================================================================
+// 4d. Pure-Rust Auto-Formatter & `Cmd+/` Comment Toggle
+// ============================================================================
+
+/// Pure-Rust indentation & whitespace formatter for TypeScript / Psychoscript node scripts.
+///
+/// Preserves string literals, template literals, and comments verbatim while normalizing
+/// 2-space bracket indentation, trimming trailing spaces, and collapsing excess blank lines.
+pub fn format_flow_script(src: &str) -> String {
+    let normalized = src.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut indent_level: i32 = 0;
+    let mut in_block_comment = false;
+    let mut in_template_str = false;
+    let mut prev_blank = false;
+
+    for raw_line in normalized.split('\n') {
+        if in_template_str {
+            out_lines.push(raw_line.trim_end().to_owned());
+            let mut escaped = false;
+            for b in raw_line.bytes() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if b == b'\\' {
+                    escaped = true;
+                } else if b == b'`' {
+                    in_template_str = false;
+                }
+            }
+            prev_blank = false;
+            continue;
+        }
+
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if !prev_blank && !out_lines.is_empty() {
+                out_lines.push(String::new());
+                prev_blank = true;
+            }
+            continue;
+        }
+        prev_blank = false;
+
+        // Count leading closing delimiters (`}`, `]`, `)`) to dedent this line first.
+        let mut leading_closes = 0i32;
+        if !in_block_comment {
+            for ch in trimmed.chars() {
+                if matches!(ch, '}' | ']' | ')') {
+                    leading_closes += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let is_case_label = !in_block_comment
+            && (trimmed.starts_with("case ") || trimmed.starts_with("default:"));
+        let line_indent = (indent_level - leading_closes - i32::from(is_case_label)).max(0);
+
+        let prefix = "  ".repeat(line_indent as usize);
+        if in_block_comment {
+            if trimmed.starts_with('*') {
+                out_lines.push(format!("{prefix} {trimmed}"));
+            } else {
+                out_lines.push(format!("{prefix}{trimmed}"));
+            }
+        } else {
+            out_lines.push(format!("{prefix}{trimmed}"));
+        }
+
+        // Scan the line for net bracket balance outside strings & comments.
+        let bytes = trimmed.as_bytes();
+        let mut i = 0usize;
+        let mut net_delta = 0i32;
+        let mut quote: Option<u8> = None;
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_block_comment {
+                if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(q) = quote {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'/' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'/' {
+                    break;
+                }
+                if bytes[i + 1] == b'*' {
+                    in_block_comment = true;
+                    i += 2;
+                    continue;
+                }
+            }
+            match b {
+                b'\'' | b'"' => quote = Some(b),
+                b'`' => {
+                    // Track inline vs multi-line template literals
+                    let mut j = i + 1;
+                    let mut closed = false;
+                    while j < bytes.len() {
+                        if bytes[j] == b'\\' {
+                            j += 2;
+                            continue;
+                        }
+                        if bytes[j] == b'`' {
+                            closed = true;
+                            i = j + 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if !closed {
+                        in_template_str = true;
+                        break;
+                    }
+                    continue;
+                }
+                b'{' | b'[' | b'(' => net_delta += 1,
+                b'}' | b']' | b')' => net_delta -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+
+        indent_level = (indent_level + net_delta).max(0);
+    }
+
+    while out_lines.last().is_some_and(|l| l.is_empty()) {
+        out_lines.pop();
+    }
+    let mut result = out_lines.join("\n");
+    if src.ends_with('\n') && !result.is_empty() {
+        result.push('\n');
+    }
+    result
+}
+
+/// Toggle `// ` line comments on every line intersecting `selection` (`Cmd+/`).
+///
+/// Returns `(updated_source, new_cursor_offset)`.
+pub fn toggle_line_comments(src: &str, selection: Range<usize>) -> (String, usize) {
+    let safe_start = selection.start.min(src.len());
+    let safe_end = selection.end.min(src.len()).max(safe_start);
+    let block_start = src[..safe_start].rfind('\n').map_or(0, |i| i + 1);
+    let effective_end = if safe_end > safe_start && src.as_bytes().get(safe_end - 1) == Some(&b'\n') {
+        safe_end - 1
+    } else {
+        safe_end
+    };
+    let block_end = src[effective_end..]
+        .find('\n')
+        .map_or(src.len(), |rel| effective_end + rel);
+
+    let slice = &src[block_start..block_end];
+    let lines: Vec<&str> = slice.split('\n').collect();
+    let non_empty: Vec<&&str> = lines.iter().filter(|l| !l.trim().is_empty()).collect();
+    let all_commented = !non_empty.is_empty()
+        && non_empty
+            .iter()
+            .all(|l| l.trim_start().starts_with("//"));
+
+    let min_indent = non_empty
+        .iter()
+        .map(|l| l.len() - l.trim_start().len())
+        .min()
+        .unwrap_or(0);
+
+    let toggled: Vec<String> = lines
+        .into_iter()
+        .map(|line| {
+            if line.trim().is_empty() {
+                line.to_owned()
+            } else if all_commented {
+                let ws = line.len() - line.trim_start().len();
+                let rest = &line[ws..];
+                let stripped = rest
+                    .strip_prefix("// ")
+                    .or_else(|| rest.strip_prefix("//"))
+                    .unwrap_or(rest);
+                format!("{}{}", &line[..ws], stripped)
+            } else {
+                let split_at = min_indent.min(line.len());
+                format!("{}// {}", &line[..split_at], &line[split_at..])
+            }
+        })
+        .collect();
+
+    let replaced = toggled.join("\n");
+    let delta = replaced.len() as isize - slice.len() as isize;
+    let new_cursor = (safe_end as isize + delta).clamp(0, (src.len() as isize + delta).max(0)) as usize;
+
+    let mut out = String::with_capacity((src.len() as isize + delta).max(0) as usize);
+    out.push_str(&src[..block_start]);
+    out.push_str(&replaced);
+    out.push_str(&src[block_end..]);
+    (out, new_cursor)
+}
+
+#[derive(Clone, Debug)]
+struct InputPortCall {
+    port_name: String,
+    span: Range<usize>,
+}
+
+fn find_input_port_calls(src: &str) -> Vec<InputPortCall> {
+    let mut calls = Vec::new();
+    let bytes = src.as_bytes();
+    let mut idx = 0usize;
+    while let Some(rel) = src[idx..].find("input.") {
+        let pos = idx + rel;
+        let prev_ok = pos == 0 || !is_ident_continue(bytes[pos - 1]);
+        idx = pos + 6;
+        if !prev_ok {
+            continue;
+        }
+        // Scan method name after `input.`
+        let m_start = idx;
+        while idx < bytes.len() && is_ident_continue(bytes[idx]) {
+            idx += 1;
+        }
+        if idx == m_start {
+            continue;
+        }
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() || bytes[idx] != b'(' {
+            continue;
+        }
+        idx += 1;
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() || !matches!(bytes[idx], b'\'' | b'"') {
+            continue;
+        }
+        let quote = bytes[idx];
+        let str_start = idx + 1;
+        let mut str_end = str_start;
+        while str_end < bytes.len() && bytes[str_end] != quote && bytes[str_end] != b'\n' {
+            str_end += 1;
+        }
+        if str_end < bytes.len() && bytes[str_end] == quote && str_end > str_start {
+            calls.push(InputPortCall {
+                port_name: src[str_start..str_end].to_owned(),
+                span: str_start..str_end,
+            });
+            idx = str_end + 1;
+        }
+    }
+    calls
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1)
+                .min(curr[j] + 1)
+                .min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+fn closest_port_name<'a>(typed: &str, ports: &'a [PortHint]) -> Option<&'a str> {
+    let typed_l = typed.to_ascii_lowercase();
+    ports
+        .iter()
+        .map(|p| (p.id.as_str(), edit_distance(&typed_l, &p.id.to_ascii_lowercase())))
+        .filter(|(id, dist)| *dist <= 3.max(id.len() / 2))
+        .min_by_key(|(_, dist)| *dist)
+        .map(|(id, _)| id)
 }
 
 // ============================================================================
@@ -2350,6 +3489,33 @@ pub fn analyze_flow_script(
         summary.warnings += 1;
     }
 
+    // Check `input.<method>('port')` references against declared input ports
+    if !node_ctx.inputs.is_empty() {
+        for call in find_input_port_calls(&src) {
+            if !node_ctx.inputs.iter().any(|p| p.id == call.port_name) {
+                let p0 = rope.offset_to_position(call.span.start);
+                let p1 = rope.offset_to_position(call.span.end);
+                let msg = match closest_port_name(&call.port_name, &node_ctx.inputs) {
+                    Some(suggestion) => format!(
+                        "Unknown input port `{}` — did you mean `{suggestion}`? (Cmd+. for Quick Fix)",
+                        call.port_name
+                    ),
+                    None => format!(
+                        "Input port `{}` is not declared on this node (use Sync from Code to add it)",
+                        call.port_name
+                    ),
+                };
+                diags.push(
+                    Diagnostic::new(p0..p1, msg)
+                        .with_severity(DiagnosticSeverity::Warning)
+                        .with_source("flow"),
+                );
+                summary.warnings += 1;
+            }
+        }
+    }
+
+    summary.positions = diags.iter().map(|d| d.range.start).collect();
     (diags, summary)
 }
 
@@ -2496,5 +3662,84 @@ return { schematic: field!.voxelize(mat) };"#;
 
         let sig = active_signature_hint("Material.oklabGradient('#38", 26);
         assert!(sig.as_deref().unwrap_or("").contains("oklabGradient"));
+    }
+
+    #[test]
+    fn expands_indented_for_snippet_and_option_bag_completions() {
+        let ctx = EditorNodeContext {
+            inputs: vec![PortHint {
+                id: "radius".into(),
+                label: "Radius".into(),
+                type_name: "number".into(),
+            }],
+            outputs: vec![PortHint {
+                id: "schematic".into(),
+                label: "Schematic".into(),
+                type_name: "schematic".into(),
+            }],
+            ..Default::default()
+        };
+
+        let src = "if (true) {\n  for";
+        let rope = Rope::from(src);
+        let items = compute_completions(src, &rope, src.len(), &ctx);
+        let for_item = items.iter().find(|i| i.label == "for").expect("for snippet");
+        let Some(CompletionTextEdit::Edit(edit)) = for_item.text_edit.as_ref() else {
+            panic!("expected text_edit");
+        };
+        assert_eq!(
+            edit.new_text,
+            "for (let i = 0; i < count; i++) {\n    \n  }"
+        );
+
+        let opt_src = "Material.oklabGradient('#fff', '#000', { fam";
+        let opt_rope = Rope::from(opt_src);
+        let opt_items = compute_completions(opt_src, &opt_rope, opt_src.len(), &ctx);
+        assert!(opt_items.iter().any(|i| i.label == "family"));
+    }
+
+    #[test]
+    fn formats_toggles_comments_resolves_definitions_and_quick_fixes() {
+        let messy = "if (true) {\nconst x = 1;\nfor (let i = 0; i < 4; i++) {\nLogger.log(i);\n}\n}";
+        let formatted = format_flow_script(messy);
+        assert_eq!(
+            formatted,
+            "if (true) {\n  const x = 1;\n  for (let i = 0; i < 4; i++) {\n    Logger.log(i);\n  }\n}"
+        );
+        assert_eq!(format_flow_script(&formatted), formatted);
+
+        let (commented, _) = toggle_line_comments("  const a = 1;\n  const b = 2;", 2..20);
+        assert_eq!(commented, "  // const a = 1;\n  // const b = 2;");
+        let (uncommented, _) = toggle_line_comments(&commented, 2..commented.len());
+        assert_eq!(uncommented, "  const a = 1;\n  const b = 2;");
+
+        let def_src = "function makeBox(size) {\n  return size * 2;\n}\nconst v = makeBox(4);";
+        let def_rope = Rope::from(def_src);
+        let use_off = def_src.rfind("makeBox").unwrap() + 2;
+        let defs = compute_definition(def_src, &def_rope, use_off);
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].target_selection_range.start.line, 0);
+
+        let ctx = EditorNodeContext {
+            inputs: vec![PortHint {
+                id: "radius".into(),
+                label: "Radius".into(),
+                type_name: "number".into(),
+            }],
+            outputs: vec![PortHint {
+                id: "schematic".into(),
+                label: "Schematic".into(),
+                type_name: "schematic".into(),
+            }],
+            ..Default::default()
+        };
+        let typo_src = "const r = input.number('radiuz');";
+        let typo_rope = Rope::from(typo_src);
+        let (diags, summary) = analyze_flow_script(&typo_rope, &ctx);
+        assert_eq!(summary.warnings, 2); // missing return + unknown port typo
+        assert_eq!(diags.len(), 2);
+        let actions = compute_code_actions(typo_src, 25..28, &ctx);
+        assert!(actions.iter().any(|a| a.title.contains("radius")));
+        assert!(actions.iter().any(|a| a.title.contains("return { schematic }")));
     }
 }

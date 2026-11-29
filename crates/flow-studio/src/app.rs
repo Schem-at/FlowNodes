@@ -5,7 +5,9 @@ use gpui::{
     Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgba,
 };
 use gpui_component::dock::{DockArea, DockEvent, DockLayout, DockPlacement, InsertTarget, PanelId};
-use gpui_component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_component::input::{
+    Editor, EditorState, Input, InputEvent, InputState, ToggleCodeActions,
+};
 use gpui_graph::{GraphCanvasEvent, GraphCanvasView, GraphHooks, NodeId, Vec2};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -22,7 +24,8 @@ use crate::bundle::pack_flow_bundle;
 use crate::catalog::{PALETTE_PRESETS, PaletteChoice, canonical_block_id, catalog};
 use crate::code_editor::{
     EditorNodeContext, PortHint, ScriptDiagnosticsSummary, active_signature_hint,
-    analyze_flow_script, configure_flow_editor,
+    analyze_flow_script, configure_flow_editor, format_flow_script, input_snippet_for_port,
+    toggle_line_comments,
 };
 use crate::dock::{
     GraphDockPanel, PanelVisibility, StudioContentPanel, StudioPanelKind, WorkspacePreset,
@@ -85,6 +88,7 @@ pub struct FlowStudioView {
     code_input: Entity<EditorState>,
     editor_node_ctx: Arc<RwLock<EditorNodeContext>>,
     editor_diag_summary: ScriptDiagnosticsSummary,
+    editor_diag_jump_ix: usize,
     editor_soft_wrap: bool,
     value_input: Entity<InputState>,
     block_search_input: Entity<InputState>,
@@ -653,6 +657,7 @@ impl FlowStudioView {
             code_input,
             editor_node_ctx,
             editor_diag_summary: ScriptDiagnosticsSummary::default(),
+            editor_diag_jump_ix: 0,
             editor_soft_wrap: true,
             value_input,
             block_search_input,
@@ -900,6 +905,73 @@ impl FlowStudioView {
                 area.set_zoomed_in(node, window, cx);
             }
         });
+        cx.notify();
+    }
+
+    fn format_active_code_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let src = self.code_input.read(cx).value().to_string();
+        let formatted = format_flow_script(&src);
+        if formatted == src {
+            self.status = "Script is already formatted".to_owned();
+            cx.notify();
+            return;
+        }
+        let cursor_pos = self.code_input.read(cx).cursor_position();
+        self.code_input.update(cx, |editor, cx| {
+            editor.replace_all(formatted, window, cx);
+            editor.set_cursor_position(cursor_pos, window, cx);
+        });
+        self.status = "Formatted script".to_owned();
+        cx.notify();
+    }
+
+    fn toggle_active_code_comments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (src, sel) = {
+            let ed = self.code_input.read(cx);
+            (ed.value().to_string(), ed.selected_range())
+        };
+        let (updated, new_cursor_off) = toggle_line_comments(&src, sel);
+        if updated == src {
+            return;
+        }
+        let next_pos = gpui_component::input::RopeExt::offset_to_position(
+            &gpui_component::input::Rope::from(updated.as_str()),
+            new_cursor_off,
+        );
+        self.code_input.update(cx, |editor, cx| {
+            editor.replace_all(updated, window, cx);
+            editor.set_cursor_position(next_pos, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn jump_to_next_diagnostic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let positions = &self.editor_diag_summary.positions;
+        if positions.is_empty() {
+            return;
+        }
+        let idx = self.editor_diag_jump_ix % positions.len();
+        let pos = positions[idx];
+        self.editor_diag_jump_ix = (idx + 1) % positions.len();
+        self.code_input.update(cx, |editor, cx| {
+            editor.set_cursor_position(pos, window, cx);
+        });
+        self.status = format!("Jumped to diagnostic at Ln {}, Col {}", pos.line + 1, pos.character + 1);
+        cx.notify();
+    }
+
+    fn insert_input_port_snippet(
+        &mut self,
+        port: &PortHint,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snippet = format!("{}\n", input_snippet_for_port(port));
+        self.code_input.update(cx, |editor, cx| {
+            editor.focus(window, cx);
+            editor.insert(snippet, window, cx);
+        });
+        self.status = format!("Inserted input reader for '{}'", port.id);
         cx.notify();
     }
 
@@ -4745,7 +4817,7 @@ impl FlowStudioView {
                     }),
             );
 
-            let diag = self.editor_diag_summary;
+            let diag = &self.editor_diag_summary;
             let (diag_label, diag_color) = if diag.errors > 0 {
                 (
                     format!(
@@ -4765,13 +4837,113 @@ impl FlowStudioView {
                 ("OK".to_owned(), SEMANTIC_OK)
             };
 
-            let sig_hint = {
+            let (sig_hint, cursor_pos) = {
                 let st = self.code_input.read(cx);
                 let src = st.value();
-                active_signature_hint(src.as_ref(), st.cursor())
+                (
+                    active_signature_hint(src.as_ref(), st.cursor()),
+                    st.cursor_position(),
+                )
             };
             let wrap_on = self.editor_soft_wrap;
             let is_zoomed = self.dock_area.read(cx).is_zoomed();
+            let has_diags = !self.editor_diag_summary.positions.is_empty();
+            let wired_input_hints: Vec<PortHint> = self
+                .editor_node_ctx
+                .read()
+                .map(|g| g.inputs.clone())
+                .unwrap_or_default();
+
+            let diag_pill = div()
+                .id("code-diag-pill")
+                .h(px(22.0))
+                .px(px(7.0))
+                .rounded(px(5.0))
+                .bg(rgba(BG_SURFACE))
+                .border_1()
+                .border_color(if has_diags {
+                    rgba(BORDER_CONTROL)
+                } else {
+                    rgba(BORDER_SUBTLE)
+                })
+                .when(has_diags, |s| {
+                    s.cursor_pointer()
+                        .hover(|h| h.bg(rgba(BG_SURFACE_HOVER)).border_color(rgba(BORDER_STRONG)))
+                        .active(|a| a.opacity(0.8))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.jump_to_next_diagnostic(window, cx);
+                        }))
+                })
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_xs()
+                .font_family(FONT_MONO)
+                .text_color(rgba(diag_color))
+                .child(
+                    div()
+                        .w(px(5.5))
+                        .h(px(5.5))
+                        .rounded_full()
+                        .bg(rgba(diag_color)),
+                )
+                .child(diag_label);
+
+            let input_chip_bar = (!wired_input_hints.is_empty()).then(|| {
+                let chips: Vec<_> = wired_input_hints
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, port)| {
+                        let port_for_click = port.clone();
+                        div()
+                            .id(SharedString::from(format!("code-port-chip-{idx}")))
+                            .h(px(22.0))
+                            .px(px(7.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .bg(rgba(BG_INSET))
+                            .border_1()
+                            .border_color(rgba(BORDER_SUBTLE))
+                            .hover(|s| {
+                                s.bg(rgba(BG_SURFACE_HOVER))
+                                    .border_color(rgba(BORDER_CONTROL))
+                            })
+                            .active(|s| s.opacity(0.8))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_xs()
+                            .font_family(FONT_MONO)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.insert_input_port_snippet(&port_for_click, window, cx);
+                            }))
+                            .child(icon(StudioIcon::Plus, 10.0, TEXT_MUTED))
+                            .child(
+                                div()
+                                    .text_color(rgba(TEXT_PRIMARY))
+                                    .child(port.id.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgba(TEXT_MUTED))
+                                    .child(format!(":{}", port.type_name)),
+                            )
+                    })
+                    .collect();
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(TEXT_MUTED))
+                            .pr_1()
+                            .child("Inputs:"),
+                    )
+                    .children(chips)
+            });
 
             panel = panel
                 .child(
@@ -4784,88 +4956,125 @@ impl FlowStudioView {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_2()
+                                .gap(px(6.0))
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(rgba(TEXT_MUTED))
-                                        .child("TypeScript / Psychoscript"),
-                                )
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(px(3.0))
-                                        .bg(rgba(BG_SURFACE))
-                                        .border_1()
-                                        .border_color(rgba(BORDER_SUBTLE))
                                         .flex()
                                         .items_center()
-                                        .gap_1()
+                                        .gap(px(5.0))
                                         .text_xs()
-                                        .font_family(FONT_MONO)
-                                        .text_color(rgba(diag_color))
-                                        .child(
-                                            div()
-                                                .w(px(5.0))
-                                                .h(px(5.0))
-                                                .rounded_full()
-                                                .bg(rgba(diag_color)),
-                                        )
-                                        .child(diag_label),
-                                ),
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgba(TEXT_SECONDARY))
+                                        .child(icon(StudioIcon::Code, 13.0, TEXT_MUTED))
+                                        .child("TypeScript"),
+                                )
+                                .child(diag_pill),
                         )
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_1()
+                                .gap(px(4.0))
                                 .child(
+                                    // Quick Fixes (Cmd+.)
                                     div()
-                                        .id("code-btn-suggest")
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(px(3.0))
+                                        .id("code-btn-quickfix")
+                                        .w(px(24.0))
+                                        .h(px(24.0))
+                                        .rounded(px(5.0))
                                         .cursor_pointer()
-                                        .bg(rgba(BG_SURFACE))
-                                        .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
                                         .border_1()
-                                        .border_color(rgba(BORDER_CONTROL))
-                                        .text_xs()
-                                        .text_color(rgba(TEXT_SECONDARY))
+                                        .border_color(if has_diags {
+                                            rgba(BORDER_CONTROL)
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .bg(if has_diags {
+                                            rgba(BG_SURFACE)
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .hover(|s| {
+                                            s.bg(rgba(BG_SURFACE_HOVER))
+                                                .border_color(rgba(BORDER_STRONG))
+                                        })
+                                        .active(|s| s.opacity(0.8))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.code_input.update(cx, |editor, cx| {
                                                 editor.focus(window, cx);
-                                                editor.show_completions(window, cx);
                                             });
+                                            window.dispatch_action(
+                                                Box::new(ToggleCodeActions),
+                                                cx,
+                                            );
                                         }))
-                                        .child("Suggest"),
+                                        .child(icon(
+                                            StudioIcon::Lightbulb,
+                                            13.0,
+                                            if has_diags {
+                                                SEMANTIC_WARN
+                                            } else {
+                                                TEXT_MUTED
+                                            },
+                                        )),
                                 )
                                 .child(
+                                    // Auto-Format (Cmd+Shift+F)
+                                    div()
+                                        .id("code-btn-format")
+                                        .h(px(24.0))
+                                        .px(px(7.0))
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .bg(rgba(BG_SURFACE))
+                                        .hover(|s| {
+                                            s.bg(rgba(BG_SURFACE_HOVER))
+                                                .border_color(rgba(BORDER_STRONG))
+                                        })
+                                        .active(|s| s.opacity(0.8))
+                                        .border_1()
+                                        .border_color(rgba(BORDER_CONTROL))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .text_xs()
+                                        .text_color(rgba(TEXT_SECONDARY))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.format_active_code_editor(window, cx);
+                                        }))
+                                        .child(icon(StudioIcon::Wand, 12.0, TEXT_SECONDARY))
+                                        .child("Format"),
+                                )
+                                .child(
+                                    // Soft Wrap icon toggle
                                     div()
                                         .id("code-btn-wrap")
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(px(3.0))
+                                        .w(px(24.0))
+                                        .h(px(24.0))
+                                        .rounded(px(5.0))
                                         .cursor_pointer()
                                         .bg(if wrap_on {
                                             rgba(BG_SURFACE_ACTIVE)
                                         } else {
                                             rgba(BG_SURFACE)
                                         })
-                                        .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                        .hover(|s| {
+                                            s.bg(rgba(BG_SURFACE_HOVER))
+                                                .border_color(rgba(BORDER_STRONG))
+                                        })
+                                        .active(|s| s.opacity(0.8))
                                         .border_1()
                                         .border_color(if wrap_on {
                                             rgba(BORDER_ACTIVE)
                                         } else {
                                             rgba(BORDER_CONTROL)
                                         })
-                                        .text_xs()
-                                        .text_color(if wrap_on {
-                                            rgba(TEXT_PRIMARY)
-                                        } else {
-                                            rgba(TEXT_SECONDARY)
-                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.editor_soft_wrap = !this.editor_soft_wrap;
                                             let next = this.editor_soft_wrap;
@@ -4874,36 +5083,43 @@ impl FlowStudioView {
                                             });
                                             cx.notify();
                                         }))
-                                        .child("Wrap"),
+                                        .child(icon(
+                                            StudioIcon::WrapText,
+                                            13.0,
+                                            if wrap_on {
+                                                TEXT_PRIMARY
+                                            } else {
+                                                TEXT_MUTED
+                                            },
+                                        )),
                                 )
                                 .child(
+                                    // Maximize / Restore editor pane
                                     div()
                                         .id("code-btn-wide")
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(px(3.0))
+                                        .w(px(24.0))
+                                        .h(px(24.0))
+                                        .rounded(px(5.0))
                                         .cursor_pointer()
                                         .bg(if is_zoomed {
                                             rgba(BG_SURFACE_ACTIVE)
                                         } else {
                                             rgba(BG_SURFACE)
                                         })
-                                        .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                        .hover(|s| {
+                                            s.bg(rgba(BG_SURFACE_HOVER))
+                                                .border_color(rgba(BORDER_STRONG))
+                                        })
+                                        .active(|s| s.opacity(0.8))
                                         .border_1()
                                         .border_color(if is_zoomed {
                                             rgba(BORDER_ACTIVE)
                                         } else {
                                             rgba(BORDER_CONTROL)
                                         })
-                                        .text_xs()
-                                        .text_color(if is_zoomed {
-                                            rgba(TEXT_PRIMARY)
-                                        } else {
-                                            rgba(TEXT_SECONDARY)
-                                        })
                                         .flex()
                                         .items_center()
-                                        .gap_1()
+                                        .justify_center()
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.toggle_panel_zoom(
                                                 StudioPanelKind::Inspect,
@@ -4917,17 +5133,43 @@ impl FlowStudioView {
                                             } else {
                                                 StudioIcon::Maximize
                                             },
-                                            11.5,
-                                            if is_zoomed { TEXT_PRIMARY } else { TEXT_SECONDARY },
-                                        ))
-                                        .child(if is_zoomed { "Restore" } else { "Maximize" }),
+                                            12.5,
+                                            if is_zoomed {
+                                                TEXT_PRIMARY
+                                            } else {
+                                                TEXT_SECONDARY
+                                            },
+                                        )),
                                 ),
                         ),
                 )
+                .children(input_chip_bar)
                 .child(
                     div()
                         .flex_1()
                         .min_h(px(240.0))
+                        .on_key_down(cx.listener(
+                            |this, event: &gpui::KeyDownEvent, window, cx| {
+                                let cmd = event.keystroke.modifiers.platform
+                                    || event.keystroke.modifiers.control;
+                                if !cmd {
+                                    return;
+                                }
+                                let key = event.keystroke.key.as_str();
+                                if key == "enter" {
+                                    cx.stop_propagation();
+                                    this.run_current_flow(window, cx);
+                                } else if key == "/" {
+                                    cx.stop_propagation();
+                                    this.toggle_active_code_comments(window, cx);
+                                } else if event.keystroke.modifiers.shift
+                                    && key.eq_ignore_ascii_case("f")
+                                {
+                                    cx.stop_propagation();
+                                    this.format_active_code_editor(window, cx);
+                                }
+                            },
+                        ))
                         .child(Editor::new(&self.code_input).h_full()),
                 )
                 .child(
@@ -4938,18 +5180,39 @@ impl FlowStudioView {
                         .bg(rgba(BG_INSET))
                         .border_1()
                         .border_color(rgba(BORDER_SUBTLE))
-                        .text_xs()
-                        .when(sig_hint.is_some(), |el| el.font_family(FONT_MONO))
-                        .text_color(if sig_hint.is_some() {
-                            rgba(TEXT_PRIMARY)
-                        } else {
-                            rgba(TEXT_MUTED)
-                        })
-                        .truncate()
-                        .child(sig_hint.unwrap_or_else(|| {
-                            "Ctrl+Space: autocomplete • Tab: accept ghost hint • Hover: docs • Cmd/Ctrl+F: find"
-                                .to_owned()
-                        })),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .when(sig_hint.is_some(), |el| el.font_family(FONT_MONO))
+                                .text_color(if sig_hint.is_some() {
+                                    rgba(TEXT_PRIMARY)
+                                } else {
+                                    rgba(TEXT_MUTED)
+                                })
+                                .truncate()
+                                .child(sig_hint.unwrap_or_else(|| {
+                                    "Cmd+Enter Run • Cmd+Shift+F Format • Cmd+/ Comment • Cmd+. Fix • Cmd+Click Def"
+                                        .to_owned()
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_family(FONT_MONO)
+                                .text_color(rgba(TEXT_MUTED))
+                                .child(format!(
+                                    "Ln {}, Col {}",
+                                    cursor_pos.line + 1,
+                                    cursor_pos.character + 1
+                                )),
+                        ),
                 );
         } else if matches!(node.node_type.as_str(), "output" | "preview" | "export") {
             if node.node_type != "export" {
