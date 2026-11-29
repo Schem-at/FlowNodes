@@ -1185,11 +1185,20 @@ impl GraphCanvasView {
                 cx.emit(GraphCanvasEvent::SelectionChanged);
                 cx.notify();
             }
-            "h" if !cmd => self.set_pan_mode(true, cx),
-            "v" if !cmd => self.set_pan_mode(false, cx),
-            "space" if !self.space_panning => {
-                self.space_panning = true;
-                cx.notify();
+            "h" if !cmd => {
+                cx.stop_propagation();
+                self.set_pan_mode(true, cx);
+            }
+            "v" if !cmd => {
+                cx.stop_propagation();
+                self.set_pan_mode(false, cx);
+            }
+            "space" => {
+                cx.stop_propagation();
+                if !self.space_panning {
+                    self.space_panning = true;
+                    cx.notify();
+                }
             }
             _ => {}
         }

@@ -3637,134 +3637,65 @@ pub fn extract_hex_colors(src: &str, rope: &Rope) -> Vec<ColorInformation> {
 // 6. Live Diagnostics + Signature Hint Helper
 // ============================================================================
 
-/// Lint a Flow TypeScript / Psychoscript node body and produce LSP diagnostics.
+/// Lint a Flow TypeScript / Psychoscript node body using the real Oxc TypeScript parser
+/// plus Flow-specific port & return checks, producing pinpoint LSP diagnostics.
 pub fn analyze_flow_script(
     rope: &Rope,
     node_ctx: &EditorNodeContext,
 ) -> (Vec<Diagnostic>, ScriptDiagnosticsSummary) {
     let src = rope.to_string();
-    let bytes = src.as_bytes();
     let mut diags: Vec<Diagnostic> = Vec::new();
     let mut summary = ScriptDiagnosticsSummary::default();
 
-    let mut stack: Vec<(u8, usize)> = Vec::new();
-    let mut i = 0usize;
-    let mut in_line_comment = false;
-    let mut in_block_comment = false;
-    let mut in_quote: Option<(u8, usize)> = None;
+    // 1. Full TypeScript/JavaScript syntax parse via `oxc_parser`
+    if !src.trim().is_empty() {
+        const WRAP_HEADER: &str = "async function __flow__() {\n";
+        const WRAP_FOOTER: &str = "\n}\n";
+        let mut wrapped = String::with_capacity(WRAP_HEADER.len() + src.len() + WRAP_FOOTER.len());
+        wrapped.push_str(WRAP_HEADER);
+        wrapped.push_str(&src);
+        wrapped.push_str(WRAP_FOOTER);
 
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_line_comment {
-            if b == b'\n' {
-                in_line_comment = false;
+        let allocator = oxc_allocator::Allocator::default();
+        let source_type = oxc_span::SourceType::ts();
+        let ret = oxc_parser::Parser::new(&allocator, &wrapped, source_type).parse();
+
+        for err in ret.diagnostics {
+            let (raw_start, raw_len) = err
+                .labels
+                .first()
+                .map(|lbl| (lbl.offset() as usize, lbl.len() as usize))
+                .unwrap_or((WRAP_HEADER.len(), 1));
+
+            let mut start = raw_start.saturating_sub(WRAP_HEADER.len()).min(src.len());
+            while start > 0 && !src.is_char_boundary(start) {
+                start -= 1;
             }
-            i += 1;
-            continue;
-        }
-        if in_block_comment {
-            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                in_block_comment = false;
-                i += 2;
-            } else {
-                i += 1;
+            let mut end = (start + raw_len.max(1)).min(src.len());
+            while end < src.len() && !src.is_char_boundary(end) {
+                end += 1;
             }
-            continue;
-        }
-        if let Some((q, q_start)) = in_quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                in_quote = None;
-            } else if b == b'\n' && q != b'`' {
-                let p0 = rope.offset_to_position(q_start);
-                let p1 = rope.offset_to_position(i);
-                diags.push(
-                    Diagnostic::new(p0..p1, "Unterminated string literal")
-                        .with_severity(DiagnosticSeverity::Error)
-                        .with_source("flow"),
-                );
-                summary.errors += 1;
-                in_quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() {
-            if bytes[i + 1] == b'/' {
-                in_line_comment = true;
-                i += 2;
-                continue;
-            }
-            if bytes[i + 1] == b'*' {
-                in_block_comment = true;
-                i += 2;
-                continue;
-            }
-        }
-        match b {
-            b'\'' | b'"' | b'`' => in_quote = Some((b, i)),
-            b'(' | b'[' | b'{' => stack.push((b, i)),
-            b')' | b']' | b'}' => {
-                let expected_open = match b {
-                    b')' => b'(',
-                    b']' => b'[',
-                    _ => b'{',
-                };
-                match stack.last().copied() {
-                    Some((open, _)) if open == expected_open => {
-                        stack.pop();
-                    }
-                    _ => {
-                        let p0 = rope.offset_to_position(i);
-                        let p1 = rope.offset_to_position((i + 1).min(bytes.len()));
-                        diags.push(
-                            Diagnostic::new(
-                                p0..p1,
-                                format!("Unexpected closing `{}`", b as char),
-                            )
-                            .with_severity(DiagnosticSeverity::Error)
-                            .with_source("flow"),
-                        );
-                        summary.errors += 1;
-                    }
+            if end == start && start > 0 {
+                let mut prev = start - 1;
+                while prev > 0 && !src.is_char_boundary(prev) {
+                    prev -= 1;
                 }
+                start = prev;
             }
-            _ => {}
+
+            let p0 = rope.offset_to_position(start);
+            let p1 = rope.offset_to_position(end);
+            let msg = err.message.to_string();
+            diags.push(
+                Diagnostic::new(p0..p1, msg)
+                    .with_severity(DiagnosticSeverity::Error)
+                    .with_source("ts"),
+            );
+            summary.errors += 1;
         }
-        i += 1;
     }
 
-    if let Some((q, q_start)) = in_quote {
-        let p0 = rope.offset_to_position(q_start);
-        let p1 = rope.offset_to_position(bytes.len());
-        diags.push(
-            Diagnostic::new(p0..p1, format!("Unterminated `{}` literal", q as char))
-                .with_severity(DiagnosticSeverity::Error)
-                .with_source("flow"),
-        );
-        summary.errors += 1;
-    }
-
-    for (open, pos) in stack {
-        let close = match open {
-            b'(' => ')',
-            b'[' => ']',
-            _ => '}',
-        };
-        let p0 = rope.offset_to_position(pos);
-        let p1 = rope.offset_to_position((pos + 1).min(bytes.len()));
-        diags.push(
-            Diagnostic::new(p0..p1, format!("Unclosed `{}` — expected `{close}`", open as char))
-                .with_severity(DiagnosticSeverity::Error)
-                .with_source("flow"),
-        );
-        summary.errors += 1;
-    }
-
-    // Check for missing `return` when node declares output ports
+    // 2. Check for missing `return` when node declares output ports
     if !src.trim().is_empty() && !node_ctx.outputs.is_empty() && !src.contains("return") {
         let last_line = src.lines().count().saturating_sub(1) as u32;
         let expected: Vec<&str> = node_ctx.outputs.iter().map(|p| p.id.as_str()).collect();
@@ -3782,7 +3713,7 @@ pub fn analyze_flow_script(
         summary.warnings += 1;
     }
 
-    // Check `input.<method>('port')` references against declared input ports
+    // 3. Check `input.<method>('port')` references against declared input ports
     if !node_ctx.inputs.is_empty() {
         for call in find_input_port_calls(&src) {
             if !node_ctx.inputs.iter().any(|p| p.id == call.port_name) {
@@ -4060,5 +3991,18 @@ return { schematic: field!.voxelize(mat) };"#;
         let actions = compute_code_actions(typo_src, 25..28, &ctx);
         assert!(actions.iter().any(|a| a.title.contains("radius")));
         assert!(actions.iter().any(|a| a.title.contains("return { schematic }")));
+
+        // Real TypeScript syntax validation via Oxc catches invalid statements like `let 1 = a;`
+        let bad_ts = "const field = input.field('field');\nlet 1 = a;\nreturn { schematic: field };";
+        let bad_rope = Rope::from(bad_ts);
+        let (bad_diags, bad_summary) = analyze_flow_script(&bad_rope, &EditorNodeContext::default());
+        assert!(bad_summary.errors >= 1, "expected Oxc syntax error for `let 1 = a;`");
+        assert_eq!(bad_diags[0].range.start.line, 1);
+
+        // Valid TypeScript with non-null assertions & top-level return parses cleanly with 0 errors
+        let good_ts = "const field = input.field('field');\nconst schematic = field!.voxelize(mat, { name: 'SDF' });\nreturn { schematic, definition: { blocks: schematic.blockCount() } };";
+        let good_rope = Rope::from(good_ts);
+        let (_, good_summary) = analyze_flow_script(&good_rope, &EditorNodeContext::default());
+        assert_eq!(good_summary.errors, 0);
     }
 }
