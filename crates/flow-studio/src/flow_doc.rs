@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
+use crate::theme::*;
+
 pub const FLOW_FORMAT: u32 = 3;
 pub const SECTION_HANDLE: &str = "section";
 
@@ -234,6 +236,12 @@ impl FlowNode {
     pub fn set_code(&mut self, code: String) {
         if let Some(obj) = self.data.as_object_mut() {
             obj.insert("code".to_owned(), Value::String(code));
+        }
+    }
+
+    pub fn set_label(&mut self, label: String) {
+        if let Some(obj) = self.data.as_object_mut() {
+            obj.insert("label".to_owned(), Value::String(label));
         }
     }
 
@@ -1132,28 +1140,536 @@ pub enum NodeTemplate {
     Unbundle,
 }
 
-impl NodeTemplate {
-    pub const ALL: &'static [(NodeTemplate, &'static str, &'static str)] = &[
-        (NodeTemplate::InputNumber, "Number Input", "input"),
-        (NodeTemplate::InputBoolean, "Boolean Toggle", "input"),
-        (NodeTemplate::InputString, "String Input", "input"),
-        (NodeTemplate::InputBlock, "Minecraft Block", "input"),
-        (NodeTemplate::InputPalette, "Block Palette", "input"),
-        (NodeTemplate::InputEnum, "Enum Select", "input"),
-        (NodeTemplate::InputSet, "Multi-Select Set", "input"),
-        (NodeTemplate::InputVec3, "Vec3 (X/Y/Z)", "input"),
-        (NodeTemplate::InputFile, "File / Schematic Input", "file"),
-        (NodeTemplate::Code, "Script (Code)", "code"),
-        (NodeTemplate::Output, "Output", "output"),
-        (NodeTemplate::Preview, "Preview Viewer", "preview"),
-        (NodeTemplate::Export, "Export (.schem)", "export"),
-        (NodeTemplate::Constant, "Constant", "const"),
-        (NodeTemplate::Branch, "Branch", "ctrl"),
-        (NodeTemplate::Switch, "Switch", "ctrl"),
-        (NodeTemplate::Repeat, "Repeat", "ctrl"),
-        (NodeTemplate::Bundle, "Bundle Object", "obj"),
-        (NodeTemplate::Unbundle, "Unbundle Object", "obj"),
+/// Category grouping for the searchable Add-Node palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeCategory {
+    Inputs,
+    Compute,
+    Data,
+    Outputs,
+}
+
+impl NodeCategory {
+    pub const ALL: &'static [NodeCategory] = &[
+        NodeCategory::Inputs,
+        NodeCategory::Compute,
+        NodeCategory::Data,
+        NodeCategory::Outputs,
     ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            NodeCategory::Inputs => "Inputs",
+            NodeCategory::Compute => "Compute & Logic",
+            NodeCategory::Data => "Data & Objects",
+            NodeCategory::Outputs => "Outputs & Media",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            NodeCategory::Inputs => "Inputs",
+            NodeCategory::Compute => "Compute",
+            NodeCategory::Data => "Data",
+            NodeCategory::Outputs => "Outputs",
+        }
+    }
+}
+
+/// Rich catalog metadata for each template in the Add-Node palette.
+#[derive(Clone, Copy, Debug)]
+pub struct NodeTemplateMeta {
+    pub template: NodeTemplate,
+    pub label: &'static str,
+    pub category: NodeCategory,
+    pub description: &'static str,
+    pub accent_rgba: u32,
+}
+
+impl NodeTemplate {
+    pub const CATALOG: &'static [NodeTemplateMeta] = &[
+        // Inputs
+        NodeTemplateMeta {
+            template: NodeTemplate::InputNumber,
+            label: "Number Slider",
+            category: NodeCategory::Inputs,
+            description: "Numeric input with min, max, step & slider",
+            accent_rgba: PIGMENT_NUMBER,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::InputBoolean,
+            label: "Toggle",
+            category: NodeCategory::Inputs,
+            description: "Boolean on/off switch",
+            accent_rgba: PIGMENT_BOOLEAN,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::InputString,
+            label: "Text",
+            category: NodeCategory::Inputs,
+            description: "Single or multiline text field",
+            accent_rgba: PIGMENT_STRING,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::InputBlock,
+            label: "Minecraft Block",
+            category: NodeCategory::Inputs,
+            description: "Searchable Minecraft block picker",
+            accent_rgba: PIGMENT_BLOCK,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::InputPalette,
+            label: "Block Palette",
+            category: NodeCategory::Inputs,
+            description: "Block preset with color swatches",
+            accent_rgba: PIGMENT_BLOCK,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::InputEnum,
+            label: "Dropdown (Enum)",
+            category: NodeCategory::Inputs,
+            description: "Single-choice list of options",
+            accent_rgba: PIGMENT_ENUM,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::InputSet,
+            label: "Multi-Select (Set)",
+            category: NodeCategory::Inputs,
+            description: "Toggleable option chips",
+            accent_rgba: PIGMENT_ENUM,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::InputVec3,
+            label: "Vector 3 (X/Y/Z)",
+            category: NodeCategory::Inputs,
+            description: "3D coordinate triple [x, y, z]",
+            accent_rgba: PIGMENT_VEC3,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::InputFile,
+            label: "File / Schematic",
+            category: NodeCategory::Inputs,
+            description: "Upload .schem, .litematic, or image",
+            accent_rgba: PIGMENT_IMAGE,
+        },
+        // Compute & Logic
+        NodeTemplateMeta {
+            template: NodeTemplate::Code,
+            label: "Code Script",
+            category: NodeCategory::Compute,
+            description: "TypeScript / Psychoscript compute node",
+            accent_rgba: PIGMENT_SCHEMATIC,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::Constant,
+            label: "Constant",
+            category: NodeCategory::Compute,
+            description: "Fixed number, string, or JSON value",
+            accent_rgba: PIGMENT_ENUM,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::Branch,
+            label: "Branch (If / Else)",
+            category: NodeCategory::Compute,
+            description: "Conditional execution gate",
+            accent_rgba: PIGMENT_BOOLEAN,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::Switch,
+            label: "Switch",
+            category: NodeCategory::Compute,
+            description: "Select between true/false inputs",
+            accent_rgba: PIGMENT_BOOLEAN,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::Repeat,
+            label: "Repeat",
+            category: NodeCategory::Compute,
+            description: "Run an iterative loop N times",
+            accent_rgba: PIGMENT_BLOCK,
+        },
+        // Data & Objects
+        NodeTemplateMeta {
+            template: NodeTemplate::Bundle,
+            label: "Bundle Object",
+            category: NodeCategory::Data,
+            description: "Pack named inputs into one object",
+            accent_rgba: PIGMENT_OBJECT,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::Unbundle,
+            label: "Unbundle Object",
+            category: NodeCategory::Data,
+            description: "Extract named fields from an object",
+            accent_rgba: PIGMENT_OBJECT,
+        },
+        // Outputs & Media
+        NodeTemplateMeta {
+            template: NodeTemplate::Output,
+            label: "Output",
+            category: NodeCategory::Outputs,
+            description: "Expose final schematic, image, or data",
+            accent_rgba: PIGMENT_STRING,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::Preview,
+            label: "Preview Viewer",
+            category: NodeCategory::Outputs,
+            description: "Inspect intermediate results inline",
+            accent_rgba: PIGMENT_VEC3,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::Export,
+            label: "Export (.schem)",
+            category: NodeCategory::Outputs,
+            description: "Serialize schematic to downloadable file",
+            accent_rgba: PIGMENT_IMAGE,
+        },
+    ];
+}
+
+/// Selectable port type tags for Code / Output / Preview / Constant nodes.
+pub const PORT_TYPE_OPTIONS: &[(&str, &str)] = &[
+    ("number", "number"),
+    ("string", "string"),
+    ("boolean", "bool"),
+    ("block", "block"),
+    ("palette", "palette"),
+    ("schematic", "schematic"),
+    ("field", "Field"),
+    ("grid", "Grid"),
+    ("image", "image"),
+    ("vec3", "vec3"),
+    ("object", "object"),
+    ("list", "list"),
+    ("file", "file"),
+    ("unknown", "any"),
+];
+
+pub fn flow_type_from_port_tag(tag: &str) -> FlowType {
+    match tag {
+        "field" | "Field" => FlowType::Native {
+            class_name: "Field".to_owned(),
+        },
+        "grid" | "Grid" => FlowType::Native {
+            class_name: "Grid".to_owned(),
+        },
+        "list" => FlowType::List {
+            of: Box::new(FlowType::Unknown),
+            length: None,
+            default: None,
+        },
+        other => FlowType::from_legacy_tag(other),
+    }
+}
+
+pub fn port_tag_for_flow_type(ft: &FlowType) -> &'static str {
+    match ft {
+        FlowType::Number { .. } => "number",
+        FlowType::String { .. } | FlowType::Username { .. } => "string",
+        FlowType::Boolean { .. } => "boolean",
+        FlowType::Block { .. } => "block",
+        FlowType::Palette { .. } => "palette",
+        FlowType::Schematic { .. } => "schematic",
+        FlowType::Native { class_name } if class_name == "Field" => "field",
+        FlowType::Native { class_name } if class_name == "Grid" => "grid",
+        FlowType::Image { .. } => "image",
+        FlowType::Vec3 { .. } => "vec3",
+        FlowType::Object { .. } => "object",
+        FlowType::List { .. } => "list",
+        FlowType::File { .. } => "file",
+        _ => "unknown",
+    }
+}
+
+pub fn next_port_type_tag(current: &str) -> &'static str {
+    let idx = PORT_TYPE_OPTIONS
+        .iter()
+        .position(|(tag, _)| *tag == current)
+        .unwrap_or(PORT_TYPE_OPTIONS.len() - 1);
+    PORT_TYPE_OPTIONS[(idx + 1) % PORT_TYPE_OPTIONS.len()].0
+}
+
+fn ensure_code_contract(node: &mut FlowNode) -> Option<&mut Map<String, Value>> {
+    // Migrate legacy `data.io` to `data.contract` if needed so edits stay canonical Format-3.
+    if node.data.get("contract").is_none() {
+        let existing = extract_node_ports(node);
+        let mut inputs_map = Map::new();
+        for p in existing.inputs {
+            if let Ok(val) = serde_json::to_value(&p.flow_type) {
+                inputs_map.insert(p.id, val);
+            }
+        }
+        let mut outputs_map = Map::new();
+        for p in existing.outputs {
+            if let Ok(val) = serde_json::to_value(&p.flow_type) {
+                outputs_map.insert(p.id, val);
+            }
+        }
+        if let Some(obj) = node.data.as_object_mut() {
+            obj.insert(
+                "contract".to_owned(),
+                serde_json::json!({ "inputs": inputs_map, "outputs": outputs_map }),
+            );
+            obj.remove("io");
+        }
+    }
+    node.data.get_mut("contract")?.as_object_mut()
+}
+
+/// Add or update an input or output port on a `code` node.
+pub fn set_code_node_port(node: &mut FlowNode, is_output: bool, name: &str, flow_type: FlowType) {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let key = if is_output { "outputs" } else { "inputs" };
+    let Ok(ft_val) = serde_json::to_value(&flow_type) else {
+        return;
+    };
+    if let Some(contract) = ensure_code_contract(node) {
+        let bucket = contract
+            .entry(key.to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(map) = bucket.as_object_mut() {
+            map.insert(trimmed.to_owned(), ft_val);
+        }
+    }
+}
+
+/// Remove a port from a `code` node and prune any edges attached to that handle.
+pub fn remove_code_node_port(doc: &mut FlowDocument, node_id: &str, is_output: bool, name: &str) {
+    let key = if is_output { "outputs" } else { "inputs" };
+    if let Some(node) = doc.find_node_mut(node_id)
+        && let Some(contract) = ensure_code_contract(node)
+        && let Some(map) = contract.get_mut(key).and_then(|v| v.as_object_mut())
+    {
+        map.remove(name);
+    }
+    doc.edges.retain(|e| {
+        if is_output {
+            !(e.source == node_id && e.source_handle.as_deref() == Some(name))
+        } else {
+            !(e.target == node_id && e.target_handle.as_deref() == Some(name))
+        }
+    });
+}
+
+/// Parse `input.<method>('name')` and `return { key, ... }` from a code node's source
+/// and upsert any discovered input/output ports into its `contract`.
+pub fn sync_code_node_ports_from_source(node: &mut FlowNode) -> (usize, usize) {
+    let Some(src) = node.code().map(|s| s.to_owned()) else {
+        return (0, 0);
+    };
+    let existing = extract_node_ports(node);
+    let existing_in: HashMap<String, FlowType> = existing
+        .inputs
+        .into_iter()
+        .map(|p| (p.id, p.flow_type))
+        .collect();
+    let existing_out: HashMap<String, FlowType> = existing
+        .outputs
+        .into_iter()
+        .map(|p| (p.id, p.flow_type))
+        .collect();
+
+    let mut discovered_in: Vec<(String, FlowType)> = Vec::new();
+    let mut search = src.as_str();
+    while let Some(idx) = search.find("input.") {
+        let rest = &search[idx + 6..];
+        let method: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let after_method = rest[method.len()..].trim_start();
+        if let Some(after_paren) = after_method.strip_prefix('(') {
+            let trimmed = after_paren.trim_start();
+            let quote = trimmed.chars().next();
+            if matches!(quote, Some('\'' | '"')) {
+                let q = quote.unwrap();
+                let inner = &trimmed[1..];
+                if let Some(end_q) = inner.find(q) {
+                    let port_name = inner[..end_q].trim();
+                    if is_valid_field_name(port_name)
+                        && !discovered_in.iter().any(|(n, _)| n == port_name)
+                    {
+                        let ft = match method.as_str() {
+                            "slider" | "number" => FlowType::Number {
+                                min: None,
+                                max: None,
+                                step: None,
+                                integer: None,
+                                default: None,
+                                widget: None,
+                            },
+                            "toggle" | "boolean" => FlowType::Boolean { default: None },
+                            "string" | "text" | "textarea" => FlowType::String {
+                                default: None,
+                                multiline: None,
+                                required: None,
+                            },
+                            "block" => FlowType::Block {
+                                default: None,
+                                tag: None,
+                                block_kind: None,
+                            },
+                            "palette" => FlowType::Palette {
+                                default: None,
+                                presets: None,
+                            },
+                            "field" => FlowType::Native {
+                                class_name: "Field".to_owned(),
+                            },
+                            "grid" => FlowType::Native {
+                                class_name: "Grid".to_owned(),
+                            },
+                            "build" | "schematic" => FlowType::Schematic { default: None },
+                            "image" => FlowType::Image { default: None },
+                            "vec3" => FlowType::Vec3 { default: None },
+                            "file" => FlowType::File {
+                                accept: None,
+                                max_bytes: None,
+                                default: None,
+                            },
+                            _ => FlowType::Unknown,
+                        };
+                        discovered_in.push((port_name.to_owned(), ft));
+                    }
+                }
+            }
+        }
+        search = &search[idx + 6..];
+    }
+
+    let mut discovered_out: Vec<String> = Vec::new();
+    if let Some(ret_idx) = src.rfind("return") {
+        let after_ret = src[ret_idx + 6..].trim_start();
+        if let Some(after_brace) = after_ret.strip_prefix('{') {
+            let mut depth = 1i32;
+            let mut end_idx = after_brace.len();
+            for (pos, ch) in after_brace.char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end_idx = pos;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let body = &after_brace[..end_idx];
+            // Split top-level comma entries inside `return { ... }`
+            let mut cur = String::new();
+            let mut nested = 0i32;
+            let mut entries = Vec::new();
+            for ch in body.chars() {
+                match ch {
+                    '{' | '(' | '[' => {
+                        nested += 1;
+                        cur.push(ch);
+                    }
+                    '}' | ')' | ']' => {
+                        nested -= 1;
+                        cur.push(ch);
+                    }
+                    ',' if nested == 0 => {
+                        entries.push(std::mem::take(&mut cur));
+                    }
+                    _ => cur.push(ch),
+                }
+            }
+            if !cur.trim().is_empty() {
+                entries.push(cur);
+            }
+            for entry in entries {
+                let key = entry.split(':').next().unwrap_or("").trim();
+                if is_valid_field_name(key) && !discovered_out.iter().any(|k| k == key) {
+                    discovered_out.push(key.to_owned());
+                }
+            }
+        }
+    }
+
+    let mut added_in = 0usize;
+    for (name, ft) in discovered_in {
+        if !existing_in.contains_key(&name) {
+            set_code_node_port(node, false, &name, ft);
+            added_in += 1;
+        }
+    }
+    let mut added_out = 0usize;
+    for name in discovered_out {
+        if !existing_out.contains_key(&name) {
+            let inferred = match name.as_str() {
+                "schematic" | "build" | "island" | "statue" => FlowType::Schematic { default: None },
+                "field" => FlowType::Native {
+                    class_name: "Field".to_owned(),
+                },
+                "image" => FlowType::Image { default: None },
+                _ => FlowType::Unknown,
+            };
+            set_code_node_port(node, true, &name, inferred);
+            added_out += 1;
+        }
+    }
+    (added_in, added_out)
+}
+
+/// Add a named field key to a `bundle` or `unbundle` node.
+pub fn add_bundle_field(node: &mut FlowNode, name: &str) {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(obj) = node.data.as_object_mut() {
+        let entry = obj
+            .entry("fields".to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = entry.as_array_mut() {
+            let exists = arr.iter().any(|v| {
+                v.as_str() == Some(trimmed)
+                    || v.get("name").and_then(|n| n.as_str()) == Some(trimmed)
+            });
+            if !exists {
+                arr.push(Value::String(trimmed.to_owned()));
+            }
+        }
+    }
+}
+
+/// Remove a named field key from a `bundle` or `unbundle` node and prune dangling edges.
+pub fn remove_bundle_field(doc: &mut FlowDocument, node_id: &str, name: &str) {
+    let is_bundle = doc
+        .find_node(node_id)
+        .is_some_and(|n| n.node_type == "bundle");
+    if let Some(node) = doc.find_node_mut(node_id)
+        && let Some(arr) = node.data.get_mut("fields").and_then(|v| v.as_array_mut())
+    {
+        arr.retain(|v| {
+            v.as_str() != Some(name) && v.get("name").and_then(|n| n.as_str()) != Some(name)
+        });
+    }
+    doc.edges.retain(|e| {
+        if is_bundle {
+            !(e.target == node_id && e.target_handle.as_deref() == Some(name))
+        } else {
+            !(e.source == node_id && e.source_handle.as_deref() == Some(name))
+        }
+    });
+}
+
+/// Update `data.dataType` and `data.fieldType` on `output`, `preview`, or `constant` nodes.
+pub fn set_node_data_type(node: &mut FlowNode, tag: &str) {
+    let ft = flow_type_from_port_tag(tag);
+    if let Some(obj) = node.data.as_object_mut() {
+        obj.insert("dataType".to_owned(), Value::String(tag.to_owned()));
+        if let Ok(v) = serde_json::to_value(&ft) {
+            obj.insert("fieldType".to_owned(), v);
+        }
+    }
 }
 
 /// Instantiate a new canonical Format-3 `FlowNode` at `(x, y)` with collision-free ID and field name.
@@ -1855,5 +2371,53 @@ mod tests {
         let new_block = create_node_from_template(&doc, NodeTemplate::InputBlock, 40.0, 200.0);
         assert_eq!(new_block.node_type, "input");
         assert!(matches!(new_block.field().unwrap().field_type, FlowType::Block { .. }));
+    }
+
+    #[test]
+    fn code_node_port_authoring_and_source_sync() {
+        let mut doc = FlowDocument {
+            id: "ports".into(),
+            name: "Ports".into(),
+            format: 3,
+            version: None,
+            metadata: None,
+            interface: None,
+            nodes: vec![FlowNode {
+                id: "c1".into(),
+                node_type: "code".into(),
+                position: FlowPosition::default(),
+                data: serde_json::json!({
+                    "label": "Sculpt",
+                    "code": "const r = input.slider('radius', { min: 2, max: 32 });\nconst f = input.field('shape');\nreturn { schematic, summary: { blocks: 10 } };",
+                    "contract": { "inputs": {}, "outputs": {} }
+                }),
+                extra: Default::default(),
+            }],
+            edges: vec![],
+            extra: Default::default(),
+        };
+
+        let (added_in, added_out) = sync_code_node_ports_from_source(doc.find_node_mut("c1").unwrap());
+        assert_eq!((added_in, added_out), (2, 2));
+        let ports = extract_node_ports(doc.find_node("c1").unwrap());
+        assert_eq!(ports.inputs.len(), 2);
+        assert_eq!(ports.outputs.len(), 2);
+        assert!(ports.inputs.iter().any(|p| p.id == "radius" && matches!(p.flow_type, FlowType::Number { .. })));
+        assert!(ports.inputs.iter().any(|p| p.id == "shape" && matches!(p.flow_type, FlowType::Native { ref class_name } if class_name == "Field")));
+        assert!(ports.outputs.iter().any(|p| p.id == "schematic" && matches!(p.flow_type, FlowType::Schematic { .. })));
+
+        // Manual edit + remove prunes edges
+        set_code_node_port(doc.find_node_mut("c1").unwrap(), false, "extra", flow_type_from_port_tag("block"));
+        doc.edges.push(FlowEdge {
+            id: "e1".into(),
+            source: "in1".into(),
+            source_handle: Some("output".into()),
+            target: "c1".into(),
+            target_handle: Some("extra".into()),
+            extra: Default::default(),
+        });
+        remove_code_node_port(&mut doc, "c1", false, "extra");
+        assert!(doc.edges.is_empty());
+        assert!(!extract_node_ports(doc.find_node("c1").unwrap()).inputs.iter().any(|p| p.id == "extra"));
     }
 }
