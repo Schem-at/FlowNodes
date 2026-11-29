@@ -7,6 +7,7 @@ use gpui_graph::{GraphCanvasEvent, GraphCanvasView, GraphHooks, NodeId, Vec2};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,8 +20,9 @@ use crate::flow_doc::{
     toggle_output_section_bundle, unmerge_section, validate_field_name,
 };
 use crate::projection::{
-    FlowProjectionMap, build_flow_body_renderer, build_flow_can_connect_hook,
-    project_flow_to_graph_with_run, sync_graph_to_flow,
+    FlowProjectionMap, InlineActionCallback, InlineNodeAction, build_flow_body_renderer,
+    build_flow_can_connect_hook, build_flow_section_row_renderer, project_flow_to_graph_with_run,
+    sync_graph_to_flow,
 };
 use crate::runner::{FlowRunResult, run_flow_sync};
 use crate::viewers::panel::ViewerPanelView;
@@ -89,12 +91,16 @@ impl FlowStudioView {
             can_connect: Some(build_flow_can_connect_hook(projection.clone())),
             ..Default::default()
         };
-        let body_renderer = build_flow_body_renderer(projection.clone());
+        let inline_cb = Self::make_inline_action_callback(cx);
+        let body_renderer = build_flow_body_renderer(projection.clone(), inline_cb.clone());
+        let section_row_renderer =
+            build_flow_section_row_renderer(projection.clone(), inline_cb);
 
         let canvas = cx.new(|cx| {
             let mut view = GraphCanvasView::new(graph, cx);
             view.set_hooks(hooks);
             view.set_body_renderer(body_renderer);
+            view.set_section_row_renderer(section_row_renderer);
             view
         });
 
@@ -170,6 +176,14 @@ impl FlowStudioView {
                 && let Some(node_id) = this.editing_code_node.clone()
             {
                 let updated = input.read(cx).value().to_string();
+                let unchanged = this
+                    .flow
+                    .find_node(&node_id)
+                    .and_then(|n| n.code())
+                    .is_some_and(|cur| cur == updated);
+                if unchanged {
+                    return;
+                }
                 if let Some(node) = this.flow.find_node_mut(&node_id) {
                     node.set_code(updated);
                     this.refresh_code_preview(&node_id, cx);
@@ -180,8 +194,11 @@ impl FlowStudioView {
 
         cx.subscribe(&block_search_input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                this.block_search_query = input.read(cx).value().to_string();
-                cx.notify();
+                let q = input.read(cx).value().to_string();
+                if q != this.block_search_query {
+                    this.block_search_query = q;
+                    cx.notify();
+                }
             }
         })
         .detach();
@@ -192,6 +209,14 @@ impl FlowStudioView {
                 && let Some(node_id) = this.editing_value_node.clone()
             {
                 let candidate = input.read(cx).value().to_string();
+                let current_name = this
+                    .flow
+                    .find_node(&node_id)
+                    .and_then(|n| n.field())
+                    .map(|f| f.name);
+                if current_name.as_deref() == Some(candidate.as_str()) {
+                    return;
+                }
                 match validate_field_name(&this.flow, &node_id, &candidate) {
                     Ok(()) => {
                         this.field_name_error = None;
@@ -218,10 +243,23 @@ impl FlowStudioView {
                 && let Some(node_id) = this.editing_value_node.clone()
             {
                 let val = input.read(cx).value().to_string();
+                let next_opt = if val.trim().is_empty() {
+                    None
+                } else {
+                    Some(val)
+                };
+                let current_lbl = this
+                    .flow
+                    .find_node(&node_id)
+                    .and_then(|n| n.field())
+                    .and_then(|f| f.label);
+                if current_lbl == next_opt {
+                    return;
+                }
                 if let Some(node) = this.flow.find_node_mut(&node_id)
                     && let Some(mut field) = node.field()
                 {
-                    field.label = if val.trim().is_empty() { None } else { Some(val) };
+                    field.label = next_opt;
                     node.set_field(&field);
                     this.reproject_canvas(false, cx);
                 }
@@ -235,6 +273,21 @@ impl FlowStudioView {
                 && let Some(sec_id) = this.editing_section_id.clone()
             {
                 let val = input.read(cx).value().to_string();
+                let current_lbl = this
+                    .flow
+                    .normalized_interface()
+                    .inputs
+                    .iter()
+                    .chain(this.flow.normalized_interface().outputs.iter())
+                    .find_map(|item| match item {
+                        InterfaceItem::Section { section } if section.id == sec_id => {
+                            Some(section.label.clone())
+                        }
+                        _ => None,
+                    });
+                if current_lbl.as_deref() == Some(val.as_str()) {
+                    return;
+                }
                 if rename_section(&mut this.flow, &sec_id, val) {
                     this.reproject_canvas(false, cx);
                 }
@@ -283,29 +336,60 @@ impl FlowStudioView {
         studio
     }
 
-    fn reproject_canvas(&mut self, fit_view: bool, cx: &mut Context<Self>) {
-        // Preserve current selection across reprojection
-        let prev_sel = self.canvas.read(cx).graph.selection.clone();
-        let (mut graph, map) = project_flow_to_graph_with_run(&self.flow, self.last_run.as_ref());
-        if !fit_view {
-            for id in prev_sel.nodes {
-                if graph.nodes.contains_key(&id) {
-                    graph.selection.nodes.insert(id);
+    fn make_inline_action_callback(cx: &Context<Self>) -> InlineActionCallback {
+        let weak = cx.weak_entity();
+        Rc::new(move |action, window, app| {
+            let _ = weak.update(app, |studio, cx| match action {
+                InlineNodeAction::SetValue { node_id, value } => {
+                    studio.set_node_value(&node_id, value, cx);
                 }
-            }
-        }
+                InlineNodeAction::PickFile { node_id } => {
+                    studio.prompt_input_file(node_id, cx);
+                }
+                InlineNodeAction::FocusInspector { node_id } => {
+                    let target_canvas_node = studio
+                        .projection
+                        .member_to_section
+                        .get(&node_id)
+                        .map(|(sec_id, _)| sec_id.clone())
+                        .unwrap_or_else(|| node_id.clone());
+                    studio.canvas.update(cx, |c, cx| {
+                        c.graph
+                            .selection
+                            .select_only_node(NodeId::new(target_canvas_node));
+                        cx.notify();
+                    });
+                    studio.active_tab = RightTab::Inspector;
+                    studio.sync_inspector_from_selection(window, cx);
+                    cx.notify();
+                }
+            });
+        })
+    }
+
+    fn reproject_canvas(&mut self, fit_view: bool, cx: &mut Context<Self>) {
+        let (graph, map) = project_flow_to_graph_with_run(&self.flow, self.last_run.as_ref());
         let projection = Arc::new(map);
         let hooks = GraphHooks {
             can_connect: Some(build_flow_can_connect_hook(projection.clone())),
             ..Default::default()
         };
-        let body_renderer = build_flow_body_renderer(projection.clone());
+        let inline_cb = Self::make_inline_action_callback(cx);
+        let body_renderer = build_flow_body_renderer(projection.clone(), inline_cb.clone());
+        let section_row_renderer =
+            build_flow_section_row_renderer(projection.clone(), inline_cb);
         self.projection = projection;
 
         self.canvas.update(cx, |canvas, cx| {
             canvas.set_hooks(hooks);
             canvas.set_body_renderer(body_renderer);
-            canvas.set_graph(graph, fit_view, cx);
+            canvas.set_section_row_renderer(section_row_renderer);
+            if fit_view {
+                canvas.set_graph(graph, true, cx);
+            } else {
+                // Silent replace: preserves selection & undo stack and never re-emits SelectionChanged!
+                canvas.replace_graph_silent(graph, cx);
+            }
         });
     }
 
@@ -320,8 +404,8 @@ impl FlowStudioView {
                 .take(4)
                 .map(|l| {
                     let trimmed = l.trim_end();
-                    if trimmed.len() > 42 {
-                        format!("{}…", &trimmed[..41])
+                    if trimmed.len() > 40 {
+                        format!("{}…", &trimmed[..39])
                     } else {
                         trimmed.to_owned()
                     }
@@ -330,10 +414,14 @@ impl FlowStudioView {
             new_map.code_previews.insert(node_id.to_owned(), preview);
         }
         let projection = Arc::new(new_map);
-        let renderer = build_flow_body_renderer(projection.clone());
+        let inline_cb = Self::make_inline_action_callback(cx);
+        let renderer = build_flow_body_renderer(projection.clone(), inline_cb.clone());
+        let section_row_renderer =
+            build_flow_section_row_renderer(projection.clone(), inline_cb);
         self.projection = projection;
         self.canvas.update(cx, |c, cx| {
             c.set_body_renderer(renderer);
+            c.set_section_row_renderer(section_row_renderer);
             cx.notify();
         });
     }
@@ -405,11 +493,13 @@ impl FlowStudioView {
                 })
             {
                 self.editing_section_id = Some(id);
-                self.suppress_editor_sync = true;
-                self.section_label_input.update(cx, |inp, cx| {
-                    inp.set_value(sec.label, window, cx);
-                });
-                self.suppress_editor_sync = false;
+                if self.section_label_input.read(cx).value().as_ref() != sec.label.as_str() {
+                    self.suppress_editor_sync = true;
+                    self.section_label_input.update(cx, |inp, cx| {
+                        inp.set_value(sec.label, window, cx);
+                    });
+                    self.suppress_editor_sync = false;
+                }
             }
             return;
         }
@@ -435,11 +525,13 @@ impl FlowStudioView {
             if node.node_type == "code" {
                 let code = node.code().unwrap_or("").to_owned();
                 self.editing_code_node = Some(id);
-                self.suppress_editor_sync = true;
-                self.code_input.update(cx, |input, cx| {
-                    input.set_value(code, window, cx);
-                });
-                self.suppress_editor_sync = false;
+                if self.code_input.read(cx).value().as_ref() != code.as_str() {
+                    self.suppress_editor_sync = true;
+                    self.code_input.update(cx, |input, cx| {
+                        input.set_value(code, window, cx);
+                    });
+                    self.suppress_editor_sync = false;
+                }
                 return;
             }
             if node.is_field_node() {
@@ -456,15 +548,21 @@ impl FlowStudioView {
                     .unwrap_or_default();
                 self.editing_value_node = Some(id);
                 self.suppress_editor_sync = true;
-                self.value_input.update(cx, |input, cx| {
-                    input.set_value(val_str, window, cx);
-                });
-                self.field_name_input.update(cx, |input, cx| {
-                    input.set_value(fname, window, cx);
-                });
-                self.field_label_input.update(cx, |input, cx| {
-                    input.set_value(flabel, window, cx);
-                });
+                if self.value_input.read(cx).value().as_ref() != val_str.as_str() {
+                    self.value_input.update(cx, |input, cx| {
+                        input.set_value(val_str, window, cx);
+                    });
+                }
+                if self.field_name_input.read(cx).value().as_ref() != fname.as_str() {
+                    self.field_name_input.update(cx, |input, cx| {
+                        input.set_value(fname, window, cx);
+                    });
+                }
+                if self.field_label_input.read(cx).value().as_ref() != flabel.as_str() {
+                    self.field_label_input.update(cx, |input, cx| {
+                        input.set_value(flabel, window, cx);
+                    });
+                }
                 self.suppress_editor_sync = false;
             }
         }

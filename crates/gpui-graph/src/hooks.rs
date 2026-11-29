@@ -1,9 +1,10 @@
 use gpui::{AnyElement, Hsla, Window};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::ids::NodeId;
-use crate::model::{GraphNode, GraphState, PortEndpoint};
+use crate::model::{GraphNode, GraphState, PortEndpoint, SectionRow};
 
 /// Connection validation hook: returns `Ok(())` if `src` can connect to `dst`,
 /// or `Err(reason)` explaining why the wire is rejected.
@@ -16,7 +17,15 @@ pub type CanConnectFn =
 /// type badges, or custom widgets inside any graph node without coupling
 /// `gpui-graph` to domain widgets or `gpui-component`.
 pub type NodeBodyRenderer =
-    Arc<dyn Fn(&GraphNode, &GraphState, f32, &mut Window) -> Option<AnyElement>>;
+    Rc<dyn Fn(&GraphNode, &GraphState, f32, &mut Window) -> Option<AnyElement>>;
+
+/// Optional custom renderer for an individual row inside a `NodeKind::Section` card.
+///
+/// When returning `Some(element)`, the returned element replaces the default static
+/// value preview on the right side of the row, enabling live inline controls (sliders,
+/// toggles, swatches) right inside section cards on the canvas.
+pub type SectionRowRenderer =
+    Rc<dyn Fn(&GraphNode, &SectionRow, f32, &mut Window) -> Option<AnyElement>>;
 
 /// Optional copy/paste serialization hooks so host applications can mirror
 /// graph clipboard payloads with domain metadata (e.g. Flow format-3 JSON).

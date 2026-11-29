@@ -10,7 +10,8 @@ pub use canvas::{GraphCanvasEvent, GraphCanvasView};
 pub use commands::{CommandStack, GraphCommand};
 pub use geometry::{CubicBezier, Rect, Vec2, Viewport};
 pub use hooks::{
-    CanConnectFn, CopyPasteHook, GraphHooks, HighlightSpan, NodeBodyRenderer, SyntaxHighlighter,
+    CanConnectFn, CopyPasteHook, GraphHooks, HighlightSpan, NodeBodyRenderer, SectionRowRenderer,
+    SyntaxHighlighter,
 };
 pub use ids::{EdgeId, FrameId, NodeId, PortId};
 pub use model::{

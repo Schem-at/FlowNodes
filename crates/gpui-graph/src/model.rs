@@ -184,7 +184,7 @@ pub struct GraphNode {
 /// Layout metrics in world coordinates (unscaled by viewport zoom).
 pub const NODE_HEADER_HEIGHT: f32 = 34.0;
 pub const PORT_ROW_HEIGHT: f32 = 26.0;
-pub const SECTION_ROW_HEIGHT: f32 = 30.0;
+pub const SECTION_ROW_HEIGHT: f32 = 42.0;
 pub const NODE_PADDING_BOTTOM: f32 = 10.0;
 pub const REROUTE_RADIUS: f32 = 10.0;
 pub const PORT_DOT_RADIUS: f32 = 6.0;
@@ -225,29 +225,49 @@ impl GraphNode {
         }
     }
 
-    /// World-space rectangle of the interactive body slot (when `body_interactive` is true and `body_height > 0`).
+    /// World-space rectangle of the interactive body slot (Standard nodes with `body_interactive: true`
+    /// OR expanded Section cards whose rows contain embedded inline controls).
     pub fn interactive_body_rect(&self) -> Option<Rect> {
-        if let NodeKind::Standard {
-            body_height,
-            body_interactive: true,
-            ..
-        } = &self.kind
-            && *body_height > 0.0
-        {
-            let port_rows = self.inputs.len().max(self.outputs.len());
-            let ports_h = if port_rows > 0 {
-                port_rows as f32 * PORT_ROW_HEIGHT + 6.0
-            } else {
-                0.0
-            };
-            return Some(Rect::new(
-                self.position.x + 8.0,
-                self.position.y + NODE_HEADER_HEIGHT + ports_h,
-                (self.width - 16.0).max(16.0),
-                *body_height,
-            ));
+        match &self.kind {
+            NodeKind::Standard {
+                body_height,
+                body_interactive: true,
+                ..
+            } if *body_height > 0.0 => {
+                let port_rows = self.inputs.len().max(self.outputs.len());
+                let ports_h = if port_rows > 0 {
+                    port_rows as f32 * PORT_ROW_HEIGHT + 6.0
+                } else {
+                    0.0
+                };
+                Some(Rect::new(
+                    self.position.x + 12.0,
+                    self.position.y + NODE_HEADER_HEIGHT + ports_h,
+                    (self.width - 24.0).max(16.0),
+                    *body_height,
+                ))
+            }
+            NodeKind::Section {
+                collapsed: false,
+                description,
+                rows,
+                ..
+            } if !rows.is_empty() => {
+                let desc_h = if description.as_deref().is_some_and(|d| !d.is_empty()) {
+                    22.0
+                } else {
+                    0.0
+                };
+                // Isolate the inline control region (keep a 14px margin on left/right for port grabs!)
+                Some(Rect::new(
+                    self.position.x + 14.0,
+                    self.position.y + NODE_HEADER_HEIGHT + desc_h,
+                    (self.width - 28.0).max(16.0),
+                    rows.len() as f32 * SECTION_ROW_HEIGHT,
+                ))
+            }
+            _ => None,
         }
-        None
     }
 
     /// World-space resize handle rectangle at the bottom-right corner for resizable Standard nodes.

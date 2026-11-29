@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use crate::commands::{CommandStack, GraphCommand};
 use crate::geometry::{CubicBezier, Rect, Vec2, Viewport};
-use crate::hooks::{GraphHooks, NodeBodyRenderer};
+use crate::hooks::{GraphHooks, NodeBodyRenderer, SectionRowRenderer};
 use crate::ids::{EdgeId, FrameId, NodeId};
 use crate::model::{
     FRAME_HEADER_HEIGHT, GraphEdge, GraphNode, GraphState, NODE_HEADER_HEIGHT, NodeKind,
@@ -101,6 +101,7 @@ pub struct GraphCanvasView {
     pub theme: GraphTheme,
     pub hooks: GraphHooks,
     pub body_renderer: Option<NodeBodyRenderer>,
+    pub section_row_renderer: Option<SectionRowRenderer>,
     pub focus_handle: FocusHandle,
     interaction: Interaction,
     hovered_edge: Option<EdgeId>,
@@ -128,6 +129,7 @@ impl GraphCanvasView {
             theme: GraphTheme::dark(),
             hooks: GraphHooks::default(),
             body_renderer: None,
+            section_row_renderer: None,
             focus_handle: cx.focus_handle(),
             interaction: Interaction::Idle,
             hovered_edge: None,
@@ -145,6 +147,35 @@ impl GraphCanvasView {
 
     pub fn set_body_renderer(&mut self, renderer: NodeBodyRenderer) {
         self.body_renderer = Some(renderer);
+    }
+
+    pub fn set_section_row_renderer(&mut self, renderer: SectionRowRenderer) {
+        self.section_row_renderer = Some(renderer);
+    }
+
+    /// Replace graph data while keeping viewport, undo stack, and selection intact
+    /// WITHOUT re-emitting `SelectionChanged` (prevents feedback loops during live edits).
+    pub fn replace_graph_silent(&mut self, mut graph: GraphState, cx: &mut Context<Self>) {
+        let prev_sel = self.graph.selection.clone();
+        graph.snap_to_grid = self.graph.snap_to_grid;
+        graph.grid_size = self.graph.grid_size;
+        for id in prev_sel.nodes {
+            if graph.nodes.contains_key(&id) {
+                graph.selection.nodes.insert(id);
+            }
+        }
+        for id in prev_sel.edges {
+            if graph.edges.contains_key(&id) {
+                graph.selection.edges.insert(id);
+            }
+        }
+        for id in prev_sel.frames {
+            if graph.frames.contains_key(&id) {
+                graph.selection.frames.insert(id);
+            }
+        }
+        self.graph = graph;
+        cx.notify();
     }
 
     pub fn set_graph(&mut self, graph: GraphState, fit_view: bool, cx: &mut Context<Self>) {
@@ -1576,51 +1607,69 @@ impl GraphCanvasView {
                         );
                     }
                     for row in rows {
-                        card = card.child(
-                            div()
-                                .h(px(SECTION_ROW_HEIGHT * z))
-                                .px(px(pad_x))
-                                .border_t_1()
-                                .border_color(rgba(0x28304488))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0 * z))
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .text_size(px(font_sm))
-                                        .text_color(self.theme.node_text)
-                                        .truncate()
-                                        .child(row.label.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.0 * z))
-                                        .when_some(row.value_preview.as_ref(), |el, val| {
-                                            el.child(
-                                                div()
-                                                    .px(px(5.0 * z))
-                                                    .py(px(1.0 * z))
-                                                    .rounded(px(4.0 * z))
-                                                    .bg(rgba(0x0f172acc))
-                                                    .text_size(px(font_xs))
-                                                    .text_color(rgba(0xcbd5e1ff))
-                                                    .child(val.clone()),
-                                            )
-                                        })
-                                        .when_some(row.type_badge.as_ref(), |el, badge| {
-                                            el.child(
-                                                div()
-                                                    .text_size(px(font_xs))
-                                                    .text_color(self.theme.node_muted_text)
-                                                    .child(badge.clone()),
-                                            )
-                                        }),
-                                ),
-                        );
+                        let custom_row = self
+                            .section_row_renderer
+                            .as_ref()
+                            .and_then(|render_fn| render_fn(node, row, z, window));
+                        if let Some(row_el) = custom_row {
+                            card = card.child(
+                                div()
+                                    .h(px(SECTION_ROW_HEIGHT * z))
+                                    .px(px(pad_x))
+                                    .border_t_1()
+                                    .border_color(rgba(0x28304488))
+                                    .flex()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .child(row_el),
+                            );
+                        } else {
+                            card = card.child(
+                                div()
+                                    .h(px(SECTION_ROW_HEIGHT * z))
+                                    .px(px(pad_x))
+                                    .border_t_1()
+                                    .border_color(rgba(0x28304488))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0 * z))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .text_size(px(font_sm))
+                                            .text_color(self.theme.node_text)
+                                            .truncate()
+                                            .child(row.label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0 * z))
+                                            .when_some(row.value_preview.as_ref(), |el, val| {
+                                                el.child(
+                                                    div()
+                                                        .px(px(5.0 * z))
+                                                        .py(px(1.0 * z))
+                                                        .rounded(px(4.0 * z))
+                                                        .bg(rgba(0x0f172acc))
+                                                        .text_size(px(font_xs))
+                                                        .text_color(rgba(0xcbd5e1ff))
+                                                        .child(val.clone()),
+                                                )
+                                            })
+                                            .when_some(row.type_badge.as_ref(), |el, badge| {
+                                                el.child(
+                                                    div()
+                                                        .text_size(px(font_xs))
+                                                        .text_color(self.theme.node_muted_text)
+                                                        .child(badge.clone()),
+                                                )
+                                            }),
+                                    ),
+                            );
+                        }
                     }
                 }
 

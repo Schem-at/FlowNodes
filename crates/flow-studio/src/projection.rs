@@ -1,18 +1,44 @@
-use gpui::{IntoElement, ParentElement, RenderImage, Styled, div, img, px, rgba};
+use gpui::{
+    AnyElement, App, InteractiveElement, IntoElement, ParentElement, RenderImage, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, img, px, rgba,
+};
 use gpui_graph::{
     CanConnectFn, EdgeId, GraphEdge, GraphNode, GraphState, NodeBodyRenderer, NodeId, NodeKind,
-    NodeStatus, PortEndpoint, PortId, PortSpec, SectionRow, Vec2,
+    NodeStatus, PortEndpoint, PortId, PortSpec, SectionRow, SectionRowRenderer, Vec2,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::catalog::catalog;
+use crate::catalog::{PaletteChoice, catalog};
 use crate::flow_doc::{
-    FlowDocument, FlowEdge, FlowNode, FlowType, InterfaceItem, SECTION_HANDLE, extract_node_ports,
-    is_field_visible, is_type_compatible, normalize_interface, section_object_type,
+    FlowDocument, FlowEdge, FlowField, FlowNode, FlowType, InterfaceItem, SECTION_HANDLE,
+    extract_node_ports, is_field_visible, is_type_compatible, normalize_interface,
+    section_object_type,
 };
 use crate::runner::FlowRunResult;
+
+/// User interaction triggered directly from an inline widget embedded inside a canvas node or section row.
+#[derive(Clone, Debug)]
+pub enum InlineNodeAction {
+    SetValue { node_id: String, value: Value },
+    PickFile { node_id: String },
+    FocusInspector { node_id: String },
+}
+
+pub type InlineActionCallback = Rc<dyn Fn(InlineNodeAction, &mut Window, &mut App)>;
+
+/// Snapshot of an input node's field & working value used to render interactive inline controls on the canvas.
+#[derive(Clone, Debug)]
+pub struct InlineFieldSnapshot {
+    pub node_id: String,
+    pub field: FlowField,
+    pub effective_value: Option<Value>,
+    pub is_overridden: bool,
+    pub file_path: Option<String>,
+    pub visible: bool,
+}
 
 /// Mapping between derived `Section` cards in `gpui-graph` and underlying member nodes in `FlowDocument`.
 #[derive(Clone, Default)]
@@ -25,8 +51,10 @@ pub struct FlowProjectionMap {
     pub port_types: HashMap<(String, bool, String), FlowType>,
     /// graph_node_id -> code snippet preview (for custom body slot)
     pub code_previews: HashMap<String, Vec<String>>,
-    /// graph_node_id -> (value_preview, optional block swatch RGBA, is_overridden)
-    pub value_previews: HashMap<String, (String, Option<u32>, bool)>,
+    /// input/field node_id -> live field snapshot (powers inline interactive controls on canvas!)
+    pub field_snapshots: HashMap<String, InlineFieldSnapshot>,
+    /// constant node_id -> short value preview
+    pub constant_previews: HashMap<String, String>,
     /// graph_node_id -> live output/preview thumbnail + summary for canvas cards
     pub viewer_previews: HashMap<String, (Option<Arc<RenderImage>>, String)>,
 }
@@ -45,6 +73,7 @@ fn node_accent_rgba(node_type: &str) -> u32 {
         "input" | "file_input" => 0x38bdf8ff, // Sky
         "code" => 0xa78bfaff,                 // Violet
         "output" => 0x34d399ff,               // Emerald
+        "preview" => 0x60a5faff,              // Blue
         "constant" => 0xfbbf24ff,             // Amber
         "bundle" | "unbundle" => 0xfacc15ff,  // Gold
         "switch" | "branch" => 0xf472b6ff,    // Pink
@@ -86,7 +115,7 @@ pub fn project_flow_to_graph(flow: &FlowDocument) -> (GraphState, FlowProjection
 }
 
 /// Project a Flow format-3 document enriched with live trace timings, node execution statuses,
-/// conditional `when` dimming, block swatches, and inline output/preview thumbnails.
+/// inline input controls, conditional `when` dimming, block swatches, and output/preview thumbnails.
 pub fn project_flow_to_graph_with_run(
     flow: &FlowDocument,
     last_run: Option<&FlowRunResult>,
@@ -98,6 +127,27 @@ pub fn project_flow_to_graph_with_run(
     let nodes_by_id: HashMap<&str, &FlowNode> =
         flow.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let mut folded_members: HashSet<String> = HashSet::new();
+
+    // Capture live snapshots of all field nodes so both Section rows and standalone Input nodes
+    // render interactive inline controls directly on the canvas.
+    for node in &flow.nodes {
+        if node.is_field_node()
+            && let Some(field) = node.field()
+        {
+            let visible = is_field_visible(&field, &effective_vals);
+            map.field_snapshots.insert(
+                node.id.clone(),
+                InlineFieldSnapshot {
+                    node_id: node.id.clone(),
+                    field,
+                    effective_value: node.effective_value(),
+                    is_overridden: node.is_overridden(),
+                    file_path: node.input_file_path().map(|s| s.to_owned()),
+                    visible,
+                },
+            );
+        }
+    }
 
     // 1. Derived Input Section cards
     for item in &iface.inputs {
@@ -167,7 +217,7 @@ pub fn project_flow_to_graph_with_run(
                 id: NodeId::new(section.id.clone()),
                 title: section.label.clone(),
                 position: pos,
-                width: 270.0,
+                width: 316.0,
                 kind: NodeKind::Section {
                     description: section.description.clone(),
                     collapsed: section.collapsed.unwrap_or(false),
@@ -241,7 +291,7 @@ pub fn project_flow_to_graph_with_run(
                 id: NodeId::new(section.id.clone()),
                 title: section.label.clone(),
                 position: pos,
-                width: 250.0,
+                width: 260.0,
                 kind: NodeKind::Section {
                     description: section.description.clone(),
                     collapsed: section.collapsed.unwrap_or(false),
@@ -285,7 +335,7 @@ pub fn project_flow_to_graph_with_run(
             })
             .collect();
 
-        let (width, body_height, subtitle) = match node.node_type.as_str() {
+        let (width, body_height, body_interactive, subtitle) = match node.node_type.as_str() {
             "code" => {
                 let preview: Vec<String> = node
                     .code()
@@ -295,63 +345,37 @@ pub fn project_flow_to_graph_with_run(
                     .take(4)
                     .map(|l| {
                         let trimmed = l.trim_end();
-                        if trimmed.len() > 42 {
-                            format!("{}…", &trimmed[..41])
+                        if trimmed.len() > 40 {
+                            format!("{}…", &trimmed[..39])
                         } else {
                             trimmed.to_owned()
                         }
                     })
                     .collect();
-                let h = if preview.is_empty() { 0.0 } else { 68.0 };
+                let h = if preview.is_empty() { 0.0 } else { 78.0 };
                 map.code_previews.insert(node.id.clone(), preview);
-                (310.0, h, None)
+                (310.0, h, false, None)
             }
             "input" | "file_input" => {
-                let swatch = node.field().and_then(|f| {
-                    if matches!(f.field_type, FlowType::Block { .. }) {
-                        node.effective_value()
-                            .and_then(|v| v.as_str().map(|s| s.to_owned()))
-                            .map(|id| {
-                                let [r, g, b] = catalog().block_rgb(&id);
-                                ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | 0xff
-                            })
-                    } else {
-                        None
-                    }
-                });
-                let preview = if let Some(fp) = node.input_file_path() {
-                    let fname = std::path::Path::new(fp)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(fp);
-                    Some(format!("file: {fname}"))
-                } else {
-                    node.effective_value().map(|v| format_value_short(&v))
-                };
-                if let Some(p) = preview {
-                    map.value_previews
-                        .insert(node.id.clone(), (p, swatch, node.is_overridden()));
-                    (250.0, 28.0, None)
-                } else {
-                    (230.0, 0.0, None)
-                }
+                // Standalone input node with live interactive control right inside its body!
+                (286.0, 44.0, true, None)
             }
             "output" | "preview" | "export" => {
                 if let Some(viewer) = last_run.and_then(|r| r.node_viewers.get(&node.id)) {
                     let thumb = viewer.thumbnail();
                     let summary = viewer.short_summary();
-                    let h = if thumb.is_some() { 148.0 } else { 32.0 };
+                    let h = if thumb.is_some() { 164.0 } else { 32.0 };
                     map.viewer_previews.insert(node.id.clone(), (thumb, summary));
-                    (250.0, h, None)
+                    (264.0, h, false, None)
                 } else if node.node_type == "export" {
                     let fmt = node
                         .data
                         .get("format")
                         .and_then(|v| v.as_str())
                         .unwrap_or("schem");
-                    (230.0, 24.0, Some(format!("Format: .{fmt}")))
+                    (230.0, 24.0, false, Some(format!("Format: .{fmt}")))
                 } else {
-                    (220.0, 0.0, None)
+                    (220.0, 0.0, false, None)
                 }
             }
             "constant" => {
@@ -360,16 +384,16 @@ pub fn project_flow_to_graph_with_run(
                     .get("value")
                     .map(format_value_short)
                     .unwrap_or_else(|| "const".to_owned());
-                map.value_previews
-                    .insert(node.id.clone(), (preview, None, false));
-                (220.0, 24.0, None)
+                map.constant_previews.insert(node.id.clone(), preview);
+                (220.0, 26.0, false, None)
             }
             "group" | "map" | "branch" | "repeat" => (
                 260.0,
                 24.0,
+                false,
                 Some(format!("Subgraph ({})", node.node_type)),
             ),
-            _ => (240.0, 0.0, None),
+            _ => (240.0, 0.0, false, None),
         };
 
         let dimmed = node
@@ -399,7 +423,7 @@ pub fn project_flow_to_graph_with_run(
                 badge: Some(node.node_type.clone()),
                 accent_rgba: Some(node_accent_rgba(&node.node_type)),
                 body_height,
-                body_interactive: false,
+                body_interactive,
                 resizable: matches!(node.node_type.as_str(), "output" | "preview" | "export"),
             },
             inputs,
@@ -459,7 +483,6 @@ pub fn sync_graph_to_flow(
     map: &FlowProjectionMap,
     flow: &mut FlowDocument,
 ) {
-    // 1. Update node positions (preserving member offsets for folded sections)
     for node in &mut flow.nodes {
         if let Some(gnode) = graph.nodes.get(&NodeId::new(&node.id)) {
             node.position.x = gnode.position.x as f64;
@@ -487,7 +510,6 @@ pub fn sync_graph_to_flow(
         }
     }
 
-    // 2. Remove flow nodes that were deleted on the canvas
     let live_ids: HashSet<&str> = graph.nodes.keys().map(|id| id.as_str()).collect();
     flow.nodes.retain(|n| {
         if live_ids.contains(n.id.as_str()) {
@@ -499,7 +521,6 @@ pub fn sync_graph_to_flow(
         false
     });
 
-    // 3. Reconstruct flow edges from live graph edges
     let mut new_edges = Vec::with_capacity(graph.edges.len());
     for gedge in graph.edges.values() {
         let src_node_id = gedge.source.node.as_str();
@@ -540,7 +561,6 @@ pub fn build_flow_can_connect_hook(map: Arc<FlowProjectionMap>) -> CanConnectFn 
         if src.node == dst.node {
             return Err("Cannot connect a node to itself".to_owned());
         }
-        // Reroute nodes accept any type
         let src_is_reroute = graph
             .nodes
             .get(&src.node)
@@ -571,10 +591,490 @@ pub fn build_flow_can_connect_hook(map: Arc<FlowProjectionMap>) -> CanConnectFn 
     })
 }
 
-/// Build the custom `AnyElement` body-slot renderer for Flow nodes (code preview blocks & value pills).
-pub fn build_flow_body_renderer(map: Arc<FlowProjectionMap>) -> NodeBodyRenderer {
-    Arc::new(move |node, _graph, zoom, _window| {
+/// Render a compact, live interactive control for an input field directly on the GPUI canvas
+/// (used inside BOTH standalone Input nodes AND Section card rows!).
+fn render_inline_field_control(
+    snap: &InlineFieldSnapshot,
+    zoom: f32,
+    id_prefix: &str,
+    on_action: &InlineActionCallback,
+) -> AnyElement {
+    let z = zoom;
+    let font_sm = (10.0 * z).round().clamp(7.0, 18.0);
+    let font_xs = (9.0 * z).round().clamp(6.0, 15.0);
+    let btn_px = (5.0 * z).max(2.0);
+    let btn_py = (1.5 * z).max(1.0);
+    let node_id = snap.node_id.clone();
+
+    match &snap.field.field_type {
+        FlowType::Number {
+            min,
+            max,
+            step,
+            integer,
+            widget,
+            ..
+        } => {
+            let cur = snap
+                .effective_value
+                .as_ref()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(min.unwrap_or(0.0));
+            let step_v = step.unwrap_or(if *integer == Some(true) { 1.0 } else { 0.5 });
+            let lo = *min;
+            let hi = *max;
+            let is_int = *integer == Some(true);
+            let clamp_val = move |raw: f64| -> Value {
+                let mut v = raw;
+                if let Some(a) = lo {
+                    v = v.max(a);
+                }
+                if let Some(b) = hi {
+                    v = v.min(b);
+                }
+                if is_int {
+                    Value::from(v.round() as i64)
+                } else {
+                    serde_json::Number::from_f64((v * 1000.0).round() / 1000.0)
+                        .map(Value::Number)
+                        .unwrap_or_else(|| Value::from(0))
+                }
+            };
+
+            let cb_dec = on_action.clone();
+            let cb_inc = on_action.clone();
+            let nid_dec = node_id.clone();
+            let nid_inc = node_id.clone();
+
+            let mut col = div().w_full().flex().flex_col().gap(px((2.5 * z).max(1.0))).child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px((3.0 * z).max(1.0)))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{id_prefix}-dec-{node_id}")))
+                            .px(px(btn_px))
+                            .py(px(btn_py))
+                            .rounded(px((3.0 * z).max(2.0)))
+                            .cursor_pointer()
+                            .bg(rgba(0x232c40ff))
+                            .hover(|s| s.bg(rgba(0x334155ff)))
+                            .text_size(px(font_sm))
+                            .text_color(rgba(0xe2e8f0ff))
+                            .on_click(move |_, window, cx| {
+                                cb_dec(
+                                    InlineNodeAction::SetValue {
+                                        node_id: nid_dec.clone(),
+                                        value: clamp_val(cur - step_v),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .child("−"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .px(px((4.0 * z).max(2.0)))
+                            .py(px(btn_py))
+                            .rounded(px((3.0 * z).max(2.0)))
+                            .bg(rgba(0x0b0f18ff))
+                            .border_1()
+                            .border_color(if snap.is_overridden {
+                                rgba(0x38bdf8bb)
+                            } else {
+                                rgba(0x283044ff)
+                            })
+                            .flex()
+                            .justify_center()
+                            .text_size(px(font_sm))
+                            .text_color(rgba(0x38bdf8ff))
+                            .child(if is_int {
+                                format!("{}", cur.round() as i64)
+                            } else {
+                                format!("{cur:.1}")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{id_prefix}-inc-{node_id}")))
+                            .px(px(btn_px))
+                            .py(px(btn_py))
+                            .rounded(px((3.0 * z).max(2.0)))
+                            .cursor_pointer()
+                            .bg(rgba(0x232c40ff))
+                            .hover(|s| s.bg(rgba(0x334155ff)))
+                            .text_size(px(font_sm))
+                            .text_color(rgba(0xe2e8f0ff))
+                            .on_click(move |_, window, cx| {
+                                cb_inc(
+                                    InlineNodeAction::SetValue {
+                                        node_id: nid_inc.clone(),
+                                        value: clamp_val(cur + step_v),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .child("+"),
+                    ),
+            );
+
+            // Live clickable slider bar right inside the node when min & max exist
+            if let (Some(a), Some(b)) = (lo, hi)
+                && b > a
+                && widget.as_deref() != Some("input")
+            {
+                let stops = 8usize;
+                let segs: Vec<_> = (0..=stops)
+                    .map(|i| {
+                        let frac = i as f64 / stops as f64;
+                        let target = a + (b - a) * frac;
+                        let filled = cur >= target - 1e-6;
+                        let cb_s = on_action.clone();
+                        let nid_s = node_id.clone();
+                        div()
+                            .id(SharedString::from(format!("{id_prefix}-sl-{node_id}-{i}")))
+                            .flex_1()
+                            .h(px((5.0 * z).clamp(3.0, 9.0)))
+                            .cursor_pointer()
+                            .bg(if filled {
+                                rgba(0x38bdf8ff)
+                            } else {
+                                rgba(0x1e293bff)
+                            })
+                            .on_click(move |_, window, cx| {
+                                cb_s(
+                                    InlineNodeAction::SetValue {
+                                        node_id: nid_s.clone(),
+                                        value: clamp_val(target),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            })
+                    })
+                    .collect();
+                col = col.child(
+                    div()
+                        .w_full()
+                        .rounded_full()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_row()
+                        .gap(px(1.0))
+                        .children(segs),
+                );
+            }
+            col.into_any_element()
+        }
+        FlowType::Boolean { .. } => {
+            let cur = snap
+                .effective_value
+                .as_ref()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let cb = on_action.clone();
+            let nid = node_id.clone();
+            let track_w = (28.0 * z).clamp(16.0, 44.0);
+            let track_h = (14.0 * z).clamp(8.0, 22.0);
+            let knob = (10.0 * z).clamp(6.0, 18.0);
+            div()
+                .id(SharedString::from(format!("{id_prefix}-bool-{node_id}")))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px((5.0 * z).max(2.0)))
+                .on_click(move |_, window, cx| {
+                    cb(
+                        InlineNodeAction::SetValue {
+                            node_id: nid.clone(),
+                            value: Value::Bool(!cur),
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .child(
+                    div()
+                        .w(px(track_w))
+                        .h(px(track_h))
+                        .p(px((2.0 * z).max(1.0)))
+                        .rounded_full()
+                        .bg(if cur {
+                            rgba(0x22c55eff)
+                        } else {
+                            rgba(0x334155ff)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_start()
+                        .when(cur, |el| el.justify_end())
+                        .child(div().w(px(knob)).h(px(knob)).rounded_full().bg(rgba(0xffffffff))),
+                )
+                .child(
+                    div()
+                        .text_size(px(font_xs))
+                        .text_color(if cur {
+                            rgba(0x4ade80ff)
+                        } else {
+                            rgba(0x94a3b8ff)
+                        })
+                        .child(if cur { "ON" } else { "OFF" }),
+                )
+                .into_any_element()
+        }
+        FlowType::Enum { options, labels, .. } => {
+            let cur_idx = options
+                .iter()
+                .position(|o| snap.effective_value.as_ref() == Some(o))
+                .unwrap_or(0);
+            let next_val = options
+                .get((cur_idx + 1) % options.len().max(1))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let cur_key = options
+                .get(cur_idx)
+                .map(|o| match o {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default();
+            let cur_lbl = labels
+                .as_ref()
+                .and_then(|m| m.get(&cur_key))
+                .cloned()
+                .unwrap_or(cur_key);
+            let cb = on_action.clone();
+            let nid = node_id.clone();
+            div()
+                .id(SharedString::from(format!("{id_prefix}-enum-{node_id}")))
+                .w_full()
+                .px(px((5.0 * z).max(2.0)))
+                .py(px((2.0 * z).max(1.0)))
+                .rounded(px((4.0 * z).max(2.0)))
+                .cursor_pointer()
+                .bg(rgba(0x1e293bff))
+                .border_1()
+                .border_color(rgba(0x334155ff))
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(font_sm))
+                .text_color(rgba(0xfbbf24ff))
+                .on_click(move |_, window, cx| {
+                    cb(
+                        InlineNodeAction::SetValue {
+                            node_id: nid.clone(),
+                            value: next_val.clone(),
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .child(div().truncate().child(cur_lbl))
+                .child(div().text_color(rgba(0x64748bff)).child("▾"))
+                .into_any_element()
+        }
+        FlowType::Block { .. } => {
+            let cur_id = snap
+                .effective_value
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .unwrap_or("minecraft:stone")
+                .to_owned();
+            let [r, g, b] = catalog().block_rgb(&cur_id);
+            let sw = ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | 0xff;
+            let short = cur_id.strip_prefix("minecraft:").unwrap_or(&cur_id).to_owned();
+            let cb = on_action.clone();
+            let nid = node_id.clone();
+            let dot = (10.0 * z).clamp(6.0, 16.0);
+            div()
+                .id(SharedString::from(format!("{id_prefix}-blk-{node_id}")))
+                .w_full()
+                .px(px((5.0 * z).max(2.0)))
+                .py(px((2.0 * z).max(1.0)))
+                .rounded(px((4.0 * z).max(2.0)))
+                .cursor_pointer()
+                .bg(rgba(0x0f172aff))
+                .border_1()
+                .border_color(rgba(0x334155ff))
+                .flex()
+                .items_center()
+                .gap(px((5.0 * z).max(2.0)))
+                .on_click(move |_, window, cx| {
+                    cb(
+                        InlineNodeAction::FocusInspector {
+                            node_id: nid.clone(),
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .child(div().w(px(dot)).h(px(dot)).rounded(px(2.0)).bg(rgba(sw)))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(font_xs))
+                        .text_color(rgba(0xe2e8f0ff))
+                        .truncate()
+                        .child(short),
+                )
+                .into_any_element()
+        }
+        FlowType::Palette { .. } => {
+            let choice: PaletteChoice = snap
+                .effective_value
+                .as_ref()
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let resolved = catalog().resolve_palette(&choice);
+            let sw_sz = (8.0 * z).clamp(4.0, 12.0);
+            let swatches: Vec<_> = resolved
+                .iter()
+                .take(8)
+                .map(|blk| {
+                    let [r, g, b] = catalog().block_rgb(blk);
+                    let hex = ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | 0xff;
+                    div().w(px(sw_sz)).h(px(sw_sz)).rounded(px(1.5)).bg(rgba(hex))
+                })
+                .collect();
+            let cb = on_action.clone();
+            let nid = node_id.clone();
+            div()
+                .id(SharedString::from(format!("{id_prefix}-pal-{node_id}")))
+                .w_full()
+                .px(px((5.0 * z).max(2.0)))
+                .py(px((2.0 * z).max(1.0)))
+                .rounded(px((4.0 * z).max(2.0)))
+                .cursor_pointer()
+                .bg(rgba(0x0f172aff))
+                .border_1()
+                .border_color(rgba(0x334155ff))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px((4.0 * z).max(2.0)))
+                .on_click(move |_, window, cx| {
+                    cb(
+                        InlineNodeAction::FocusInspector {
+                            node_id: nid.clone(),
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .child(
+                    div()
+                        .text_size(px(font_xs))
+                        .text_color(rgba(0xfb923cff))
+                        .child(choice.preset),
+                )
+                .child(div().flex().gap(px(1.5)).children(swatches))
+                .into_any_element()
+        }
+        FlowType::File { .. } | FlowType::Schematic { .. } | FlowType::Image { .. } => {
+            let label = snap
+                .file_path
+                .as_deref()
+                .and_then(|p| std::path::Path::new(p).file_name()?.to_str())
+                .unwrap_or("Choose file...")
+                .to_owned();
+            let cb = on_action.clone();
+            let nid = node_id.clone();
+            div()
+                .id(SharedString::from(format!("{id_prefix}-file-{node_id}")))
+                .w_full()
+                .px(px((5.0 * z).max(2.0)))
+                .py(px((2.0 * z).max(1.0)))
+                .rounded(px((4.0 * z).max(2.0)))
+                .cursor_pointer()
+                .bg(rgba(0x1e3a8a88))
+                .border_1()
+                .border_color(rgba(0x3b82f688))
+                .text_size(px(font_xs))
+                .text_color(rgba(0x93c5fdff))
+                .truncate()
+                .on_click(move |_, window, cx| {
+                    cb(
+                        InlineNodeAction::PickFile {
+                            node_id: nid.clone(),
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .child(label)
+                .into_any_element()
+        }
+        _ => {
+            let text = snap
+                .effective_value
+                .as_ref()
+                .map(format_value_short)
+                .unwrap_or_else(|| "edit...".to_owned());
+            let cb = on_action.clone();
+            let nid = node_id.clone();
+            div()
+                .id(SharedString::from(format!("{id_prefix}-val-{node_id}")))
+                .w_full()
+                .px(px((5.0 * z).max(2.0)))
+                .py(px((2.0 * z).max(1.0)))
+                .rounded(px((4.0 * z).max(2.0)))
+                .cursor_pointer()
+                .bg(rgba(0x0f172aff))
+                .border_1()
+                .border_color(rgba(0x334155ff))
+                .text_size(px(font_xs))
+                .text_color(rgba(0x34d399ff))
+                .truncate()
+                .on_click(move |_, window, cx| {
+                    cb(
+                        InlineNodeAction::FocusInspector {
+                            node_id: nid.clone(),
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .child(text)
+                .into_any_element()
+        }
+    }
+}
+
+trait DivWhenExt: Sized {
+    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
+        if cond { f(self) } else { self }
+    }
+}
+impl DivWhenExt for gpui::Div {}
+
+/// Build the custom `AnyElement` body-slot renderer for Flow nodes:
+/// - Standalone `input`/`file_input` nodes get live interactive controls directly on the canvas!
+/// - `output`/`preview`/`export` nodes get live rendered thumbnails + summaries!
+/// - `code` nodes get crisp syntax preview blocks!
+pub fn build_flow_body_renderer(
+    map: Arc<FlowProjectionMap>,
+    on_action: InlineActionCallback,
+) -> NodeBodyRenderer {
+    Rc::new(move |node, _graph, zoom, _window| {
         let id = node.id.as_str();
+        if let Some(snap) = map.field_snapshots.get(id) {
+            return Some(
+                div()
+                    .w_full()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .child(render_inline_field_control(snap, zoom, "node", &on_action))
+                    .into_any_element(),
+            );
+        }
         if let Some(lines) = map.code_previews.get(id)
             && !lines.is_empty()
         {
@@ -589,7 +1089,8 @@ pub fn build_flow_body_renderer(map: Arc<FlowProjectionMap>) -> NodeBodyRenderer
                 .border_color(rgba(0x283044aa))
                 .flex()
                 .flex_col()
-                .gap(px((1.5 * zoom).max(0.5)))
+                .justify_center()
+                .gap(px((2.0 * zoom).max(0.5)))
                 .overflow_hidden();
             for line in lines {
                 box_el = box_el.child(
@@ -635,53 +1136,64 @@ pub fn build_flow_body_renderer(map: Arc<FlowProjectionMap>) -> NodeBodyRenderer
             );
             return Some(container.into_any_element());
         }
-        if let Some((val, swatch, overridden)) = map.value_previews.get(id) {
+        if let Some(val) = map.constant_previews.get(id) {
             let font_sz = (10.5 * zoom).round().clamp(7.0, 18.0);
-            let dot_sz = (10.0 * zoom).clamp(6.0, 16.0);
-            let mut row = div()
-                .w_full()
-                .h_full()
-                .px(px((6.0 * zoom).max(2.0)))
-                .rounded(px((4.0 * zoom).max(2.0)))
-                .bg(rgba(0x0f172add))
-                .border_1()
-                .border_color(if *overridden {
-                    rgba(0x38bdf8bb)
-                } else {
-                    rgba(0x334155aa)
-                })
-                .flex()
-                .items_center()
-                .gap(px((5.0 * zoom).max(2.0)));
-            if let Some(sw) = swatch {
-                row = row.child(
-                    div()
-                        .w(px(dot_sz))
-                        .h(px(dot_sz))
-                        .rounded(px(2.0))
-                        .bg(rgba(*sw)),
-                );
-            }
-            row = row.child(
+            return Some(
                 div()
-                    .flex_1()
+                    .w_full()
+                    .h_full()
+                    .px(px((6.0 * zoom).max(2.0)))
+                    .rounded(px((4.0 * zoom).max(2.0)))
+                    .bg(rgba(0x0f172add))
+                    .border_1()
+                    .border_color(rgba(0x334155aa))
+                    .flex()
+                    .items_center()
                     .text_size(px(font_sz))
-                    .text_color(rgba(0xe2e8f0ff))
+                    .text_color(rgba(0xfbbf24ff))
                     .truncate()
-                    .child(val.clone()),
+                    .child(val.clone())
+                    .into_any_element(),
             );
-            if *overridden {
-                row = row.child(
-                    div()
-                        .w(px((6.0 * zoom).clamp(4.0, 9.0)))
-                        .h(px((6.0 * zoom).clamp(4.0, 9.0)))
-                        .rounded_full()
-                        .bg(rgba(0x38bdf8ff)),
-                );
-            }
-            return Some(row.into_any_element());
         }
         None
+    })
+}
+
+/// Build the custom inline row renderer for `NodeKind::Section` cards so EVERY input field
+/// inside a merged Section card (e.g. `Settings -> Sphere radius / Blend distance`) has its
+/// live interactive slider, toggle, swatch, or selector RIGHT INSIDE the node on the canvas!
+pub fn build_flow_section_row_renderer(
+    map: Arc<FlowProjectionMap>,
+    on_action: InlineActionCallback,
+) -> SectionRowRenderer {
+    Rc::new(move |_node, row, zoom, _window| {
+        let snap = map.field_snapshots.get(&row.id)?;
+        let font_lbl = (10.5 * zoom).round().clamp(7.0, 18.0);
+        let mut container = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px((8.0 * zoom).max(3.0)))
+            .child(
+                div()
+                    .w(px((112.0 * zoom).max(40.0)))
+                    .text_size(px(font_lbl))
+                    .text_color(rgba(0xe5e7ebff))
+                    .truncate()
+                    .child(row.label.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(render_inline_field_control(snap, zoom, "secrow", &on_action)),
+            );
+        if !snap.visible {
+            container = container.opacity(0.4);
+        }
+        Some(container.into_any_element())
     })
 }
 
@@ -727,7 +1239,6 @@ mod tests {
                 );
             }
 
-            // Round-trip sync back to FlowDocument preserves edge count and handles
             sync_graph_to_flow(&graph, &map, &mut flow);
             assert_eq!(flow.edges.len(), original_edge_count);
             checked += 1;

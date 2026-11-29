@@ -38,7 +38,7 @@ impl ViewerPanelView {
         Self {
             title: String::new(),
             data: None,
-            cam: CameraState::isometric(16),
+            cam: CameraState::perspective(16),
             cached_schem_img: None,
             orbit_drag: None,
             viewport_bounds: Rc::new(RefCell::new(Bounds::default())),
@@ -59,8 +59,9 @@ impl ViewerPanelView {
         match &data {
             Some(ViewerData::Schematic(model)) => {
                 let max_y = model.dims[1].saturating_sub(1);
-                self.cam = CameraState::isometric(max_y);
-                self.cached_schem_img = model.render_image(&self.cam, 380, 260, false);
+                self.cam = CameraState::perspective(max_y);
+                // Reuse the already-rendered off-thread GPU thumbnail for instant display!
+                self.cached_schem_img = model.thumbnail.clone().or_else(|| model.render_image(&self.cam));
                 self.cached_grid_img = None;
             }
             Some(ViewerData::Grid2D(grid)) => {
@@ -76,15 +77,15 @@ impl ViewerPanelView {
         cx.notify();
     }
 
-    fn rerender_schematic(&mut self, draft: bool) {
+    fn rerender_schematic(&mut self) {
         if let Some(ViewerData::Schematic(model)) = &self.data {
-            self.cached_schem_img = model.render_image(&self.cam, 380, 260, draft);
+            self.cached_schem_img = model.render_image(&self.cam);
         }
     }
 
     fn handle_orbit_down(&mut self, event: &MouseDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
         if event.button == MouseButton::Left {
-            self.orbit_drag = Some((event.position, self.cam.yaw, self.cam.pitch));
+            self.orbit_drag = Some((event.position, self.cam.yaw_deg, self.cam.pitch_deg));
             cx.notify();
         }
     }
@@ -93,16 +94,15 @@ impl ViewerPanelView {
         if let Some((start, start_yaw, start_pitch)) = self.orbit_drag {
             let dx: f32 = (event.position.x - start.x).into();
             let dy: f32 = (event.position.y - start.y).into();
-            self.cam.yaw = start_yaw + dx * 0.012;
-            self.cam.pitch = (start_pitch + dy * 0.012).clamp(-1.48, 1.54);
-            self.rerender_schematic(true);
+            self.cam.yaw_deg = start_yaw + dx * 0.55;
+            self.cam.pitch_deg = (start_pitch + dy * 0.45).clamp(-85.0, 88.0);
+            self.rerender_schematic();
             cx.notify();
         }
     }
 
     fn handle_orbit_up(&mut self, _event: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
         if self.orbit_drag.take().is_some() {
-            self.rerender_schematic(false);
             cx.notify();
         }
     }
@@ -121,7 +121,7 @@ impl ViewerPanelView {
             ScrollDelta::Lines(l) => l.y * 0.12,
         };
         self.cam.zoom = (self.cam.zoom * (1.0 + dy)).clamp(0.35, 5.0);
-        self.rerender_schematic(false);
+        self.rerender_schematic();
         cx.notify();
     }
 
@@ -326,11 +326,20 @@ impl Render for ViewerPanelView {
                                     .items_center()
                                     .gap_1()
                                     .child(mini_btn(
+                                        "cam-persp",
+                                        "3D",
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.cam = CameraState::perspective(max_y);
+                                            this.rerender_schematic();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(mini_btn(
                                         "cam-iso",
                                         "Iso",
                                         cx.listener(move |this, _, _, cx| {
                                             this.cam = CameraState::isometric(max_y);
-                                            this.rerender_schematic(false);
+                                            this.rerender_schematic();
                                             cx.notify();
                                         }),
                                     ))
@@ -339,7 +348,7 @@ impl Render for ViewerPanelView {
                                         "Front",
                                         cx.listener(move |this, _, _, cx| {
                                             this.cam = CameraState::front(max_y);
-                                            this.rerender_schematic(false);
+                                            this.rerender_schematic();
                                             cx.notify();
                                         }),
                                     ))
@@ -348,7 +357,16 @@ impl Render for ViewerPanelView {
                                         "Top",
                                         cx.listener(move |this, _, _, cx| {
                                             this.cam = CameraState::top_down(max_y);
-                                            this.rerender_schematic(false);
+                                            this.rerender_schematic();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(mini_btn(
+                                        "cam-grid",
+                                        if self.cam.show_grid { "Grid: ON" } else { "Grid" },
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.cam.show_grid = !this.cam.show_grid;
+                                            this.rerender_schematic();
                                             cx.notify();
                                         }),
                                     )),
@@ -410,7 +428,7 @@ impl Render for ViewerPanelView {
                                                 cx.listener(move |this, _, _, cx| {
                                                     this.cam.y_slice =
                                                         (this.cam.y_slice - 1).clamp(0, max_y);
-                                                    this.rerender_schematic(false);
+                                                    this.rerender_schematic();
                                                     cx.notify();
                                                 }),
                                             ))
@@ -420,7 +438,7 @@ impl Render for ViewerPanelView {
                                                 cx.listener(move |this, _, _, cx| {
                                                     this.cam.y_slice =
                                                         (this.cam.y_slice + 1).clamp(0, max_y);
-                                                    this.rerender_schematic(false);
+                                                    this.rerender_schematic();
                                                     cx.notify();
                                                 }),
                                             ))
@@ -429,7 +447,7 @@ impl Render for ViewerPanelView {
                                                 "All",
                                                 cx.listener(move |this, _, _, cx| {
                                                     this.cam.y_slice = max_y;
-                                                    this.rerender_schematic(false);
+                                                    this.rerender_schematic();
                                                     cx.notify();
                                                 }),
                                             )),
