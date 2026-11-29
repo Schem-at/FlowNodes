@@ -14,7 +14,7 @@ A standalone, reusable GPU-accelerated node-graph library built on [GPUI](https:
   - Strict format-3 `.json` and `.flow` PKZIP STORE bundle parser & exporter (`format: 3`, `flow.interface`, `nodes`, `edges`, asset extraction/re-embedding).
   - Projects `flow.interface` sections into derived collapsible `Section` cards with per-row ports, `emitObject` header ports, and safe Merge / Unmerge edits.
   - Supports all canonical Flow node types (`input`, `file_input`, `code`, `output`, `constant`, `bundle`, `unbundle`, `group`, `switch`, `map`, `branch`, `repeat`, `export`, `asset`).
-  - Embedded `gpui-component` TypeScript/Psychoscript code editor with live sync, Inspector & Interface panels, and async execution via `@flow/runtime` (`flow-cli.mjs`) or `nucleation flow`.
+  - Embedded `gpui-component` TypeScript/Psychoscript code editor with live sync, full Format-3 **Tool Form** & **Field Authoring** backed natively by `nucleation::blockpedia` (searchable block picker with RGB swatches, all 12 palette presets, `default` vs working value, live `when` conditions, Add-Node palette), interactive **Multi-Type Data Viewers** (orbitable & Y-sliceable 3D voxel schematic viewer, image viewer, NGRD heightmap viewer, table/JSON/text/animation/file viewers), and async execution (`--out-dir --trace --json` + debounced Auto-run) via `@flow/runtime` (`flow-cli.mjs`) or `nucleation flow`.
 
 ## Running
 

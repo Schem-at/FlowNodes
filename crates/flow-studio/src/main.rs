@@ -1,8 +1,10 @@
 mod app;
 mod bundle;
+mod catalog;
 mod flow_doc;
 mod projection;
 mod runner;
+mod viewers;
 
 use gpui::{App, AppContext, Application, Bounds, WindowBounds, WindowOptions, px, size};
 use gpui_component::{Root, Theme, ThemeMode};
