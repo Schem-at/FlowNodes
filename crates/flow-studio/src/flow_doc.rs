@@ -69,6 +69,111 @@ impl FlowDocument {
             .and_then(|m| m.get("description"))
             .and_then(|v| v.as_str())
     }
+
+    /// Map of `field.name -> effective_value` for all input nodes (used to evaluate `when` conditions).
+    pub fn effective_input_values(&self) -> HashMap<String, Value> {
+        let mut values = HashMap::new();
+        for node in &self.nodes {
+            if node.is_field_node()
+                && let Some(field) = node.field()
+                && let Some(val) = node.effective_value()
+            {
+                values.insert(field.name, val);
+            }
+        }
+        values
+    }
+
+    /// Generate a fresh unique node ID with the given prefix.
+    pub fn next_node_id(&self, prefix: &str) -> String {
+        let taken: HashSet<&str> = self.nodes.iter().map(|n| n.id.as_str()).collect();
+        if !taken.contains(prefix) {
+            return prefix.to_owned();
+        }
+        let mut n = 2usize;
+        loop {
+            let cand = format!("{prefix}_{n}");
+            if !taken.contains(cand.as_str()) {
+                return cand;
+            }
+            n += 1;
+        }
+    }
+
+    /// Generate a fresh unique valid field identifier (`^[A-Za-z_][A-Za-z0-9_]*$`).
+    pub fn next_field_name(&self, prefix: &str) -> String {
+        let taken: HashSet<String> = self
+            .nodes
+            .iter()
+            .filter_map(|n| n.field().map(|f| f.name))
+            .collect();
+        if !taken.contains(prefix) && is_valid_field_name(prefix) {
+            return prefix.to_owned();
+        }
+        let mut n = 2usize;
+        loop {
+            let cand = format!("{prefix}_{n}");
+            if !taken.contains(&cand) {
+                return cand;
+            }
+            n += 1;
+        }
+    }
+}
+
+/// Validate a Flow format-3 field name (`^[A-Za-z_][A-Za-z0-9_]*$`).
+pub fn is_valid_field_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Validate `candidate` as a field name for `node_id` (checks identifier syntax & uniqueness).
+pub fn validate_field_name(
+    doc: &FlowDocument,
+    node_id: &str,
+    candidate: &str,
+) -> std::result::Result<(), String> {
+    if !is_valid_field_name(candidate) {
+        return Err("Name must match ^[A-Za-z_][A-Za-z0-9_]*$ (letters, digits, underscores)".to_owned());
+    }
+    for n in &doc.nodes {
+        if n.id != node_id
+            && n.is_field_node()
+            && let Some(f) = n.field()
+            && f.name == candidate
+        {
+            return Err(format!("Duplicate field name \"{candidate}\" (already used by node \"{}\")", n.id));
+        }
+    }
+    Ok(())
+}
+
+/// Evaluate `field.when` (`{ field, is?, not? }`) against effective input values.
+pub fn is_field_visible(field: &FlowField, values: &HashMap<String, Value>) -> bool {
+    let Some(when) = &field.when else {
+        return true;
+    };
+    if when.field.is_empty() {
+        return true;
+    }
+    let current = values.get(&when.field);
+    if let Some(not_val) = &when.not
+        && current == Some(not_val)
+    {
+        return false;
+    }
+    if let Some(is_val) = &when.is
+        && current != Some(is_val)
+    {
+        return false;
+    }
+    true
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -144,6 +249,71 @@ impl FlowNode {
     pub fn set_canvas_value(&mut self, value: Value) {
         if let Some(obj) = self.data.as_object_mut() {
             obj.insert("value".to_owned(), value);
+        }
+    }
+
+    /// True if `data.value` is currently set and differs from `field.type.default`.
+    pub fn is_overridden(&self) -> bool {
+        let Some(val) = self.data.get("value") else {
+            return false;
+        };
+        if val.is_null() {
+            return false;
+        }
+        let default = self.field().and_then(|f| f.field_type.default_value());
+        default.as_ref() != Some(val)
+    }
+
+    /// Remove the editor-only canvas working value so the field falls back to `field.type.default`.
+    pub fn reset_to_default(&mut self) {
+        if let Some(obj) = self.data.as_object_mut() {
+            obj.remove("value");
+        }
+    }
+
+    /// Promote the current working `data.value` into `data.field.type.default` and clear `data.value`.
+    pub fn set_canvas_value_as_default(&mut self) -> bool {
+        let Some(val) = self.data.get("value").cloned() else {
+            return false;
+        };
+        if val.is_null() {
+            return false;
+        }
+        if let Some(obj) = self.data.as_object_mut()
+            && let Some(field_obj) = obj.get_mut("field").and_then(|v| v.as_object_mut())
+            && let Some(type_obj) = field_obj.get_mut("type").and_then(|v| v.as_object_mut())
+        {
+            type_obj.insert("default".to_owned(), val);
+            obj.remove("value");
+            return true;
+        }
+        false
+    }
+
+    /// Replace `data.field` with an updated `FlowField`.
+    pub fn set_field(&mut self, field: &FlowField) {
+        if let Ok(val) = serde_json::to_value(field)
+            && let Some(obj) = self.data.as_object_mut()
+        {
+            obj.insert("field".to_owned(), val);
+        }
+    }
+
+    /// Optional local file path attached to a `file` / `schematic` / `image` input node.
+    pub fn input_file_path(&self) -> Option<&str> {
+        self.data.get("filePath").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+    }
+
+    pub fn set_input_file_path(&mut self, path: Option<String>) {
+        if let Some(obj) = self.data.as_object_mut() {
+            match path {
+                Some(p) => {
+                    obj.insert("filePath".to_owned(), Value::String(p));
+                }
+                None => {
+                    obj.remove("filePath");
+                }
+            }
         }
     }
 }
@@ -846,6 +1016,356 @@ pub fn unmerge_section(flow: &FlowDocument, section_id: &str) -> Result<FlowInte
     bail!("No section with id \"{section_id}\" found.");
 }
 
+/// Rename a section in `flow.interface`.
+pub fn rename_section(flow: &mut FlowDocument, section_id: &str, new_label: String) -> bool {
+    let mut iface = normalize_interface(flow);
+    let mut changed = false;
+    for item in iface.inputs.iter_mut().chain(iface.outputs.iter_mut()) {
+        if let InterfaceItem::Section { section } = item
+            && section.id == section_id
+        {
+            section.label = if new_label.trim().is_empty() {
+                "Group".to_owned()
+            } else {
+                new_label.clone()
+            };
+            changed = true;
+        }
+    }
+    if changed {
+        flow.interface = Some(iface);
+    }
+    changed
+}
+
+/// Toggle `bundle: "zip"` on an output section.
+pub fn toggle_output_section_bundle(flow: &mut FlowDocument, section_id: &str) -> Option<bool> {
+    let mut iface = normalize_interface(flow);
+    let mut next_state = None;
+    for item in &mut iface.outputs {
+        if let InterfaceItem::Section { section } = item
+            && section.id == section_id
+        {
+            let next = section.bundle.as_deref() != Some("zip");
+            section.bundle = if next { Some("zip".to_owned()) } else { None };
+            next_state = Some(next);
+        }
+    }
+    if next_state.is_some() {
+        flow.interface = Some(iface);
+    }
+    next_state
+}
+
+/// Reorder top-level items in `interface.inputs` or `interface.outputs` by delta (-1 up, +1 down).
+pub fn reorder_interface_item(
+    flow: &mut FlowDocument,
+    kind: InterfaceKind,
+    index: usize,
+    delta: isize,
+) -> bool {
+    let mut iface = normalize_interface(flow);
+    let list = match kind {
+        InterfaceKind::Inputs => &mut iface.inputs,
+        InterfaceKind::Outputs => &mut iface.outputs,
+    };
+    let new_idx = index as isize + delta;
+    if index >= list.len() || new_idx < 0 || (new_idx as usize) >= list.len() {
+        return false;
+    }
+    list.swap(index, new_idx as usize);
+    flow.interface = Some(iface);
+    true
+}
+
+/// Reorder member fields inside a section by delta (-1 up, +1 down).
+pub fn reorder_section_member(
+    flow: &mut FlowDocument,
+    section_id: &str,
+    member_index: usize,
+    delta: isize,
+) -> bool {
+    let mut iface = normalize_interface(flow);
+    let mut changed = false;
+    for item in iface.inputs.iter_mut().chain(iface.outputs.iter_mut()) {
+        if let InterfaceItem::Section { section } = item
+            && section.id == section_id
+        {
+            let new_idx = member_index as isize + delta;
+            if member_index < section.items.len()
+                && new_idx >= 0
+                && (new_idx as usize) < section.items.len()
+            {
+                section.items.swap(member_index, new_idx as usize);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        flow.interface = Some(iface);
+    }
+    changed
+}
+
+/// Templates supported by the Add-Node palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeTemplate {
+    InputNumber,
+    InputString,
+    InputBoolean,
+    InputEnum,
+    InputSet,
+    InputVec3,
+    InputBlock,
+    InputPalette,
+    InputFile,
+    Code,
+    Output,
+    Preview,
+    Export,
+    Constant,
+    Branch,
+    Switch,
+    Repeat,
+    Bundle,
+    Unbundle,
+}
+
+impl NodeTemplate {
+    pub const ALL: &'static [(NodeTemplate, &'static str, &'static str)] = &[
+        (NodeTemplate::InputNumber, "Number Input", "input"),
+        (NodeTemplate::InputBoolean, "Boolean Toggle", "input"),
+        (NodeTemplate::InputString, "String Input", "input"),
+        (NodeTemplate::InputBlock, "Minecraft Block", "input"),
+        (NodeTemplate::InputPalette, "Block Palette", "input"),
+        (NodeTemplate::InputEnum, "Enum Select", "input"),
+        (NodeTemplate::InputSet, "Multi-Select Set", "input"),
+        (NodeTemplate::InputVec3, "Vec3 (X/Y/Z)", "input"),
+        (NodeTemplate::InputFile, "File / Schematic Input", "file"),
+        (NodeTemplate::Code, "Script (Code)", "code"),
+        (NodeTemplate::Output, "Output", "output"),
+        (NodeTemplate::Preview, "Preview Viewer", "preview"),
+        (NodeTemplate::Export, "Export (.schem)", "export"),
+        (NodeTemplate::Constant, "Constant", "const"),
+        (NodeTemplate::Branch, "Branch", "ctrl"),
+        (NodeTemplate::Switch, "Switch", "ctrl"),
+        (NodeTemplate::Repeat, "Repeat", "ctrl"),
+        (NodeTemplate::Bundle, "Bundle Object", "obj"),
+        (NodeTemplate::Unbundle, "Unbundle Object", "obj"),
+    ];
+}
+
+/// Instantiate a new canonical Format-3 `FlowNode` at `(x, y)` with collision-free ID and field name.
+pub fn create_node_from_template(
+    doc: &FlowDocument,
+    template: NodeTemplate,
+    x: f64,
+    y: f64,
+) -> FlowNode {
+    let pos = FlowPosition { x, y };
+    let make_input = |prefix: &str, label: &str, ftype: FlowType, node_type: &str| {
+        let name = doc.next_field_name(prefix);
+        let id = doc.next_node_id(&name);
+        let field = FlowField {
+            name,
+            label: Some(label.to_owned()),
+            description: None,
+            field_type: ftype,
+            required: Some(true),
+            advanced: None,
+            width: None,
+            widget: None,
+            when: None,
+        };
+        FlowNode {
+            id,
+            node_type: node_type.to_owned(),
+            position: pos,
+            data: serde_json::json!({ "field": field }),
+            extra: Default::default(),
+        }
+    };
+
+    match template {
+        NodeTemplate::InputNumber => make_input(
+            "number",
+            "Number",
+            FlowType::Number {
+                min: Some(0.0),
+                max: Some(64.0),
+                step: Some(1.0),
+                integer: Some(true),
+                default: Some(16.0),
+                widget: Some("slider".to_owned()),
+            },
+            "input",
+        ),
+        NodeTemplate::InputString => make_input(
+            "text",
+            "Text",
+            FlowType::String {
+                default: Some("hello".to_owned()),
+                multiline: None,
+                required: None,
+            },
+            "input",
+        ),
+        NodeTemplate::InputBoolean => make_input(
+            "enabled",
+            "Enabled",
+            FlowType::Boolean {
+                default: Some(true),
+            },
+            "input",
+        ),
+        NodeTemplate::InputEnum => make_input(
+            "mode",
+            "Mode",
+            FlowType::Enum {
+                options: vec![
+                    Value::String("fast".to_owned()),
+                    Value::String("detailed".to_owned()),
+                ],
+                labels: None,
+                default: Some(Value::String("fast".to_owned())),
+            },
+            "input",
+        ),
+        NodeTemplate::InputSet => make_input(
+            "features",
+            "Features",
+            FlowType::Set {
+                options: vec!["roof".to_owned(), "windows".to_owned(), "lanterns".to_owned()],
+                labels: None,
+                default: Some(vec!["roof".to_owned()]),
+            },
+            "input",
+        ),
+        NodeTemplate::InputVec3 => make_input(
+            "offset",
+            "Offset",
+            FlowType::Vec3 {
+                default: Some([0.0, 0.0, 0.0]),
+            },
+            "input",
+        ),
+        NodeTemplate::InputBlock => make_input(
+            "block",
+            "Block",
+            FlowType::Block {
+                default: Some("minecraft:stone_bricks".to_owned()),
+                tag: None,
+                block_kind: None,
+            },
+            "input",
+        ),
+        NodeTemplate::InputPalette => make_input(
+            "palette",
+            "Palette",
+            FlowType::Palette {
+                default: Some(serde_json::json!({
+                    "preset": "solid",
+                    "include": [],
+                    "exclude": [],
+                    "replace": {}
+                })),
+                presets: None,
+            },
+            "input",
+        ),
+        NodeTemplate::InputFile => make_input(
+            "file",
+            "Input File",
+            FlowType::File {
+                accept: Some(vec![".schem".to_owned(), ".litematic".to_owned(), ".png".to_owned()]),
+                max_bytes: None,
+                default: None,
+            },
+            "file_input",
+        ),
+        NodeTemplate::Code => FlowNode {
+            id: doc.next_node_id("script"),
+            node_type: "code".to_owned(),
+            position: pos,
+            data: serde_json::json!({
+                "label": "Script",
+                "code": "const value = input.number('value', { default: 16 });\nreturn { result: value * 2 };",
+                "contract": {
+                    "inputs": { "value": { "kind": "number" } },
+                    "outputs": { "result": { "kind": "number" } }
+                }
+            }),
+            extra: Default::default(),
+        },
+        NodeTemplate::Output => {
+            let id = doc.next_node_id("out");
+            FlowNode {
+                id: id.clone(),
+                node_type: "output".to_owned(),
+                position: pos,
+                data: serde_json::json!({ "label": id, "dataType": "schematic" }),
+                extra: Default::default(),
+            }
+        }
+        NodeTemplate::Preview => FlowNode {
+            id: doc.next_node_id("preview"),
+            node_type: "preview".to_owned(),
+            position: pos,
+            data: serde_json::json!({ "label": "Preview", "dataType": "unknown" }),
+            extra: Default::default(),
+        },
+        NodeTemplate::Export => FlowNode {
+            id: doc.next_node_id("export"),
+            node_type: "export".to_owned(),
+            position: pos,
+            data: serde_json::json!({ "label": "Export", "format": "schem" }),
+            extra: Default::default(),
+        },
+        NodeTemplate::Constant => FlowNode {
+            id: doc.next_node_id("const"),
+            node_type: "constant".to_owned(),
+            position: pos,
+            data: serde_json::json!({ "label": "Constant", "dataType": "number", "value": 1 }),
+            extra: Default::default(),
+        },
+        NodeTemplate::Branch => FlowNode {
+            id: doc.next_node_id("branch"),
+            node_type: "branch".to_owned(),
+            position: pos,
+            data: serde_json::json!({ "label": "Branch" }),
+            extra: Default::default(),
+        },
+        NodeTemplate::Switch => FlowNode {
+            id: doc.next_node_id("switch"),
+            node_type: "switch".to_owned(),
+            position: pos,
+            data: serde_json::json!({ "label": "Switch" }),
+            extra: Default::default(),
+        },
+        NodeTemplate::Repeat => FlowNode {
+            id: doc.next_node_id("repeat"),
+            node_type: "repeat".to_owned(),
+            position: pos,
+            data: serde_json::json!({ "label": "Repeat" }),
+            extra: Default::default(),
+        },
+        NodeTemplate::Bundle => FlowNode {
+            id: doc.next_node_id("bundle"),
+            node_type: "bundle".to_owned(),
+            position: pos,
+            data: serde_json::json!({ "label": "Bundle", "fields": ["a", "b"] }),
+            extra: Default::default(),
+        },
+        NodeTemplate::Unbundle => FlowNode {
+            id: doc.next_node_id("unbundle"),
+            node_type: "unbundle".to_owned(),
+            position: pos,
+            data: serde_json::json!({ "label": "Unbundle", "fields": ["a", "b"] }),
+            extra: Default::default(),
+        },
+    }
+}
+
 /// Extracted typed ports for any canonical Flow format-3 node.
 #[derive(Clone, Debug)]
 pub struct NodePortDef {
@@ -881,7 +1401,7 @@ pub fn extract_node_ports(node: &FlowNode) -> NodePorts {
                 flow_type: ft,
             });
         }
-        "output" => {
+        "output" | "preview" => {
             let ft = node
                 .data
                 .get("fieldType")
@@ -1291,5 +1811,48 @@ mod tests {
             assert_eq!(ports.inputs.len(), exp_in, "inputs mismatch for {ty}");
             assert_eq!(ports.outputs.len(), exp_out, "outputs mismatch for {ty}");
         }
+    }
+
+    #[test]
+    fn field_semantics_default_vs_canvas_value_when_and_name_validation() {
+        let json = r#"{
+            "id": "sem",
+            "name": "Semantics",
+            "format": 3,
+            "nodes": [
+                { "id": "addTower", "type": "input", "position": { "x": 0, "y": 0 }, "data": { "field": { "name": "addTower", "type": { "kind": "boolean", "default": true } } } },
+                { "id": "towerHeight", "type": "input", "position": { "x": 0, "y": 100 }, "data": { "field": { "name": "towerHeight", "type": { "kind": "number", "min": 4, "max": 24, "default": 12 }, "when": { "field": "addTower", "is": true } } } }
+            ],
+            "edges": []
+        }"#;
+        let mut doc = FlowDocument::from_json_str(json).unwrap();
+
+        // Name validation
+        assert!(validate_field_name(&doc, "towerHeight", "tower_height_2").is_ok());
+        assert!(validate_field_name(&doc, "towerHeight", "123bad").is_err());
+        assert!(validate_field_name(&doc, "towerHeight", "bad-name").is_err());
+        assert!(validate_field_name(&doc, "towerHeight", "addTower").is_err()); // duplicate!
+
+        // Default vs canvasValue & `when` conditional visibility
+        let vals = doc.effective_input_values();
+        assert!(is_field_visible(&doc.find_node("towerHeight").unwrap().field().unwrap(), &vals));
+        assert!(!doc.find_node("towerHeight").unwrap().is_overridden());
+
+        doc.find_node_mut("addTower")
+            .unwrap()
+            .set_canvas_value(Value::Bool(false));
+        assert!(doc.find_node("addTower").unwrap().is_overridden());
+        let vals2 = doc.effective_input_values();
+        assert!(!is_field_visible(&doc.find_node("towerHeight").unwrap().field().unwrap(), &vals2));
+
+        // Promote canvas value to default
+        assert!(doc.find_node_mut("addTower").unwrap().set_canvas_value_as_default());
+        assert!(!doc.find_node("addTower").unwrap().is_overridden());
+        assert_eq!(doc.find_node("addTower").unwrap().effective_value(), Some(Value::Bool(false)));
+
+        // Add-Node template factory
+        let new_block = create_node_from_template(&doc, NodeTemplate::InputBlock, 40.0, 200.0);
+        assert_eq!(new_block.node_type, "input");
+        assert!(matches!(new_block.field().unwrap().field_type, FlowType::Block { .. }));
     }
 }

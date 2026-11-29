@@ -9,6 +9,8 @@ description = "Flow format-3 visual node-graph editor and runner built on gpui-g
 gpui-graph = { path = "../gpui-graph" }
 gpui.workspace = true
 gpui-component.workspace = true
+nucleation = { path = "/Users/harrison/RustroverProjects/Nucleation-scripting-compute", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
