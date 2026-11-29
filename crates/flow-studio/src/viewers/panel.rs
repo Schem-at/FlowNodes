@@ -1,0 +1,956 @@
+use gpui::{
+    Bounds, ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta,
+    ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, img,
+    px, rgba, RenderImage,
+};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use crate::viewers::ViewerData;
+use crate::viewers::grid::GridColormap;
+use crate::viewers::schematic::CameraState;
+
+/// Reusable interactive GPUI panel that renders any `ViewerData` (3D orbitable/sliceable
+/// Schematic, Image, NGRD Heightmap, Table, JSON, Text, Animation, or File).
+pub struct ViewerPanelView {
+    title: String,
+    data: Option<ViewerData>,
+    // 3D Schematic state
+    cam: CameraState,
+    cached_schem_img: Option<Arc<RenderImage>>,
+    orbit_drag: Option<(Point<Pixels>, f32, f32)>,
+    viewport_bounds: Rc<RefCell<Bounds<Pixels>>>,
+    // Image state
+    image_fit: bool,
+    // Grid state
+    grid_cmap: GridColormap,
+    cached_grid_img: Option<Arc<RenderImage>>,
+    // Animation state
+    anim_frame: usize,
+    // Status feedback
+    note: Option<String>,
+}
+
+impl ViewerPanelView {
+    pub fn new(_cx: &mut Context<Self>) -> Self {
+        Self {
+            title: String::new(),
+            data: None,
+            cam: CameraState::isometric(16),
+            cached_schem_img: None,
+            orbit_drag: None,
+            viewport_bounds: Rc::new(RefCell::new(Bounds::default())),
+            image_fit: true,
+            grid_cmap: GridColormap::Terrain,
+            cached_grid_img: None,
+            anim_frame: 0,
+            note: None,
+        }
+    }
+
+    pub fn set_data(&mut self, title: String, data: Option<ViewerData>, cx: &mut Context<Self>) {
+        self.title = title;
+        self.orbit_drag = None;
+        self.note = None;
+        self.anim_frame = 0;
+
+        match &data {
+            Some(ViewerData::Schematic(model)) => {
+                let max_y = model.dims[1].saturating_sub(1);
+                self.cam = CameraState::isometric(max_y);
+                self.cached_schem_img = model.render_image(&self.cam, 380, 260, false);
+                self.cached_grid_img = None;
+            }
+            Some(ViewerData::Grid2D(grid)) => {
+                self.cached_grid_img = grid.render_image(self.grid_cmap);
+                self.cached_schem_img = None;
+            }
+            _ => {
+                self.cached_schem_img = None;
+                self.cached_grid_img = None;
+            }
+        }
+        self.data = data;
+        cx.notify();
+    }
+
+    fn rerender_schematic(&mut self, draft: bool) {
+        if let Some(ViewerData::Schematic(model)) = &self.data {
+            self.cached_schem_img = model.render_image(&self.cam, 380, 260, draft);
+        }
+    }
+
+    fn handle_orbit_down(&mut self, event: &MouseDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if event.button == MouseButton::Left {
+            self.orbit_drag = Some((event.position, self.cam.yaw, self.cam.pitch));
+            cx.notify();
+        }
+    }
+
+    fn handle_orbit_move(&mut self, event: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if let Some((start, start_yaw, start_pitch)) = self.orbit_drag {
+            let dx: f32 = (event.position.x - start.x).into();
+            let dy: f32 = (event.position.y - start.y).into();
+            self.cam.yaw = start_yaw + dx * 0.012;
+            self.cam.pitch = (start_pitch + dy * 0.012).clamp(-1.48, 1.54);
+            self.rerender_schematic(true);
+            cx.notify();
+        }
+    }
+
+    fn handle_orbit_up(&mut self, _event: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.orbit_drag.take().is_some() {
+            self.rerender_schematic(false);
+            cx.notify();
+        }
+    }
+
+    fn handle_orbit_scroll(
+        &mut self,
+        event: &ScrollWheelEvent,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dy = match event.delta {
+            ScrollDelta::Pixels(p) => {
+                let y: f32 = p.y.into();
+                y * 0.005
+            }
+            ScrollDelta::Lines(l) => l.y * 0.12,
+        };
+        self.cam.zoom = (self.cam.zoom * (1.0 + dy)).clamp(0.35, 5.0);
+        self.rerender_schematic(false);
+        cx.notify();
+    }
+
+    fn prompt_save_bytes(&mut self, suggested_name: String, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        let dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let receiver = cx.prompt_for_new_path(&dir, Some(&suggested_name));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = receiver.await {
+                let res = std::fs::write(&path, &bytes);
+                let _ = this.update(cx, |panel, cx| {
+                    match res {
+                        Ok(()) => {
+                            panel.note = Some(format!(
+                                "Saved {} ({:.1} KiB)",
+                                path.display(),
+                                bytes.len() as f64 / 1024.0
+                            ));
+                        }
+                        Err(e) => {
+                            panel.note = Some(format!("Save error: {e}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+}
+
+impl Render for ViewerPanelView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(data) = self.data.clone() else {
+            return div()
+                .flex_1()
+                .p_3()
+                .text_xs()
+                .text_color(rgba(0x94a3b8ff))
+                .child("Run the flow or select an output/preview node to inspect schematics, images, grids, and structured data.");
+        };
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .pb_2()
+            .border_b_1()
+            .border_color(rgba(0x283044ff))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgba(0xf8fafcff))
+                            .child(self.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(rgba(0x1e3a8aff))
+                            .text_xs()
+                            .text_color(rgba(0x93c5fdff))
+                            .child(data.kind_label()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(0x94a3b8ff))
+                    .child(data.short_summary()),
+            );
+
+        let body = match data {
+            ViewerData::Schematic(model) => {
+                let max_y = model.dims[1].saturating_sub(1).max(0);
+                let cur_y = self.cam.y_slice.clamp(0, max_y);
+                let bounds_ref = self.viewport_bounds.clone();
+
+                let slice_pct = if max_y > 0 {
+                    (cur_y as f32 / max_y as f32).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+
+                let model_for_save = model.clone();
+                let palette_chips: Vec<_> = model
+                    .palette_top
+                    .iter()
+                    .take(8)
+                    .map(|stat| {
+                        let pct = if model.voxel_count > 0 {
+                            (stat.count as f32 / model.voxel_count as f32) * 100.0
+                        } else {
+                            0.0
+                        };
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(rgba(0x0f131dff))
+                            .border_1()
+                            .border_color(rgba(0x283044ff))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .w(px(10.0))
+                                            .h(px(10.0))
+                                            .rounded(px(2.0))
+                                            .bg(rgba(stat.swatch_rgba())),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgba(0xe2e8f0ff))
+                                            .truncate()
+                                            .child(stat.display_name.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgba(0x94a3b8ff))
+                                    .child(format!("{} ({:.0}%)", stat.count, pct)),
+                            )
+                    })
+                    .collect();
+
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .pt_2()
+                    .child(
+                        // Interactive 3D Orbit Viewport
+                        div()
+                            .id("schem-3d-viewport")
+                            .relative()
+                            .w_full()
+                            .h(px(250.0))
+                            .rounded_md()
+                            .overflow_hidden()
+                            .bg(rgba(0x0d1017ff))
+                            .border_1()
+                            .border_color(rgba(0x334155ff))
+                            .cursor_grab()
+                            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_orbit_down))
+                            .on_mouse_move(cx.listener(Self::handle_orbit_move))
+                            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_orbit_up))
+                            .on_scroll_wheel(cx.listener(Self::handle_orbit_scroll))
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        *bounds_ref.borrow_mut() = bounds;
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .size_full(),
+                            )
+                            .children(self.cached_schem_img.clone().map(|ri| {
+                                img(ri).w_full().h_full()
+                            }))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_2()
+                                    .bottom_1()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgba(0x090b10aa))
+                                    .text_xs()
+                                    .text_color(rgba(0x94a3b8ff))
+                                    .child("Drag: orbit • Scroll: zoom"),
+                            ),
+                    )
+                    .child(
+                        // Camera Presets + Export .schem button
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(mini_btn(
+                                        "cam-iso",
+                                        "Iso",
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.cam = CameraState::isometric(max_y);
+                                            this.rerender_schematic(false);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(mini_btn(
+                                        "cam-front",
+                                        "Front",
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.cam = CameraState::front(max_y);
+                                            this.rerender_schematic(false);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(mini_btn(
+                                        "cam-top",
+                                        "Top",
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.cam = CameraState::top_down(max_y);
+                                            this.rerender_schematic(false);
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            .child(mini_btn(
+                                "btn-export-schem",
+                                "Save .schem...",
+                                cx.listener(move |this, _, _, cx| {
+                                    match model_for_save.export_schem_bytes() {
+                                        Ok(bytes) => {
+                                            let name = format!(
+                                                "{}.schem",
+                                                if this.title.is_empty() {
+                                                    "output"
+                                                } else {
+                                                    &this.title
+                                                }
+                                            );
+                                            this.prompt_save_bytes(name, bytes, cx);
+                                        }
+                                        Err(e) => {
+                                            this.note = Some(format!("Export error: {e}"));
+                                            cx.notify();
+                                        }
+                                    }
+                                }),
+                            )),
+                    )
+                    .child(
+                        // Interactive Y-Layer Slice Bar
+                        div()
+                            .p_2()
+                            .rounded_md()
+                            .bg(rgba(0x0f131dff))
+                            .border_1()
+                            .border_color(rgba(0x283044ff))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .text_color(rgba(0xcbd5e1ff))
+                                            .child(format!("Y-Layer Slice: {cur_y} / {max_y}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(mini_btn(
+                                                "yslice-dec",
+                                                "-",
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.cam.y_slice =
+                                                        (this.cam.y_slice - 1).clamp(0, max_y);
+                                                    this.rerender_schematic(false);
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(mini_btn(
+                                                "yslice-inc",
+                                                "+",
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.cam.y_slice =
+                                                        (this.cam.y_slice + 1).clamp(0, max_y);
+                                                    this.rerender_schematic(false);
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(mini_btn(
+                                                "yslice-all",
+                                                "All",
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.cam.y_slice = max_y;
+                                                    this.rerender_schematic(false);
+                                                    cx.notify();
+                                                }),
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(rgba(0x1e293bff))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(px(slice_pct * 360.0))
+                                            .bg(rgba(0x38bdf8ff)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        // Stats + Top-N Block Palette Breakdown
+                        div()
+                            .text_xs()
+                            .text_color(rgba(0x94a3b8ff))
+                            .child(format!(
+                                "Dims: {}×{}×{}  •  Voxels: {}  •  Unique blocks: {}",
+                                model.dims[0],
+                                model.dims[1],
+                                model.dims[2],
+                                model.voxel_count,
+                                model.unique_blocks
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(palette_chips),
+                    )
+                    .into_any_element()
+            }
+            ViewerData::Image(decoded) => {
+                let raw = decoded.raw_bytes.clone();
+                let ext = decoded.format_label.to_lowercase();
+                let img_w = if self.image_fit {
+                    None
+                } else {
+                    Some(px(decoded.width as f32))
+                };
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .pt_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(mini_btn(
+                                "img-fit-toggle",
+                                if self.image_fit { "Mode: Fit" } else { "Mode: 1:1" },
+                                cx.listener(|this, _, _, cx| {
+                                    this.image_fit = !this.image_fit;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(mini_btn(
+                                "img-save",
+                                "Save Image...",
+                                cx.listener(move |this, _, _, cx| {
+                                    let name = format!("output.{ext}");
+                                    this.prompt_save_bytes(name, (*raw).clone(), cx);
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(280.0))
+                            .rounded_md()
+                            .bg(rgba(0x1e2430ff))
+                            .border_1()
+                            .border_color(rgba(0x334155ff))
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if let Some(w) = img_w {
+                                img(decoded.render_image.clone())
+                                    .w(w)
+                                    .h(px(decoded.height as f32))
+                            } else {
+                                img(decoded.render_image.clone()).w_full().h_full()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(0x94a3b8ff))
+                            .child(format!(
+                                "{}×{} px  •  {}  •  {:.1} KiB",
+                                decoded.width,
+                                decoded.height,
+                                decoded.format_label,
+                                decoded.byte_len as f64 / 1024.0
+                            )),
+                    )
+                    .into_any_element()
+            }
+            ViewerData::Grid2D(grid) => {
+                let grid_cmaps = [
+                    GridColormap::Terrain,
+                    GridColormap::Viridis,
+                    GridColormap::Grayscale,
+                ];
+                let cmap_btns: Vec<_> = grid_cmaps
+                    .into_iter()
+                    .map(|cm| {
+                        let g = grid.clone();
+                        let active = self.grid_cmap == cm;
+                        div()
+                            .id(SharedString::from(format!("cmap-{}", cm.label())))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(if active {
+                                rgba(0x2563ebff)
+                            } else {
+                                rgba(0x232938ff)
+                            })
+                            .text_xs()
+                            .text_color(rgba(0xffffffff))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.grid_cmap = cm;
+                                this.cached_grid_img = g.render_image(cm);
+                                cx.notify();
+                            }))
+                            .child(cm.label())
+                    })
+                    .collect();
+
+                let raw_ngrd = grid.raw_bytes.clone();
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .pt_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().flex().items_center().gap_1().children(cmap_btns))
+                            .child(mini_btn(
+                                "grid-save",
+                                "Save .ngrd...",
+                                cx.listener(move |this, _, _, cx| {
+                                    this.prompt_save_bytes(
+                                        "heightmap.ngrd".to_owned(),
+                                        (*raw_ngrd).clone(),
+                                        cx,
+                                    );
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(250.0))
+                            .rounded_md()
+                            .bg(rgba(0x0d1017ff))
+                            .border_1()
+                            .border_color(rgba(0x334155ff))
+                            .overflow_hidden()
+                            .children(
+                                self.cached_grid_img
+                                    .clone()
+                                    .or_else(|| grid.thumbnail.clone())
+                                    .map(|ri| img(ri).w_full().h_full()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(0x94a3b8ff))
+                            .child(format!(
+                                "{}×{}  •  min: {:.3}  •  max: {:.3}  •  mean: {:.3}",
+                                grid.width, grid.height, grid.min_val, grid.max_val, grid.mean_val
+                            )),
+                    )
+                    .into_any_element()
+            }
+            ViewerData::Table {
+                columns,
+                rows,
+                raw_json,
+            } => {
+                let copy_str = raw_json.clone();
+                let hdr_cells: Vec<_> = columns
+                    .iter()
+                    .map(|c| {
+                        div()
+                            .flex_1()
+                            .px_1p5()
+                            .py_1()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgba(0x93c5fdff))
+                            .truncate()
+                            .child(c.clone())
+                    })
+                    .collect();
+                let row_els: Vec<_> = rows
+                    .iter()
+                    .take(25)
+                    .map(|r| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .border_t_1()
+                            .border_color(rgba(0x28304488))
+                            .children(r.iter().map(|cell| {
+                                div()
+                                    .flex_1()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .text_color(rgba(0xe2e8f0ff))
+                                    .truncate()
+                                    .child(cell.clone())
+                            }))
+                    })
+                    .collect();
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .pt_2()
+                    .child(mini_btn(
+                        "table-copy-json",
+                        "Copy JSON",
+                        cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_str.clone()));
+                            this.note = Some("Copied table JSON to clipboard".to_owned());
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .rounded_md()
+                            .bg(rgba(0x0d1017ff))
+                            .border_1()
+                            .border_color(rgba(0x283044ff))
+                            .text_xs()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .bg(rgba(0x161d2dff))
+                                    .children(hdr_cells),
+                            )
+                            .children(row_els),
+                    )
+                    .into_any_element()
+            }
+            ViewerData::Json { pretty, .. } => {
+                let copy_str = pretty.clone();
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .pt_2()
+                    .child(mini_btn(
+                        "json-copy-btn",
+                        "Copy JSON",
+                        cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_str.clone()));
+                            this.note = Some("Copied JSON to clipboard".to_owned());
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .p_2()
+                            .rounded_md()
+                            .bg(rgba(0x0d1017ff))
+                            .border_1()
+                            .border_color(rgba(0x283044ff))
+                            .text_xs()
+                            .text_color(rgba(0x34d399ff))
+                            .overflow_hidden()
+                            .child(pretty),
+                    )
+                    .into_any_element()
+            }
+            ViewerData::Text {
+                content,
+                format,
+                raw_bytes,
+                ..
+            } => {
+                let copy_str = content.clone();
+                let save_bytes = raw_bytes.clone();
+                let ext = format.clone();
+                let numbered: Vec<_> = content
+                    .lines()
+                    .take(60)
+                    .enumerate()
+                    .map(|(i, line)| {
+                        div()
+                            .flex()
+                            .gap_2()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .w(px(26.0))
+                                    .text_color(rgba(0x64748bff))
+                                    .child(format!("{:>3}", i + 1)),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgba(0xe2e8f0ff))
+                                    .truncate()
+                                    .child(line.to_owned()),
+                            )
+                    })
+                    .collect();
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .pt_2()
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(mini_btn(
+                                "text-copy",
+                                "Copy",
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_str.clone(),
+                                    ));
+                                    this.note = Some("Copied text to clipboard".to_owned());
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(mini_btn(
+                                "text-save",
+                                "Save As...",
+                                cx.listener(move |this, _, _, cx| {
+                                    this.prompt_save_bytes(
+                                        format!("output.{ext}"),
+                                        (*save_bytes).clone(),
+                                        cx,
+                                    );
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .p_2()
+                            .rounded_md()
+                            .bg(rgba(0x0d1017ff))
+                            .border_1()
+                            .border_color(rgba(0x283044ff))
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .children(numbered),
+                    )
+                    .into_any_element()
+            }
+            ViewerData::Animation { frames, .. } => {
+                let total = frames.len().max(1);
+                let idx = self.anim_frame.min(total - 1);
+                let frame_json = serde_json::to_string_pretty(&frames[idx]).unwrap_or_default();
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .pt_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgba(0xcbd5e1ff))
+                                    .child(format!("Frame {} / {}", idx + 1, total)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .child(mini_btn(
+                                        "anim-prev",
+                                        "◀ Prev",
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.anim_frame = this.anim_frame.saturating_sub(1);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(mini_btn(
+                                        "anim-next",
+                                        "Next ▶",
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.anim_frame = (this.anim_frame + 1) % total;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .p_2()
+                            .rounded_md()
+                            .bg(rgba(0x0d1017ff))
+                            .border_1()
+                            .border_color(rgba(0x283044ff))
+                            .text_xs()
+                            .text_color(rgba(0xc084fcff))
+                            .overflow_hidden()
+                            .child(frame_json),
+                    )
+                    .into_any_element()
+            }
+            ViewerData::File {
+                filename,
+                format,
+                byte_len,
+                raw_bytes,
+            } => {
+                let fname = filename.clone();
+                let bytes = raw_bytes.clone();
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .pt_3()
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded_md()
+                            .bg(rgba(0x0f131dff))
+                            .border_1()
+                            .border_color(rgba(0x283044ff))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .text_xs()
+                            .child(div().text_color(rgba(0xf8fafcff)).child(filename))
+                            .child(
+                                div()
+                                    .text_color(rgba(0x94a3b8ff))
+                                    .child(format!(
+                                        "Format: .{format}  •  Size: {:.1} KiB ({byte_len} bytes)",
+                                        byte_len as f64 / 1024.0
+                                    )),
+                            ),
+                    )
+                    .child(mini_btn(
+                        "file-save-as",
+                        "Save As...",
+                        cx.listener(move |this, _, _, cx| {
+                            this.prompt_save_bytes(fname.clone(), (*bytes).clone(), cx);
+                        }),
+                    ))
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(header)
+            .child(body)
+            .children(self.note.as_ref().map(|n| {
+                div()
+                    .pt_1()
+                    .text_xs()
+                    .text_color(rgba(0x38bdf8ff))
+                    .child(n.clone())
+            }))
+    }
+}
+
+fn mini_btn(
+    id: &'static str,
+    label: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_2()
+        .py_0p5()
+        .rounded_sm()
+        .cursor_pointer()
+        .bg(rgba(0x232938ff))
+        .border_1()
+        .border_color(rgba(0x334155ff))
+        .text_xs()
+        .text_color(rgba(0xe2e8f0ff))
+        .on_click(on_click)
+        .child(label)
+}
