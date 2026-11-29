@@ -888,7 +888,7 @@ fn render_inline_field_control(
                     );
                 })
                 .child(div().truncate().child(cur_lbl))
-                .child(div().text_color(rgba(TEXT_MUTED)).child("▾"))
+                .child(div().text_color(rgba(TEXT_MUTED)).child("↓"))
                 .into_any_element()
         }
         FlowType::Block { .. } => {

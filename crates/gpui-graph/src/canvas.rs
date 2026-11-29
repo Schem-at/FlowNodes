@@ -1527,7 +1527,7 @@ impl GraphCanvasView {
                     .flex_col();
 
                 // Header bar with collapse chevron, subtle pigment dot, title, and quiet count
-                let chevron = if *collapsed { "▸" } else { "▾" };
+                let chevron = if *collapsed { "›" } else { "↓" };
                 let header = div()
                     .h(px(NODE_HEADER_HEIGHT * z))
                     .px(px(pad_x))

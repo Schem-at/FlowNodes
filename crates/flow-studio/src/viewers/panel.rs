@@ -919,7 +919,7 @@ impl Render for ViewerPanelView {
                                     .gap_1()
                                     .child(mini_btn(
                                         "anim-prev",
-                                        "◀ Prev",
+                                        "← Prev",
                                         cx.listener(move |this, _, _, cx| {
                                             this.anim_frame = this.anim_frame.saturating_sub(1);
                                             cx.notify();
@@ -927,7 +927,7 @@ impl Render for ViewerPanelView {
                                     ))
                                     .child(mini_btn(
                                         "anim-next",
-                                        "Next ▶",
+                                        "Next →",
                                         cx.listener(move |this, _, _, cx| {
                                             this.anim_frame = (this.anim_frame + 1) % total;
                                             cx.notify();

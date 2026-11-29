@@ -86,6 +86,7 @@ pub struct FlowStudioView {
     active_tab: RightTab,
     selected_output_key: Option<String>,
     add_menu: Option<AddNodeMenuState>,
+    examples_menu_open: bool,
     auto_run: bool,
     run_generation: u64,
     is_running: bool,
@@ -179,16 +180,19 @@ impl FlowStudioView {
                 GraphCanvasEvent::GraphChanged => {
                     sync_graph_to_flow(&canvas.read(cx).graph, &this.projection, &mut this.flow);
                     this.add_menu = None;
+                    this.examples_menu_open = false;
                     this.mark_dirty();
                     cx.notify();
                 }
                 GraphCanvasEvent::SelectionChanged => {
                     this.add_menu = None;
+                    this.examples_menu_open = false;
                     this.sync_inspector_from_selection(window, cx);
                     cx.notify();
                 }
                 GraphCanvasEvent::NodeDoubleClicked(_id) => {
                     this.add_menu = None;
+                    this.examples_menu_open = false;
                     this.active_tab = RightTab::Inspector;
                     this.sync_inspector_from_selection(window, cx);
                     cx.notify();
@@ -201,6 +205,7 @@ impl FlowStudioView {
                     screen_pos,
                     world_pos,
                 } => {
+                    this.examples_menu_open = false;
                     this.add_menu = Some(AddNodeMenuState {
                         screen_pos: *screen_pos,
                         world_pos: *world_pos,
@@ -209,6 +214,7 @@ impl FlowStudioView {
                 }
                 GraphCanvasEvent::NodeContextMenu { .. } => {
                     this.add_menu = None;
+                    this.examples_menu_open = false;
                     this.active_tab = RightTab::Inspector;
                     this.sync_inspector_from_selection(window, cx);
                     cx.notify();
@@ -383,6 +389,7 @@ impl FlowStudioView {
             active_tab: RightTab::ToolForm,
             selected_output_key: None,
             add_menu: None,
+            examples_menu_open: false,
             auto_run: false,
             run_generation: 0,
             is_running: false,
@@ -536,6 +543,7 @@ impl FlowStudioView {
         self.editing_value_node = None;
         self.editing_section_id = None;
         self.add_menu = None;
+        self.examples_menu_open = false;
         self.input_file_previews.clear();
         #[cfg(target_arch = "wasm32")]
         {
@@ -2021,49 +2029,14 @@ impl FlowStudioView {
             None
         };
 
-        let sample_pills: Vec<_> = self
-            .samples
-            .iter()
-            .take(5)
-            .map(|entry| {
-                let is_active = self.active_sample_id.as_deref() == Some(entry.id.as_str());
-                let entry_clone = entry.clone();
-                div()
-                    .id(SharedString::from(format!("sample-{}", entry.id)))
-                    .px_2()
-                    .py_1()
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .border_1()
-                    .text_xs()
-                    .bg(if is_active {
-                        rgba(BG_SURFACE_ACTIVE)
-                    } else {
-                        rgba(BG_SURFACE)
-                    })
-                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
-                    .border_color(if is_active {
-                        rgba(BORDER_ACTIVE)
-                    } else {
-                        rgba(BORDER_SUBTLE)
-                    })
-                    .text_color(if is_active {
-                        rgba(TEXT_PRIMARY)
-                    } else {
-                        rgba(TEXT_SECONDARY)
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.load_sample_entry(entry_clone.clone(), window, cx);
-                    }))
-                    .child(entry.name.clone())
-            })
-            .collect();
-
         let web_mode = is_web();
         let run_tool_id = self.flow_id.clone();
+        let has_samples = !self.samples.is_empty();
+        let examples_open = self.examples_menu_open;
 
         div()
             .h(px(44.0))
+            .w_full()
             .px_3()
             .bg(rgba(BG_PANEL))
             .border_b_1()
@@ -2073,10 +2046,13 @@ impl FlowStudioView {
             .justify_between()
             .gap_2()
             .child(
+                // Left: back button (web), flow title, compact Examples dropdown trigger
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .min_w_0()
+                    .flex_shrink(1.0)
                     .children(web_mode.then(|| {
                         toolbar_btn(
                             "btn-web-back",
@@ -2091,9 +2067,11 @@ impl FlowStudioView {
                     }))
                     .child(
                         div()
+                            .max_w(px(180.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_sm()
                             .text_color(rgba(TEXT_PRIMARY))
+                            .truncate()
                             .child(if self.dirty && web_mode {
                                 format!("{} •", self.flow.name)
                             } else if web_mode && !self.flow.name.is_empty() {
@@ -2102,270 +2080,331 @@ impl FlowStudioView {
                                 "Flow Studio".to_owned()
                             }),
                     )
-                    .children((!sample_pills.is_empty()).then(|| {
-                        div().w(px(1.0)).h(px(16.0)).bg(rgba(BORDER_SUBTLE))
+                    .children(has_samples.then(|| {
+                        div()
+                            .flex_shrink_0()
+                            .w(px(1.0))
+                            .h(px(16.0))
+                            .bg(rgba(BORDER_SUBTLE))
                     }))
-                    .children(sample_pills),
+                    .children(has_samples.then(|| {
+                        toolbar_btn(
+                            "btn-examples-menu",
+                            if examples_open {
+                                "Examples ↑"
+                            } else {
+                                "Examples ↓"
+                            },
+                            true,
+                            examples_open,
+                            cx.listener(|this, _, _, cx| {
+                                this.examples_menu_open = !this.examples_menu_open;
+                                if this.examples_menu_open {
+                                    this.add_menu = None;
+                                }
+                                cx.notify();
+                            }),
+                        )
+                    })),
             )
             .child(
+                // Center/right: editing controls (shrinkable) + pinned flush-right Run cluster
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .child(toolbar_btn(
-                        "btn-add-node",
-                        "+ Node",
-                        true,
-                        self.add_menu.is_some(),
-                        cx.listener(|this, _, _, cx| {
-                            if this.add_menu.is_some() {
-                                this.add_menu = None;
-                            } else {
-                                let vp = this.canvas.read(cx).viewport;
-                                let world_pos = vp.screen_to_world(Vec2::new(360.0, 220.0));
-                                this.add_menu = Some(AddNodeMenuState {
-                                    screen_pos: Vec2::new(24.0, 56.0),
-                                    world_pos,
-                                });
-                            }
-                            cx.notify();
-                        }),
-                    ))
-                    .child(toolbar_btn(
-                        "btn-undo",
-                        "Undo",
-                        can_undo,
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            this.canvas.update(cx, |c, cx| c.undo(cx));
-                        }),
-                    ))
-                    .child(toolbar_btn(
-                        "btn-redo",
-                        "Redo",
-                        can_redo,
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            this.canvas.update(cx, |c, cx| c.redo(cx));
-                        }),
-                    ))
-                    .child(toolbar_btn(
-                        "btn-fit",
-                        "Fit",
-                        true,
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            this.canvas.update(cx, |c, cx| {
-                                c.fit_to_content();
-                                cx.notify();
-                            });
-                        }),
-                    ))
-                    .child(toolbar_btn(
-                        "btn-snap",
-                        if snap_on { "Snap: ON" } else { "Snap" },
-                        true,
-                        snap_on,
-                        cx.listener(|this, _, _, cx| {
-                            this.canvas.update(cx, |c, cx| c.toggle_snap_to_grid(cx));
-                        }),
-                    ))
-                    .child(toolbar_btn(
-                        "btn-frame",
-                        "+Frame",
-                        true,
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            this.canvas
-                                .update(cx, |c, cx| c.add_frame_around_selection("Stage", cx));
-                        }),
-                    ))
-                    .child(toolbar_btn(
-                        "btn-reroute",
-                        "+Reroute",
-                        true,
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            this.canvas.update(cx, |c, cx| c.add_reroute_at_center(cx));
-                        }),
-                    ))
-                    .child(toolbar_btn(
-                        "btn-merge",
-                        "Merge",
-                        selected_nodes.len() >= 2,
-                        false,
-                        cx.listener(|this, _, _, cx| this.merge_selected_nodes(cx)),
-                    ))
-                    .child({
-                        let sec = selected_section.clone();
-                        toolbar_btn(
-                            "btn-unmerge",
-                            "Unmerge",
-                            sec.is_some(),
-                            false,
-                            cx.listener(move |this, _, _, cx| {
-                                if let Some(id) = &sec {
-                                    this.unmerge_section_by_id(id, cx);
-                                }
-                            }),
-                        )
-                    })
-                    .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(BORDER_SUBTLE)))
-                    .children(web_mode.then(|| {
-                        toolbar_btn(
-                            "btn-web-save",
-                            if self.is_saving { "Saving..." } else { "Save" },
-                            !self.is_saving,
-                            self.dirty,
-                            cx.listener(|_this, _, _, _cx| {
-                                #[cfg(target_arch = "wasm32")]
-                                _this.save_web_flow(_cx);
-                            }),
-                        )
-                    }))
-                    .children((!web_mode).then(|| {
-                        toolbar_btn(
-                            "btn-save-json",
-                            "Save .json",
-                            true,
-                            false,
-                            cx.listener(|this, _, _, cx| this.save_export(false, cx)),
-                        )
-                    }))
-                    .child(toolbar_btn(
-                        "btn-save-flow",
-                        if web_mode { ".flow" } else { "Save .flow" },
-                        true,
-                        false,
-                        cx.listener(|this, _, _, cx| this.save_export(true, cx)),
-                    ))
-                    .children(run_tool_id.filter(|_| web_mode).map(|id| {
-                        toolbar_btn(
-                            "btn-web-run-tool",
-                            "Run Tool",
-                            true,
-                            false,
-                            cx.listener(move |_, _, _, _| {
-                                let _ = &id;
-                                #[cfg(target_arch = "wasm32")]
-                                crate::host::navigate(&format!("/run/{id}"));
-                            }),
-                        )
-                    }))
-                    .children(web_mode.then(|| {
-                        toolbar_btn(
-                            "btn-web-docs",
-                            "Docs",
-                            true,
-                            false,
-                            cx.listener(|_, _, _, _| {
-                                #[cfg(target_arch = "wasm32")]
-                                crate::host::open_docs();
-                            }),
-                        )
-                    }))
+                    .justify_end()
+                    .gap_1p5()
+                    .flex_1()
+                    .min_w_0()
                     .child(
                         div()
-                            .id("btn-autorun")
-                            .px_2()
-                            .py_1()
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .border_1()
-                            .bg(if self.auto_run {
-                                rgba(BG_SURFACE_ACTIVE)
-                            } else {
-                                rgba(BG_SURFACE)
-                            })
-                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
-                            .border_color(if self.auto_run {
-                                rgba(BORDER_ACTIVE)
-                            } else {
-                                rgba(BORDER_CONTROL)
-                            })
                             .flex()
                             .items_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .text_color(if self.auto_run {
-                                rgba(TEXT_PRIMARY)
-                            } else {
-                                rgba(TEXT_SECONDARY)
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.auto_run = !this.auto_run;
-                                this.status = if this.auto_run {
-                                    "Auto-run enabled (debounced 250ms on input changes)".to_owned()
-                                } else {
-                                    "Auto-run disabled".to_owned()
-                                };
-                                if this.auto_run {
-                                    this.run_current_flow(cx);
-                                } else {
+                            .gap_1()
+                            .overflow_hidden()
+                            .min_w_0()
+                            .child(toolbar_btn(
+                                "btn-add-node",
+                                "+ Node",
+                                true,
+                                self.add_menu.is_some(),
+                                cx.listener(|this, _, _, cx| {
+                                    this.examples_menu_open = false;
+                                    if this.add_menu.is_some() {
+                                        this.add_menu = None;
+                                    } else {
+                                        let vp = this.canvas.read(cx).viewport;
+                                        let world_pos = vp.screen_to_world(Vec2::new(360.0, 220.0));
+                                        this.add_menu = Some(AddNodeMenuState {
+                                            screen_pos: Vec2::new(24.0, 56.0),
+                                            world_pos,
+                                        });
+                                    }
                                     cx.notify();
-                                }
-                            }))
+                                }),
+                            ))
+                            .child(toolbar_btn(
+                                "btn-undo",
+                                "Undo",
+                                can_undo,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.canvas.update(cx, |c, cx| c.undo(cx));
+                                }),
+                            ))
+                            .child(toolbar_btn(
+                                "btn-redo",
+                                "Redo",
+                                can_redo,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.canvas.update(cx, |c, cx| c.redo(cx));
+                                }),
+                            ))
+                            .child(toolbar_btn(
+                                "btn-fit",
+                                "Fit",
+                                true,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.canvas.update(cx, |c, cx| {
+                                        c.fit_to_content();
+                                        cx.notify();
+                                    });
+                                }),
+                            ))
+                            .child(toolbar_btn(
+                                "btn-snap",
+                                if snap_on { "Snap: ON" } else { "Snap" },
+                                true,
+                                snap_on,
+                                cx.listener(|this, _, _, cx| {
+                                    this.canvas.update(cx, |c, cx| c.toggle_snap_to_grid(cx));
+                                }),
+                            ))
+                            .child(toolbar_btn(
+                                "btn-frame",
+                                "+Frame",
+                                true,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.canvas
+                                        .update(cx, |c, cx| c.add_frame_around_selection("Stage", cx));
+                                }),
+                            ))
+                            .child(toolbar_btn(
+                                "btn-reroute",
+                                "+Reroute",
+                                true,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.canvas.update(cx, |c, cx| c.add_reroute_at_center(cx));
+                                }),
+                            ))
+                            .child(toolbar_btn(
+                                "btn-merge",
+                                "Merge",
+                                selected_nodes.len() >= 2,
+                                false,
+                                cx.listener(|this, _, _, cx| this.merge_selected_nodes(cx)),
+                            ))
+                            .child({
+                                let sec = selected_section.clone();
+                                toolbar_btn(
+                                    "btn-unmerge",
+                                    "Unmerge",
+                                    sec.is_some(),
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Some(id) = &sec {
+                                            this.unmerge_section_by_id(id, cx);
+                                        }
+                                    }),
+                                )
+                            })
                             .child(
                                 div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
-                                    .rounded_full()
-                                    .bg(if self.auto_run {
-                                        rgba(SEMANTIC_OK)
-                                    } else {
-                                        rgba(TEXT_DISABLED)
-                                    }),
+                                    .flex_shrink_0()
+                                    .w(px(1.0))
+                                    .h(px(16.0))
+                                    .bg(rgba(BORDER_SUBTLE)),
                             )
-                            .child("Auto-run"),
+                            .children(web_mode.then(|| {
+                                toolbar_btn(
+                                    "btn-web-save",
+                                    if self.is_saving { "Saving..." } else { "Save" },
+                                    !self.is_saving,
+                                    self.dirty,
+                                    cx.listener(|_this, _, _, _cx| {
+                                        #[cfg(target_arch = "wasm32")]
+                                        _this.save_web_flow(_cx);
+                                    }),
+                                )
+                            }))
+                            .children((!web_mode).then(|| {
+                                toolbar_btn(
+                                    "btn-save-json",
+                                    "Save .json",
+                                    true,
+                                    false,
+                                    cx.listener(|this, _, _, cx| this.save_export(false, cx)),
+                                )
+                            }))
+                            .child(toolbar_btn(
+                                "btn-save-flow",
+                                if web_mode { ".flow" } else { "Save .flow" },
+                                true,
+                                false,
+                                cx.listener(|this, _, _, cx| this.save_export(true, cx)),
+                            ))
+                            .children(run_tool_id.filter(|_| web_mode).map(|id| {
+                                toolbar_btn(
+                                    "btn-web-run-tool",
+                                    "Run Tool",
+                                    true,
+                                    false,
+                                    cx.listener(move |_, _, _, _| {
+                                        let _ = &id;
+                                        #[cfg(target_arch = "wasm32")]
+                                        crate::host::navigate(&format!("/run/{id}"));
+                                    }),
+                                )
+                            }))
+                            .children(web_mode.then(|| {
+                                toolbar_btn(
+                                    "btn-web-docs",
+                                    "Docs",
+                                    true,
+                                    false,
+                                    cx.listener(|_, _, _, _| {
+                                        #[cfg(target_arch = "wasm32")]
+                                        crate::host::open_docs();
+                                    }),
+                                )
+                            })),
                     )
                     .child(
+                        // Pinned flush-right run cluster: never shrinks or clips at 1280-1500px
                         div()
-                            .id("btn-run-flow")
-                            .px_3()
-                            .py_1()
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .border_1()
-                            .bg(if self.is_running {
-                                rgba(BG_SURFACE_ACTIVE)
-                            } else {
-                                rgba(SEMANTIC_RUN_BG)
-                            })
-                            .hover(|s| {
-                                if self.is_running {
-                                    s.bg(rgba(BG_SURFACE_ACTIVE))
-                                } else {
-                                    s.bg(rgba(SEMANTIC_RUN_HOVER))
-                                }
-                            })
-                            .border_color(if self.is_running {
-                                rgba(SEMANTIC_WARN)
-                            } else {
-                                rgba(SEMANTIC_RUN_BG)
-                            })
                             .flex()
                             .items_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(if self.is_running {
-                                rgba(TEXT_PRIMARY)
-                            } else {
-                                rgba(SEMANTIC_RUN_TEXT)
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| this.run_current_flow(cx)))
-                            .children(self.is_running.then(|| {
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(
                                 div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
-                                    .rounded_full()
-                                    .bg(rgba(SEMANTIC_WARN))
-                            }))
-                            .child(if self.is_running {
-                                "Running..."
-                            } else {
-                                "▶ Run Flow"
-                            }),
+                                    .flex_shrink_0()
+                                    .w(px(1.0))
+                                    .h(px(16.0))
+                                    .bg(rgba(BORDER_SUBTLE)),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-autorun")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .bg(if self.auto_run {
+                                        rgba(BG_SURFACE_ACTIVE)
+                                    } else {
+                                        rgba(BG_SURFACE)
+                                    })
+                                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                    .border_color(if self.auto_run {
+                                        rgba(BORDER_ACTIVE)
+                                    } else {
+                                        rgba(BORDER_CONTROL)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .text_color(if self.auto_run {
+                                        rgba(TEXT_PRIMARY)
+                                    } else {
+                                        rgba(TEXT_SECONDARY)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.auto_run = !this.auto_run;
+                                        this.status = if this.auto_run {
+                                            "Auto-run enabled (debounced 250ms on input changes)"
+                                                .to_owned()
+                                        } else {
+                                            "Auto-run disabled".to_owned()
+                                        };
+                                        if this.auto_run {
+                                            this.run_current_flow(cx);
+                                        } else {
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(if self.auto_run {
+                                                rgba(SEMANTIC_OK)
+                                            } else {
+                                                rgba(TEXT_DISABLED)
+                                            }),
+                                    )
+                                    .child("Auto-run"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-run-flow")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .bg(if self.is_running {
+                                        rgba(BG_SURFACE_ACTIVE)
+                                    } else {
+                                        rgba(SEMANTIC_RUN_BG)
+                                    })
+                                    .hover(|s| {
+                                        if self.is_running {
+                                            s.bg(rgba(BG_SURFACE_ACTIVE))
+                                        } else {
+                                            s.bg(rgba(SEMANTIC_RUN_HOVER))
+                                        }
+                                    })
+                                    .border_color(if self.is_running {
+                                        rgba(SEMANTIC_WARN)
+                                    } else {
+                                        rgba(SEMANTIC_RUN_BG)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if self.is_running {
+                                        rgba(TEXT_PRIMARY)
+                                    } else {
+                                        rgba(SEMANTIC_RUN_TEXT)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| this.run_current_flow(cx)))
+                                    .children(self.is_running.then(|| {
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(rgba(SEMANTIC_WARN))
+                                    }))
+                                    .child(if self.is_running {
+                                        "Running..."
+                                    } else {
+                                        "Run Flow"
+                                    }),
+                            ),
                     ),
             )
     }
@@ -2820,7 +2859,7 @@ impl FlowStudioView {
                         .border_color(rgba(BORDER_SUBTLE))
                         .text_xs()
                         .text_color(rgba(TEXT_MUTED))
-                        .child("Click \"▶ Run Flow\" to decode and inspect live schematics, images, heightmaps, and data for this node."),
+                        .child("Click \"Run Flow\" to decode and inspect live schematics, images, heightmaps, and data for this node."),
                 );
             }
         } else if node.is_field_node()
@@ -3389,7 +3428,7 @@ impl FlowStudioView {
                 .child(if self.is_running {
                     "Executing flow via @flow/runtime (--out-dir --trace --json)..."
                 } else {
-                    "Click \"▶ Run Flow\" (or enable Auto-run) to execute the graph and inspect live 3D schematics, images, heightmaps, tables, and JSON outputs."
+                    "Click \"Run Flow\" (or enable Auto-run) to execute the graph and inspect live 3D schematics, images, heightmaps, tables, and JSON outputs."
                 })
                 .into_any_element();
         };
@@ -3593,7 +3632,108 @@ impl FlowStudioView {
                                     this.add_menu = None;
                                     cx.notify();
                                 }))
-                                .child("✕"),
+                                .child("×"),
+                        ),
+                )
+                .children(items)
+                .into_any_element(),
+        )
+    }
+
+    fn render_examples_menu(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.examples_menu_open || self.samples.is_empty() {
+            return None;
+        }
+        let items: Vec<_> = self
+            .samples
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                let is_active = self.active_sample_id.as_deref() == Some(entry.id.as_str());
+                let entry_clone = entry.clone();
+                div()
+                    .id(SharedString::from(format!("example-opt-{i}-{}", entry.id)))
+                    .px_2()
+                    .py_1p5()
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .bg(if is_active {
+                        rgba(BG_SURFACE_ACTIVE)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.examples_menu_open = false;
+                        this.load_sample_entry(entry_clone.clone(), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_color(if is_active {
+                                rgba(TEXT_PRIMARY)
+                            } else {
+                                rgba(TEXT_SECONDARY)
+                            })
+                            .truncate()
+                            .child(entry.name.clone()),
+                    )
+                    .children(is_active.then(|| {
+                        div()
+                            .text_color(rgba(SEMANTIC_OK))
+                            .child("✓")
+                    }))
+            })
+            .collect();
+
+        let left_px = if is_web() { 112.0 } else { 118.0 };
+        Some(
+            div()
+                .id("examples-dropdown")
+                .absolute()
+                .left(px(left_px))
+                .top(px(48.0))
+                .w(px(260.0))
+                .max_h(px(360.0))
+                .p_2()
+                .rounded(px(6.0))
+                .bg(rgba(BG_OVERLAY))
+                .border_1()
+                .border_color(rgba(BORDER_STRONG))
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .pb_1()
+                        .mb_1()
+                        .border_b_1()
+                        .border_color(rgba(BORDER_SUBTLE))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgba(TEXT_PRIMARY))
+                                .child(format!("Examples ({})", self.samples.len())),
+                        )
+                        .child(
+                            div()
+                                .id("close-examples-menu")
+                                .cursor_pointer()
+                                .text_color(rgba(TEXT_MUTED))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.examples_menu_open = false;
+                                    cx.notify();
+                                }))
+                                .child("×"),
                         ),
                 )
                 .children(items)
@@ -3657,6 +3797,7 @@ impl Render for FlowStudioView {
         };
 
         let add_palette = self.render_add_node_palette(cx);
+        let examples_menu = self.render_examples_menu(cx);
 
         div()
             .size_full()
@@ -3725,9 +3866,10 @@ impl Render for FlowStudioView {
                     .text_xs()
                     .text_color(rgba(TEXT_MUTED))
                     .child(SharedString::from(self.status.clone()))
-                    .child("Right-click: add node • Drag ports: connect • Alt+Drag: cut wires • Dbl-click wire: reroute • ⌘+Scroll: zoom"),
+                    .child("Right-click: add node • Drag ports: connect • Alt+Drag: cut wires • Dbl-click wire: reroute • Cmd/Ctrl+Scroll: zoom"),
             )
             .children(add_palette)
+            .children(examples_menu)
     }
 }
 
@@ -3761,6 +3903,8 @@ fn toolbar_btn(
     };
     let el = div()
         .id(id)
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px_2()
         .py_1()
         .rounded(px(4.0))

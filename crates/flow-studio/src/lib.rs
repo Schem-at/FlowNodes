@@ -65,6 +65,18 @@ pub fn start_flow_studio() -> Result<(), wasm_bindgen::JsValue> {
 
     let handle = gpui_platform::single_threaded_web().run_embedded(|cx: &mut gpui::App| {
         use gpui::AppContext as _;
+        // The web platform starts with an empty font database; without fonts the
+        // first text layout panics. IBM Plex Sans is the web text system's fallback family.
+        let fonts: Vec<std::borrow::Cow<'static, [u8]>> = vec![
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf").as_slice()),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/ibm-plex-sans/IBMPlexSans-Medium.ttf").as_slice()),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf").as_slice()),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/ibm-plex-sans/IBMPlexSans-Bold.ttf").as_slice()),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf").as_slice()),
+        ];
+        if let Err(error) = cx.text_system().add_fonts(fonts) {
+            log::error!("failed to load application fonts: {error:#}");
+        }
         gpui_component::init(cx);
         gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
 
