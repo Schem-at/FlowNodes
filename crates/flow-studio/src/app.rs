@@ -10,7 +10,7 @@ use gpui_component::input::{
 };
 use gpui_graph::{GraphCanvasEvent, GraphCanvasView, GraphHooks, NodeId, Vec2};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -107,6 +107,8 @@ pub struct FlowStudioView {
     add_node_search_query: String,
     add_node_category: Option<NodeCategory>,
     ports_editor_open: bool,
+    code_editor_expanded: HashSet<String>,
+    editing_param_block: Option<(String, String)>,
     editing_port_type: Option<(bool, String)>,
     editing_code_node: Option<String>,
     editing_value_node: Option<String>,
@@ -692,6 +694,8 @@ impl FlowStudioView {
             add_node_search_query: String::new(),
             add_node_category: None,
             ports_editor_open: false,
+            code_editor_expanded: HashSet::new(),
+            editing_param_block: None,
             editing_port_type: None,
             editing_code_node: None,
             editing_value_node: None,
@@ -1048,6 +1052,8 @@ impl FlowStudioView {
         self.selected_output_key = None;
         self.editing_code_node = None;
         self.editing_port_type = None;
+        self.editing_param_block = None;
+        self.code_editor_expanded.clear();
         self.editing_value_node = None;
         self.editing_section_id = None;
         self.add_menu = None;
@@ -1131,6 +1137,8 @@ impl FlowStudioView {
         self.field_name_error = None;
         self.editing_code_node = None;
         self.editing_port_type = None;
+        self.editing_param_block = None;
+        self.code_editor_expanded.clear();
         self.editing_value_node = None;
         self.editing_node_id = None;
         self.editing_section_id = None;
@@ -3958,6 +3966,837 @@ impl FlowStudioView {
             .into_any_element()
     }
 
+    fn set_code_param_value(
+        &mut self,
+        node_id: &str,
+        port_name: &str,
+        value: Value,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(n) = self.flow.find_node_mut(node_id)
+            && n.set_code_input_default(port_name, value)
+        {
+            self.mark_dirty();
+            self.reproject_canvas(false, cx);
+            self.schedule_auto_run_if_enabled(cx);
+            cx.notify();
+        }
+    }
+
+    fn render_code_node_parameters(
+        &self,
+        node: &crate::flow_doc::FlowNode,
+        ports: &crate::flow_doc::NodePorts,
+        cx: &Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if ports.inputs.is_empty() {
+            return None;
+        }
+        let mut wired_sources: HashMap<&str, String> = HashMap::new();
+        for edge in &self.flow.edges {
+            if edge.target == node.id
+                && let Some(th) = edge.target_handle.as_deref()
+            {
+                let src_label = self
+                    .flow
+                    .find_node(&edge.source)
+                    .map(|n| n.label())
+                    .unwrap_or_else(|| edge.source.clone());
+                wired_sources.insert(th, src_label);
+            }
+        }
+
+        const QUICK_BLOCKS: &[&str] = &[
+            "minecraft:stone_bricks",
+            "minecraft:mossy_stone_bricks",
+            "minecraft:cracked_stone_bricks",
+            "minecraft:deepslate_bricks",
+            "minecraft:quartz_block",
+            "minecraft:grass_block",
+            "minecraft:sand",
+            "minecraft:sandstone",
+            "minecraft:snow_block",
+            "minecraft:stone",
+            "minecraft:oak_planks",
+            "minecraft:spruce_planks",
+            "minecraft:cobblestone",
+            "minecraft:prismarine",
+            "minecraft:glowstone",
+            "minecraft:sea_lantern",
+            "minecraft:amethyst_block",
+            "minecraft:copper_block",
+            "minecraft:terracotta",
+            "minecraft:white_concrete",
+            "minecraft:black_concrete",
+            "minecraft:obsidian",
+        ];
+        const QUICK_HEX_COLORS: &[(&str, u32)] = &[
+            ("#38bdf8", 0x38bdf8ff),
+            ("#1e3a8a", 0x1e3a8aff),
+            ("#22d3ee", 0x22d3eeff),
+            ("#10b981", 0x10b981ff),
+            ("#facc15", 0xfacc15ff),
+            ("#f97316", 0xf97316ff),
+            ("#ef4444", 0xef4444ff),
+            ("#ec4899", 0xec4899ff),
+            ("#a855f7", 0xa855f7ff),
+            ("#f8fafc", 0xf8fafcff),
+            ("#334155", 0x334155ff),
+        ];
+
+        let mut rows: Vec<gpui::AnyElement> = Vec::new();
+        for (p_idx, p) in ports.inputs.iter().enumerate() {
+            let color = p.flow_type.color_rgba();
+            if let Some(src_label) = wired_sources.get(p.id.as_str()) {
+                rows.push(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(5.0))
+                        .bg(rgba(BG_INSET))
+                        .border_1()
+                        .border_color(rgba(BORDER_SUBTLE))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgba(color)))
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgba(TEXT_PRIMARY))
+                                        .child(p.label.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(rgba(SEMANTIC_OK_BG))
+                                .border_1()
+                                .border_color(rgba(SEMANTIC_OK_BORDER))
+                                .font_family(FONT_MONO)
+                                .text_color(rgba(SEMANTIC_OK))
+                                .truncate()
+                                .child(format!("← {src_label}")),
+                        )
+                        .into_any_element(),
+                );
+                continue;
+            }
+
+            let cur_val = node.code_input_default(&p.id);
+            match &p.flow_type {
+                FlowType::Number {
+                    min,
+                    max,
+                    step,
+                    integer,
+                    default,
+                    ..
+                } => {
+                    let cur = cur_val
+                        .as_ref()
+                        .and_then(|v| v.as_f64())
+                        .or(*default)
+                        .or(*min)
+                        .unwrap_or(0.0);
+                    let st = step.unwrap_or(1.0);
+                    let lo = *min;
+                    let hi = *max;
+                    let is_int = integer.unwrap_or(false) || (st.fract().abs() < 1e-6);
+                    let fmt_num = |v: f64| -> String {
+                        if is_int && (v.fract().abs() < 1e-4) {
+                            format!("{}", v.round() as i64)
+                        } else if st < 0.01 {
+                            format!("{v:.3}")
+                        } else if st < 0.1 {
+                            format!("{v:.2}")
+                        } else {
+                            format!("{v:.1}")
+                        }
+                    };
+                    let clamp_round = move |v: f64| -> Value {
+                        let mut x = v;
+                        if let Some(a) = lo {
+                            x = x.max(a);
+                        }
+                        if let Some(b) = hi {
+                            x = x.min(b);
+                        }
+                        if is_int {
+                            Value::from(x.round() as i64)
+                        } else {
+                            let rounded = (x * 1000.0).round() / 1000.0;
+                            serde_json::json!(rounded)
+                        }
+                    };
+
+                    let nid_dec = node.id.clone();
+                    let pid_dec = p.id.clone();
+                    let nid_inc = node.id.clone();
+                    let pid_inc = p.id.clone();
+
+                    let slider_bar = match (lo, hi) {
+                        (Some(a), Some(b)) if b > a => {
+                            let segs = 16usize;
+                            let seg_els: Vec<_> = (0..segs)
+                                .map(|i| {
+                                    let frac = i as f64 / (segs - 1) as f64;
+                                    let raw = a + frac * (b - a);
+                                    let snapped = a + ((raw - a) / st).round() * st;
+                                    let target = snapped.clamp(a, b);
+                                    let filled = cur + st * 0.25 >= target;
+                                    let nid_s = node.id.clone();
+                                    let pid_s = p.id.clone();
+                                    let val_s = clamp_round(target);
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "param-seg-{p_idx}-{i}-{}",
+                                            p.id
+                                        )))
+                                        .flex_1()
+                                        .h(px(6.0))
+                                        .cursor_pointer()
+                                        .bg(if filled {
+                                            rgba(SLIDER_FILL)
+                                        } else {
+                                            rgba(SLIDER_TRACK)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_code_param_value(
+                                                &nid_s,
+                                                &pid_s,
+                                                val_s.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                })
+                                .collect();
+                            Some(
+                                div()
+                                    .w_full()
+                                    .rounded_full()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(1.0))
+                                    .children(seg_els),
+                            )
+                        }
+                        _ => None,
+                    };
+
+                    rows.push(
+                        div()
+                            .p_2()
+                            .rounded(px(5.0))
+                            .bg(rgba(BG_INSET))
+                            .border_1()
+                            .border_color(rgba(BORDER_SUBTLE))
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(rgba(color)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(rgba(TEXT_PRIMARY))
+                                                    .child(p.label.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "param-dec-{p_idx}-{}",
+                                                        p.id
+                                                    )))
+                                                    .w(px(20.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(4.0))
+                                                    .cursor_pointer()
+                                                    .bg(rgba(BG_SURFACE))
+                                                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                                    .border_1()
+                                                    .border_color(rgba(BORDER_CONTROL))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_color(rgba(TEXT_PRIMARY))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.set_code_param_value(
+                                                            &nid_dec,
+                                                            &pid_dec,
+                                                            clamp_round(cur - st),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child("−"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w(px(36.0))
+                                                    .text_center()
+                                                    .font_family(FONT_MONO)
+                                                    .text_color(rgba(TEXT_PRIMARY))
+                                                    .child(fmt_num(cur)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "param-inc-{p_idx}-{}",
+                                                        p.id
+                                                    )))
+                                                    .w(px(20.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(4.0))
+                                                    .cursor_pointer()
+                                                    .bg(rgba(BG_SURFACE))
+                                                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                                    .border_1()
+                                                    .border_color(rgba(BORDER_CONTROL))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_color(rgba(TEXT_PRIMARY))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.set_code_param_value(
+                                                            &nid_inc,
+                                                            &pid_inc,
+                                                            clamp_round(cur + st),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child("+"),
+                                            ),
+                                    ),
+                            )
+                            .children(slider_bar)
+                            .into_any_element(),
+                    );
+                }
+                FlowType::Boolean { default } => {
+                    let cur = cur_val
+                        .as_ref()
+                        .and_then(|v| v.as_bool())
+                        .or(*default)
+                        .unwrap_or(false);
+                    let nid = node.id.clone();
+                    let pid = p.id.clone();
+                    rows.push(
+                        div()
+                            .id(SharedString::from(format!("param-bool-{p_idx}-{}", p.id)))
+                            .px_2()
+                            .py_1p5()
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .bg(rgba(BG_INSET))
+                            .hover(|s| s.bg(rgba(BG_SURFACE)))
+                            .border_1()
+                            .border_color(rgba(BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .text_xs()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_code_param_value(&nid, &pid, Value::Bool(!cur), cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgba(color)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgba(TEXT_PRIMARY))
+                                            .child(p.label.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(30.0))
+                                    .h(px(16.0))
+                                    .rounded_full()
+                                    .p(px(2.0))
+                                    .bg(if cur {
+                                        rgba(0x16a34aff)
+                                    } else {
+                                        rgba(SWITCH_OFF_TRACK)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .when(cur, |s| s.justify_end())
+                                    .child(
+                                        div()
+                                            .w(px(10.0))
+                                            .h(px(10.0))
+                                            .rounded_full()
+                                            .bg(rgba(SWITCH_KNOB)),
+                                    ),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                FlowType::Enum {
+                    options,
+                    labels,
+                    default,
+                } => {
+                    let cur = cur_val
+                        .as_ref()
+                        .and_then(|v| v.as_str())
+                        .or_else(|| default.as_ref().and_then(|v| v.as_str()))
+                        .or_else(|| options.first().and_then(|v| v.as_str()))
+                        .unwrap_or("")
+                        .to_owned();
+                    let opt_chips: Vec<_> = options
+                        .iter()
+                        .enumerate()
+                        .map(|(oi, opt)| {
+                            let opt_str = opt
+                                .as_str()
+                                .map(|s| s.to_owned())
+                                .unwrap_or_else(|| opt.to_string());
+                            let is_sel = opt_str == cur;
+                            let disp = labels
+                                .as_ref()
+                                .and_then(|m| m.get(&opt_str))
+                                .cloned()
+                                .unwrap_or_else(|| opt_str.replace('_', " "));
+                            let nid = node.id.clone();
+                            let pid = p.id.clone();
+                            let opt_val = opt.clone();
+                            div()
+                                .id(SharedString::from(format!(
+                                    "param-enum-{p_idx}-{oi}-{}",
+                                    p.id
+                                )))
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .border_1()
+                                .bg(if is_sel {
+                                    rgba(ACCENT_INVERT_BG)
+                                } else {
+                                    rgba(BG_SURFACE)
+                                })
+                                .hover(|s| {
+                                    if is_sel {
+                                        s.bg(rgba(ACCENT_INVERT_BG))
+                                    } else {
+                                        s.bg(rgba(BG_SURFACE_HOVER))
+                                    }
+                                })
+                                .border_color(if is_sel {
+                                    rgba(ACCENT_INVERT_BG)
+                                } else {
+                                    rgba(BORDER_CONTROL)
+                                })
+                                .text_xs()
+                                .text_color(if is_sel {
+                                    rgba(ACCENT_INVERT_TEXT)
+                                } else {
+                                    rgba(TEXT_SECONDARY)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_code_param_value(&nid, &pid, opt_val.clone(), cx);
+                                }))
+                                .child(disp)
+                        })
+                        .collect();
+                    rows.push(
+                        div()
+                            .p_2()
+                            .rounded(px(5.0))
+                            .bg(rgba(BG_INSET))
+                            .border_1()
+                            .border_color(rgba(BORDER_SUBTLE))
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .child(
+                                        div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgba(color)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgba(TEXT_PRIMARY))
+                                            .child(p.label.clone()),
+                                    ),
+                            )
+                            .child(div().flex().flex_wrap().gap_1().children(opt_chips))
+                            .into_any_element(),
+                    );
+                }
+                FlowType::Block { default, .. } => {
+                    let cur = cur_val
+                        .as_ref()
+                        .and_then(|v| v.as_str())
+                        .or(default.as_deref())
+                        .unwrap_or("minecraft:stone")
+                        .to_owned();
+                    let cid = canonical_block_id(&cur);
+                    let rgb = catalog().block_rgb(&cid);
+                    let sw = ((rgb[0] as u32) << 24)
+                        | ((rgb[1] as u32) << 16)
+                        | ((rgb[2] as u32) << 8)
+                        | 0xff;
+                    let short = cur.strip_prefix("minecraft:").unwrap_or(&cur).to_owned();
+                    let is_open = self
+                        .editing_param_block
+                        .as_ref()
+                        .is_some_and(|(n, pn)| n == &node.id && pn == &p.id);
+                    let nid_tog = node.id.clone();
+                    let pid_tog = p.id.clone();
+
+                    let picker = is_open.then(|| {
+                        let chips: Vec<_> = QUICK_BLOCKS
+                            .iter()
+                            .enumerate()
+                            .map(|(bi, &bid)| {
+                                let bc = canonical_block_id(bid);
+                                let brgb = catalog().block_rgb(&bc);
+                                let bsw = ((brgb[0] as u32) << 24)
+                                    | ((brgb[1] as u32) << 16)
+                                    | ((brgb[2] as u32) << 8)
+                                    | 0xff;
+                                let is_cur = cid == bc;
+                                let nid_b = node.id.clone();
+                                let pid_b = p.id.clone();
+                                let bstr = bid.to_owned();
+                                let bshort = bid.strip_prefix("minecraft:").unwrap_or(bid);
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "param-blk-{p_idx}-{bi}-{}",
+                                        p.id
+                                    )))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .bg(if is_cur {
+                                        rgba(BG_SURFACE_ACTIVE)
+                                    } else {
+                                        rgba(BG_SURFACE)
+                                    })
+                                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                    .border_1()
+                                    .border_color(if is_cur {
+                                        rgba(BORDER_ACTIVE)
+                                    } else {
+                                        rgba(BORDER_SUBTLE)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(rgba(TEXT_PRIMARY))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.editing_param_block = None;
+                                        this.set_code_param_value(
+                                            &nid_b,
+                                            &pid_b,
+                                            Value::String(bstr.clone()),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(div().w(px(9.0)).h(px(9.0)).rounded(px(2.0)).bg(rgba(bsw)))
+                                    .child(bshort)
+                            })
+                            .collect();
+                        div()
+                            .pt_1()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(chips)
+                    });
+
+                    rows.push(
+                        div()
+                            .p_2()
+                            .rounded(px(5.0))
+                            .bg(rgba(BG_INSET))
+                            .border_1()
+                            .border_color(rgba(BORDER_SUBTLE))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(rgba(color)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(rgba(TEXT_PRIMARY))
+                                                    .child(p.label.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "param-blk-btn-{p_idx}-{}",
+                                                p.id
+                                            )))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .bg(rgba(BG_SURFACE))
+                                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                            .border_1()
+                                            .border_color(if is_open {
+                                                rgba(BORDER_ACTIVE)
+                                            } else {
+                                                rgba(BORDER_CONTROL)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_color(rgba(TEXT_PRIMARY))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let key = (nid_tog.clone(), pid_tog.clone());
+                                                if this.editing_param_block.as_ref() == Some(&key) {
+                                                    this.editing_param_block = None;
+                                                } else {
+                                                    this.editing_param_block = Some(key);
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .w(px(10.0))
+                                                    .h(px(10.0))
+                                                    .rounded(px(2.0))
+                                                    .bg(rgba(sw)),
+                                            )
+                                            .child(short),
+                                    ),
+                            )
+                            .children(picker)
+                            .into_any_element(),
+                    );
+                }
+                FlowType::String { default, .. } => {
+                    let cur = cur_val
+                        .as_ref()
+                        .and_then(|v| v.as_str())
+                        .or(default.as_deref())
+                        .unwrap_or("")
+                        .to_owned();
+                    let is_hex = cur.starts_with('#') && cur.len() == 7;
+                    let hex_rgba = is_hex
+                        .then(|| u32::from_str_radix(&cur[1..], 16).ok().map(|rgb| (rgb << 8) | 0xff))
+                        .flatten();
+                    let swatches = is_hex.then(|| {
+                        let sw_els: Vec<_> = QUICK_HEX_COLORS
+                            .iter()
+                            .enumerate()
+                            .map(|(ci, &(hex, col))| {
+                                let is_cur = cur.eq_ignore_ascii_case(hex);
+                                let nid_c = node.id.clone();
+                                let pid_c = p.id.clone();
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "param-hex-{p_idx}-{ci}-{}",
+                                        p.id
+                                    )))
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .bg(rgba(col))
+                                    .border_1()
+                                    .border_color(if is_cur {
+                                        rgba(0xffffffff)
+                                    } else {
+                                        rgba(0x00000055)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_code_param_value(
+                                            &nid_c,
+                                            &pid_c,
+                                            Value::String(hex.to_owned()),
+                                            cx,
+                                        );
+                                    }))
+                            })
+                            .collect();
+                        div().flex().flex_wrap().gap_1().children(sw_els)
+                    });
+                    rows.push(
+                        div()
+                            .p_2()
+                            .rounded(px(5.0))
+                            .bg(rgba(BG_INSET))
+                            .border_1()
+                            .border_color(rgba(BORDER_SUBTLE))
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(rgba(color)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(rgba(TEXT_PRIMARY))
+                                                    .child(p.label.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .children(hex_rgba.map(|c| {
+                                                div()
+                                                    .w(px(11.0))
+                                                    .h(px(11.0))
+                                                    .rounded(px(2.5))
+                                                    .bg(rgba(c))
+                                            }))
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_MONO)
+                                                    .text_color(rgba(TEXT_SECONDARY))
+                                                    .child(cur),
+                                            ),
+                                    ),
+                            )
+                            .children(swatches)
+                            .into_any_element(),
+                    );
+                }
+                _ => {
+                    rows.push(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(5.0))
+                            .bg(rgba(BG_INSET))
+                            .border_1()
+                            .border_color(rgba(BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgba(color)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgba(TEXT_SECONDARY))
+                                            .child(p.label.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_color(rgba(TEXT_DISABLED))
+                                    .child(format!("wire {}", p.flow_type.display_name())),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgba(TEXT_MUTED))
+                        .child("PARAMETERS"),
+                )
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
     pub(crate) fn render_inspector_panel(&self, cx: &Context<Self>) -> gpui::AnyElement {
         let selected: Vec<NodeId> = self
             .canvas
@@ -4543,6 +5382,8 @@ impl FlowStudioView {
         );
 
         let is_code_node = node.node_type == "code";
+        let showing_code_editor =
+            is_code_node && (!node.is_preset_node() || self.code_editor_expanded.contains(&sel_id));
         let mut panel = div()
             .id("inspector-scroll-panel")
             .w_full()
@@ -4552,8 +5393,8 @@ impl FlowStudioView {
             .flex()
             .flex_col()
             .gap_2()
-            .when(is_code_node, |el| el.overflow_hidden())
-            .when(!is_code_node, |el| el.overflow_y_scroll())
+            .when(showing_code_editor, |el| el.overflow_hidden())
+            .when(!showing_code_editor, |el| el.overflow_y_scroll())
             .child(
                 div()
                     .flex()
@@ -4585,7 +5426,11 @@ impl FlowStudioView {
                             .border_color(rgba(BORDER_CONTROL))
                             .text_xs()
                             .text_color(rgba(TEXT_SECONDARY))
-                            .child(node.node_type.clone()),
+                            .child(
+                                node.preset_category()
+                                    .unwrap_or(&node.node_type)
+                                    .to_owned(),
+                            ),
                     ),
             )
             .when(!is_code_node, |el| {
@@ -4598,6 +5443,62 @@ impl FlowStudioView {
             });
 
         if is_code_node {
+            let is_preset = node.is_preset_node();
+            let show_code = showing_code_editor;
+
+            if let Some(params_card) = self.render_code_node_parameters(&node, &ports, cx) {
+                panel = panel.child(params_card);
+            }
+
+            if is_preset {
+                let nid_toggle = sel_id.clone();
+                panel = panel.child(
+                    div()
+                        .id("btn-toggle-preset-code")
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .bg(rgba(BG_SURFACE))
+                        .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)).border_color(rgba(BORDER_STRONG)))
+                        .border_1()
+                        .border_color(rgba(BORDER_CONTROL))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.code_editor_expanded.remove(&nid_toggle) {
+                                this.code_editor_expanded.insert(nid_toggle.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_color(rgba(TEXT_PRIMARY))
+                                .child(icon(StudioIcon::Code, 13.0, TEXT_SECONDARY))
+                                .child(if show_code {
+                                    "Hide Source Code"
+                                } else {
+                                    "View / Edit Source Code"
+                                }),
+                        )
+                        .child(icon(
+                            if show_code {
+                                StudioIcon::ChevronUp
+                            } else {
+                                StudioIcon::ChevronDown
+                            },
+                            12.0,
+                            TEXT_MUTED,
+                        )),
+                );
+            }
+
+            if show_code {
             let ports_open = self.ports_editor_open;
             let in_count = ports.inputs.len();
             let out_count = ports.outputs.len();
@@ -5452,6 +6353,7 @@ impl FlowStudioView {
                                 )),
                         ),
                 );
+            }
         } else if matches!(node.node_type.as_str(), "output" | "preview" | "export") {
             if node.node_type != "export" {
                 let cur_tag = ports
@@ -6883,10 +7785,10 @@ impl FlowStudioView {
                     div()
                         .id("add-node-palette")
                         .absolute()
-                        .left(px(menu.screen_pos.x.clamp(12.0, 680.0)))
-                        .top(px(menu.screen_pos.y.clamp(52.0, 320.0)))
-                        .w(px(310.0))
-                        .max_h(px(440.0))
+                        .left(px(menu.screen_pos.x.clamp(12.0, 660.0)))
+                        .top(px(menu.screen_pos.y.clamp(52.0, 260.0)))
+                        .w(px(348.0))
+                        .max_h(px(500.0))
                         .p_2()
                         .rounded(px(8.0))
                         .bg(rgba(BG_OVERLAY))

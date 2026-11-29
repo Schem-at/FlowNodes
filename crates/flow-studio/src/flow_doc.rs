@@ -233,6 +233,41 @@ impl FlowNode {
         self.data.get("code").and_then(|v| v.as_str())
     }
 
+    pub fn preset_id(&self) -> Option<&str> {
+        self.data.get("preset").and_then(|v| v.as_str())
+    }
+
+    pub fn preset_category(&self) -> Option<&str> {
+        self.data.get("presetCategory").and_then(|v| v.as_str())
+    }
+
+    pub fn is_preset_node(&self) -> bool {
+        self.preset_id().is_some()
+    }
+
+    pub fn code_input_default(&self, port_name: &str) -> Option<Value> {
+        self.data
+            .get("contract")?
+            .get("inputs")?
+            .get(port_name)?
+            .get("default")
+            .cloned()
+    }
+
+    pub fn set_code_input_default(&mut self, port_name: &str, value: Value) -> bool {
+        let Some(port_obj) = self
+            .data
+            .get_mut("contract")
+            .and_then(|c| c.get_mut("inputs"))
+            .and_then(|i| i.get_mut(port_name))
+            .and_then(|p| p.as_object_mut())
+        else {
+            return false;
+        };
+        port_obj.insert("default".to_owned(), value);
+        true
+    }
+
     pub fn set_code(&mut self, code: String) {
         if let Some(obj) = self.data.as_object_mut() {
             obj.insert("code".to_owned(), Value::String(code));
@@ -1119,6 +1154,33 @@ pub fn reorder_section_member(
 /// Templates supported by the Add-Node palette.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeTemplate {
+    // 3D Shapes & SDF
+    ShapeSphere,
+    ShapeBox,
+    ShapeCylinder,
+    ShapeTorus,
+    FieldTransform,
+    FieldBoolean,
+    FieldShell,
+    FieldDisplace,
+    FieldVoxelize,
+    // Materials & Paint
+    MatSolid,
+    MatWeighted,
+    MatGradient,
+    // Terrain & Grids
+    GridNoise,
+    GridLandform,
+    GridErode,
+    GridFilter,
+    GridCombine,
+    GridToTerrain,
+    // Builds & Math
+    BuildPaste,
+    BuildTransform,
+    BuildReplace,
+    MathOp,
+    // Inputs
     InputNumber,
     InputString,
     InputBoolean,
@@ -1128,21 +1190,28 @@ pub enum NodeTemplate {
     InputBlock,
     InputPalette,
     InputFile,
+    // Logic & Code
     Code,
-    Output,
-    Preview,
-    Export,
     Constant,
     Branch,
     Switch,
     Repeat,
+    // Data
     Bundle,
     Unbundle,
+    // Outputs
+    Output,
+    Preview,
+    Export,
 }
 
 /// Category grouping for the searchable Add-Node palette.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeCategory {
+    Shapes,
+    Materials,
+    Terrain,
+    Builds,
     Inputs,
     Compute,
     Data,
@@ -1151,6 +1220,10 @@ pub enum NodeCategory {
 
 impl NodeCategory {
     pub const ALL: &'static [NodeCategory] = &[
+        NodeCategory::Shapes,
+        NodeCategory::Materials,
+        NodeCategory::Terrain,
+        NodeCategory::Builds,
         NodeCategory::Inputs,
         NodeCategory::Compute,
         NodeCategory::Data,
@@ -1159,8 +1232,12 @@ impl NodeCategory {
 
     pub fn label(self) -> &'static str {
         match self {
+            NodeCategory::Shapes => "3D Shapes & SDF",
+            NodeCategory::Materials => "Materials & Paint",
+            NodeCategory::Terrain => "Terrain & Grids",
+            NodeCategory::Builds => "Builds & Math",
             NodeCategory::Inputs => "Inputs",
-            NodeCategory::Compute => "Compute & Logic",
+            NodeCategory::Compute => "Code & Logic",
             NodeCategory::Data => "Data & Objects",
             NodeCategory::Outputs => "Outputs & Media",
         }
@@ -1168,8 +1245,12 @@ impl NodeCategory {
 
     pub fn short_label(self) -> &'static str {
         match self {
+            NodeCategory::Shapes => "Shapes",
+            NodeCategory::Materials => "Materials",
+            NodeCategory::Terrain => "Terrain",
+            NodeCategory::Builds => "Builds",
             NodeCategory::Inputs => "Inputs",
-            NodeCategory::Compute => "Compute",
+            NodeCategory::Compute => "Logic",
             NodeCategory::Data => "Data",
             NodeCategory::Outputs => "Outputs",
         }
@@ -1188,6 +1269,164 @@ pub struct NodeTemplateMeta {
 
 impl NodeTemplate {
     pub const CATALOG: &'static [NodeTemplateMeta] = &[
+        // 3D Shapes & SDF
+        NodeTemplateMeta {
+            template: NodeTemplate::ShapeSphere,
+            label: "Sphere",
+            category: NodeCategory::Shapes,
+            description: "3D sphere SDF primitive",
+            accent_rgba: PIGMENT_NATIVE,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::ShapeBox,
+            label: "Box",
+            category: NodeCategory::Shapes,
+            description: "3D box or rounded cuboid SDF",
+            accent_rgba: PIGMENT_NATIVE,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::ShapeCylinder,
+            label: "Cylinder",
+            category: NodeCategory::Shapes,
+            description: "Vertical 3D cylinder / pillar SDF",
+            accent_rgba: PIGMENT_NATIVE,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::ShapeTorus,
+            label: "Torus (Ring)",
+            category: NodeCategory::Shapes,
+            description: "3D donut / archway ring SDF",
+            accent_rgba: PIGMENT_NATIVE,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::FieldTransform,
+            label: "Transform Shape",
+            category: NodeCategory::Shapes,
+            description: "Move, rotate, or scale any 3D shape",
+            accent_rgba: PIGMENT_VEC3,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::FieldBoolean,
+            label: "Boolean Combine",
+            category: NodeCategory::Shapes,
+            description: "Union, smooth blend, subtract, or intersect two shapes",
+            accent_rgba: PIGMENT_NATIVE,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::FieldShell,
+            label: "Hollow / Shell",
+            category: NodeCategory::Shapes,
+            description: "Hollow out a shape with configurable wall thickness",
+            accent_rgba: PIGMENT_NATIVE,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::FieldDisplace,
+            label: "Noise Displace",
+            category: NodeCategory::Shapes,
+            description: "Carve organic rock/cloud turbulence into a shape",
+            accent_rgba: PIGMENT_NATIVE,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::FieldVoxelize,
+            label: "Voxelize Shape",
+            category: NodeCategory::Shapes,
+            description: "Convert a 3D Field into a Minecraft Schematic",
+            accent_rgba: PIGMENT_SCHEMATIC,
+        },
+        // Materials & Paint
+        NodeTemplateMeta {
+            template: NodeTemplate::MatSolid,
+            label: "Solid Material",
+            category: NodeCategory::Materials,
+            description: "Single Minecraft block fill material",
+            accent_rgba: PIGMENT_BLOCK,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::MatWeighted,
+            label: "Block Mix",
+            category: NodeCategory::Materials,
+            description: "Textured weighted blend of up to 3 blocks",
+            accent_rgba: PIGMENT_BLOCK,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::MatGradient,
+            label: "Color Gradient",
+            category: NodeCategory::Materials,
+            description: "Perceptual Oklab color gradient across X, Y, or Z",
+            accent_rgba: PIGMENT_IMAGE,
+        },
+        // Terrain & Grids
+        NodeTemplateMeta {
+            template: NodeTemplate::GridNoise,
+            label: "Perlin Noise Grid",
+            category: NodeCategory::Terrain,
+            description: "Generate a 2D procedural elevation or moisture grid",
+            accent_rgba: PIGMENT_GRID,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::GridLandform,
+            label: "Shape Landform",
+            category: NodeCategory::Terrain,
+            description: "Sculpt island, alpine, volcano, or canyon silhouettes",
+            accent_rgba: PIGMENT_GRID,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::GridErode,
+            label: "Thermal Erosion",
+            category: NodeCategory::Terrain,
+            description: "Weather slopes and carve realistic ridges",
+            accent_rgba: PIGMENT_GRID,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::GridFilter,
+            label: "Terrace & Smooth",
+            category: NodeCategory::Terrain,
+            description: "Apply stepped plateaus and Gaussian smoothing",
+            accent_rgba: PIGMENT_GRID,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::GridCombine,
+            label: "Combine Grids",
+            category: NodeCategory::Terrain,
+            description: "Blend, add, subtract, multiply, min, or max two grids",
+            accent_rgba: PIGMENT_GRID,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::GridToTerrain,
+            label: "Terrain to Schematic",
+            category: NodeCategory::Terrain,
+            description: "Extrude elevation & moisture grids into 3D biomes + map",
+            accent_rgba: PIGMENT_SCHEMATIC,
+        },
+        // Builds & Math
+        NodeTemplateMeta {
+            template: NodeTemplate::BuildPaste,
+            label: "Combine Builds",
+            category: NodeCategory::Builds,
+            description: "Paste one schematic onto another at an X/Y/Z offset",
+            accent_rgba: PIGMENT_SCHEMATIC,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::BuildTransform,
+            label: "Rotate / Flip Build",
+            category: NodeCategory::Builds,
+            description: "Rotate around Y or mirror a schematic along X / Z",
+            accent_rgba: PIGMENT_SCHEMATIC,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::BuildReplace,
+            label: "Replace Block",
+            category: NodeCategory::Builds,
+            description: "Swap one Minecraft block for another in a schematic",
+            accent_rgba: PIGMENT_BLOCK,
+        },
+        NodeTemplateMeta {
+            template: NodeTemplate::MathOp,
+            label: "Math",
+            category: NodeCategory::Builds,
+            description: "Add, subtract, multiply, divide, min, or max two numbers",
+            accent_rgba: PIGMENT_NUMBER,
+        },
         // Inputs
         NodeTemplateMeta {
             template: NodeTemplate::InputNumber,
@@ -1252,12 +1491,12 @@ impl NodeTemplate {
             description: "Upload .schem, .litematic, or image",
             accent_rgba: PIGMENT_IMAGE,
         },
-        // Compute & Logic
+        // Code & Logic
         NodeTemplateMeta {
             template: NodeTemplate::Code,
             label: "Code Script",
             category: NodeCategory::Compute,
-            description: "TypeScript / Psychoscript compute node",
+            description: "Custom TypeScript / Psychoscript compute node",
             accent_rgba: PIGMENT_SCHEMATIC,
         },
         NodeTemplateMeta {
@@ -1878,7 +2117,383 @@ pub fn create_node_from_template(
         }
     };
 
+    let make_preset = |prefix: &str,
+                       preset: &str,
+                       category: &str,
+                       label: &str,
+                       code: &str,
+                       inputs: Value,
+                       outputs: Value| {
+        FlowNode {
+            id: doc.next_node_id(prefix),
+            node_type: "code".to_owned(),
+            position: pos,
+            data: serde_json::json!({
+                "label": label,
+                "preset": preset,
+                "presetCategory": category,
+                "code": code,
+                "contract": {
+                    "inputs": inputs,
+                    "outputs": outputs
+                }
+            }),
+            extra: Default::default(),
+        }
+    };
+
     match template {
+        // ── 3D Shapes & SDF ─────────────────────────────────────────────────
+        NodeTemplate::ShapeSphere => make_preset(
+            "sphere",
+            "shape-sphere",
+            "Shapes",
+            "Sphere",
+            "type Inputs = { radius: number };\ntype Outputs = { field: Field };\nfunction generate(inputs: Inputs): Outputs {\n  return { field: Field.sphere(Math.max(1, inputs.radius)) };\n}",
+            serde_json::json!({
+                "radius": { "kind": "number", "min": 1, "max": 48, "step": 1, "widget": "slider", "default": 12 }
+            }),
+            serde_json::json!({
+                "field": { "kind": "native", "className": "Field" }
+            }),
+        ),
+        NodeTemplate::ShapeBox => make_preset(
+            "box",
+            "shape-box",
+            "Shapes",
+            "Box",
+            "type Inputs = { width: number; height: number; depth: number; round: number };\ntype Outputs = { field: Field };\nfunction generate(inputs: Inputs): Outputs {\n  return { field: Field.box(Math.max(1, inputs.width) / 2, Math.max(1, inputs.height) / 2, Math.max(1, inputs.depth) / 2, Math.max(0, inputs.round)) };\n}",
+            serde_json::json!({
+                "width": { "kind": "number", "min": 2, "max": 64, "step": 1, "widget": "slider", "default": 16 },
+                "height": { "kind": "number", "min": 2, "max": 64, "step": 1, "widget": "slider", "default": 16 },
+                "depth": { "kind": "number", "min": 2, "max": 64, "step": 1, "widget": "slider", "default": 16 },
+                "round": { "kind": "number", "min": 0, "max": 8, "step": 0.5, "widget": "slider", "default": 0 }
+            }),
+            serde_json::json!({
+                "field": { "kind": "native", "className": "Field" }
+            }),
+        ),
+        NodeTemplate::ShapeCylinder => make_preset(
+            "cyl",
+            "shape-cylinder",
+            "Shapes",
+            "Cylinder",
+            "type Inputs = { radius: number; height: number };\ntype Outputs = { field: Field };\nfunction generate(inputs: Inputs): Outputs {\n  return { field: Field.cylinder(Math.max(1, inputs.radius), Math.max(1, inputs.height) / 2) };\n}",
+            serde_json::json!({
+                "radius": { "kind": "number", "min": 1, "max": 32, "step": 1, "widget": "slider", "default": 8 },
+                "height": { "kind": "number", "min": 2, "max": 64, "step": 1, "widget": "slider", "default": 20 }
+            }),
+            serde_json::json!({
+                "field": { "kind": "native", "className": "Field" }
+            }),
+        ),
+        NodeTemplate::ShapeTorus => make_preset(
+            "torus",
+            "shape-torus",
+            "Shapes",
+            "Torus (Ring)",
+            "type Inputs = { major_r: number; minor_r: number };\ntype Outputs = { field: Field };\nfunction generate(inputs: Inputs): Outputs {\n  return { field: Field.torus(Math.max(2, inputs.major_r), Math.max(1, inputs.minor_r)) };\n}",
+            serde_json::json!({
+                "major_r": { "kind": "number", "min": 4, "max": 36, "step": 1, "widget": "slider", "default": 12 },
+                "minor_r": { "kind": "number", "min": 1, "max": 12, "step": 0.5, "widget": "slider", "default": 4 }
+            }),
+            serde_json::json!({
+                "field": { "kind": "native", "className": "Field" }
+            }),
+        ),
+        NodeTemplate::FieldTransform => make_preset(
+            "xform",
+            "field-transform",
+            "Shapes",
+            "Transform Shape",
+            "type Inputs = { field: Field; x: number; y: number; z: number; rot_x: number; rot_y: number; scale: number };\ntype Outputs = { field: Field };\nfunction generate(inputs: Inputs): Outputs {\n  let f = inputs.field;\n  const deg = Math.PI / 180;\n  if (inputs.scale !== 1 && inputs.scale > 0) f = f.scale(inputs.scale);\n  if (inputs.rot_x !== 0 || inputs.rot_y !== 0) f = f.rotate(inputs.rot_x * deg, inputs.rot_y * deg, 0);\n  if (inputs.x !== 0 || inputs.y !== 0 || inputs.z !== 0) f = f.translate(inputs.x, inputs.y, inputs.z);\n  return { field: f };\n}",
+            serde_json::json!({
+                "field": { "kind": "native", "className": "Field" },
+                "x": { "kind": "number", "min": -48, "max": 48, "step": 1, "widget": "slider", "default": 0 },
+                "y": { "kind": "number", "min": -48, "max": 48, "step": 1, "widget": "slider", "default": 0 },
+                "z": { "kind": "number", "min": -48, "max": 48, "step": 1, "widget": "slider", "default": 0 },
+                "rot_x": { "kind": "number", "min": -180, "max": 180, "step": 15, "widget": "slider", "default": 0 },
+                "rot_y": { "kind": "number", "min": -180, "max": 180, "step": 15, "widget": "slider", "default": 0 },
+                "scale": { "kind": "number", "min": 0.25, "max": 3, "step": 0.25, "widget": "slider", "default": 1 }
+            }),
+            serde_json::json!({
+                "field": { "kind": "native", "className": "Field" }
+            }),
+        ),
+        NodeTemplate::FieldBoolean => make_preset(
+            "bool",
+            "field-boolean",
+            "Shapes",
+            "Boolean Combine",
+            "type Inputs = { a: Field; b: Field; op: 'smooth_union' | 'union' | 'subtract' | 'intersect'; blend: number };\ntype Outputs = { field: Field };\nfunction generate(inputs: Inputs): Outputs {\n  if (inputs.op === 'union') return { field: inputs.a.union(inputs.b) };\n  if (inputs.op === 'subtract') return { field: inputs.a.subtract(inputs.b) };\n  if (inputs.op === 'intersect') return { field: inputs.a.intersect(inputs.b) };\n  return { field: inputs.a.smoothUnion(inputs.b, Math.max(0.1, inputs.blend)) };\n}",
+            serde_json::json!({
+                "a": { "kind": "native", "className": "Field" },
+                "b": { "kind": "native", "className": "Field" },
+                "op": { "kind": "enum", "options": ["smooth_union", "union", "subtract", "intersect"], "default": "smooth_union" },
+                "blend": { "kind": "number", "min": 0.5, "max": 12, "step": 0.5, "widget": "slider", "default": 3 }
+            }),
+            serde_json::json!({
+                "field": { "kind": "native", "className": "Field" }
+            }),
+        ),
+        NodeTemplate::FieldShell => make_preset(
+            "shell",
+            "field-shell",
+            "Shapes",
+            "Hollow / Shell",
+            "type Inputs = { field: Field; thickness: number };\ntype Outputs = { field: Field };\nfunction generate(inputs: Inputs): Outputs {\n  return { field: inputs.field.shell(Math.max(0.5, inputs.thickness)) };\n}",
+            serde_json::json!({
+                "field": { "kind": "native", "className": "Field" },
+                "thickness": { "kind": "number", "min": 1, "max": 8, "step": 0.5, "widget": "slider", "default": 2 }
+            }),
+            serde_json::json!({
+                "field": { "kind": "native", "className": "Field" }
+            }),
+        ),
+        NodeTemplate::FieldDisplace => make_preset(
+            "displace",
+            "field-displace",
+            "Shapes",
+            "Noise Displace",
+            "type Inputs = { field: Field; scale: number; strength: number; seed: number };\ntype Outputs = { field: Field };\nfunction generate(inputs: Inputs): Outputs {\n  if (inputs.strength <= 0) return { field: inputs.field };\n  const noise = Field.perlin3(Math.max(0.01, inputs.scale), Math.round(inputs.seed), 3);\n  return { field: inputs.field.displace(noise, inputs.strength) };\n}",
+            serde_json::json!({
+                "field": { "kind": "native", "className": "Field" },
+                "scale": { "kind": "number", "min": 0.02, "max": 0.25, "step": 0.01, "widget": "slider", "default": 0.08 },
+                "strength": { "kind": "number", "min": 0, "max": 12, "step": 0.5, "widget": "slider", "default": 3 },
+                "seed": { "kind": "number", "min": 1, "max": 9999, "step": 1, "default": 42 }
+            }),
+            serde_json::json!({
+                "field": { "kind": "native", "className": "Field" }
+            }),
+        ),
+        NodeTemplate::FieldVoxelize => make_preset(
+            "voxelize",
+            "field-voxelize",
+            "Shapes",
+            "Voxelize Shape",
+            "type Inputs = { field: Field; material: Material; block: string };\ntype Outputs = { schematic: Build; blocks: number };\nfunction generate(inputs: Inputs): Outputs {\n  const mat = inputs.material || Material.solid(inputs.block || 'minecraft:stone_bricks');\n  const schematic = inputs.field.voxelize(mat, { name: 'Shape' });\n  return { schematic, blocks: schematic.blockCount() };\n}",
+            serde_json::json!({
+                "field": { "kind": "native", "className": "Field" },
+                "material": { "kind": "native", "className": "Material" },
+                "block": { "kind": "block", "default": "minecraft:stone_bricks" }
+            }),
+            serde_json::json!({
+                "schematic": { "kind": "schematic" },
+                "blocks": { "kind": "number" }
+            }),
+        ),
+        // ── Materials & Paint ───────────────────────────────────────────────
+        NodeTemplate::MatSolid => make_preset(
+            "mat",
+            "mat-solid",
+            "Materials",
+            "Solid Material",
+            "type Inputs = { block: string };\ntype Outputs = { material: Material };\nfunction generate(inputs: Inputs): Outputs {\n  return { material: Material.solid(inputs.block || 'minecraft:quartz_block') };\n}",
+            serde_json::json!({
+                "block": { "kind": "block", "default": "minecraft:quartz_block" }
+            }),
+            serde_json::json!({
+                "material": { "kind": "native", "className": "Material" }
+            }),
+        ),
+        NodeTemplate::MatWeighted => make_preset(
+            "mix",
+            "mat-weighted",
+            "Materials",
+            "Block Mix",
+            "type Inputs = { primary: string; secondary: string; accent: string; mix: number; seed: number };\ntype Outputs = { material: Material };\nfunction generate(inputs: Inputs): Outputs {\n  const m = Math.max(0, Math.min(1, inputs.mix));\n  return { material: Material.weighted([inputs.primary, inputs.secondary, inputs.accent], [1 - m, m * 0.65, m * 0.35], Math.round(inputs.seed)) };\n}",
+            serde_json::json!({
+                "primary": { "kind": "block", "default": "minecraft:stone_bricks" },
+                "secondary": { "kind": "block", "default": "minecraft:mossy_stone_bricks" },
+                "accent": { "kind": "block", "default": "minecraft:cracked_stone_bricks" },
+                "mix": { "kind": "number", "min": 0, "max": 1, "step": 0.05, "widget": "slider", "default": 0.35 },
+                "seed": { "kind": "number", "min": 1, "max": 999, "step": 1, "default": 17 }
+            }),
+            serde_json::json!({
+                "material": { "kind": "native", "className": "Material" }
+            }),
+        ),
+        NodeTemplate::MatGradient => make_preset(
+            "grad",
+            "mat-gradient",
+            "Materials",
+            "Color Gradient",
+            "type Inputs = { color_a: string; color_b: string; family: 'concrete' | 'terracotta' | 'wool' | 'stone' | 'wood'; axis: 'y' | 'x' | 'z'; span: number; dither: boolean };\ntype Outputs = { material: Material };\nfunction generate(inputs: Inputs): Outputs {\n  const s = Math.max(2, inputs.span);\n  return { material: Material.oklabGradient(inputs.color_a, inputs.color_b, { family: inputs.family, axis: inputs.axis, min: -s, max: s, dither: inputs.dither }) };\n}",
+            serde_json::json!({
+                "color_a": { "kind": "string", "default": "#38bdf8" },
+                "color_b": { "kind": "string", "default": "#1e3a8a" },
+                "family": { "kind": "enum", "options": ["concrete", "terracotta", "wool", "stone", "wood"], "default": "concrete" },
+                "axis": { "kind": "enum", "options": ["y", "x", "z"], "default": "y" },
+                "span": { "kind": "number", "min": 4, "max": 64, "step": 2, "widget": "slider", "default": 18 },
+                "dither": { "kind": "boolean", "default": true }
+            }),
+            serde_json::json!({
+                "material": { "kind": "native", "className": "Material" }
+            }),
+        ),
+        // ── Terrain & Grids ─────────────────────────────────────────────────
+        NodeTemplate::GridNoise => make_preset(
+            "noise",
+            "grid-noise",
+            "Terrain",
+            "Perlin Noise Grid",
+            "type Inputs = { size: number; scale: number; octaves: number; seed: number };\ntype Outputs = { grid: RustGrid };\nfunction generate(inputs: Inputs): Outputs {\n  const s = Math.max(16, Math.round(inputs.size));\n  const grid = Grid.fromField(Field.perlin2(Math.max(0.005, inputs.scale), Math.round(inputs.seed), Math.max(1, Math.round(inputs.octaves))), s, s).normalize();\n  return { grid };\n}",
+            serde_json::json!({
+                "size": { "kind": "number", "min": 16, "max": 256, "step": 8, "widget": "slider", "default": 64 },
+                "scale": { "kind": "number", "min": 0.01, "max": 0.15, "step": 0.005, "widget": "slider", "default": 0.045 },
+                "octaves": { "kind": "number", "min": 1, "max": 6, "step": 1, "widget": "slider", "default": 4 },
+                "seed": { "kind": "number", "min": 1, "max": 9999, "step": 1, "default": 42 }
+            }),
+            serde_json::json!({
+                "grid": { "kind": "native", "className": "Grid2D" }
+            }),
+        ),
+        NodeTemplate::GridLandform => make_preset(
+            "landform",
+            "grid-landform",
+            "Terrain",
+            "Shape Landform",
+            "type Inputs = { grid: RustGrid; shape: 'island' | 'alpine' | 'volcano' | 'canyon'; strength: number };\ntype Outputs = { grid: RustGrid };\nfunction generate(inputs: Inputs): Outputs {\n  const w = inputs.grid.width, h = inputs.grid.height;\n  const out = Grid.create(w, h, 0);\n  const hx = (w - 1) / 2, hz = (h - 1) / 2;\n  const k = Math.max(0, Math.min(1, inputs.strength));\n  for (let z = 0; z < h; z++) {\n    for (let x = 0; x < w; x++) {\n      const nx = (x - hx) / hx, nz = (z - hz) / hz;\n      const r = Math.hypot(nx, nz);\n      const v = inputs.grid.get(x, z);\n      let s = v;\n      if (inputs.shape === 'island') s = Math.max(0, v * (1.15 - r * 0.9));\n      else if (inputs.shape === 'volcano') {\n        const cone = Math.max(0, 1 - r * 0.95);\n        const crater = r < 0.28 ? (0.28 - r) * 2.1 : 0;\n        s = Math.max(0, Math.min(1, cone * 0.85 + v * 0.25 - crater));\n      } else if (inputs.shape === 'canyon') {\n        const ridge = Math.abs(Math.sin(nx * 2.2 + v * 1.4));\n        s = Math.max(0, Math.min(1, 0.22 + ridge * 0.65 + v * 0.2));\n      } else {\n        s = Math.max(0, Math.min(1, v * 0.78 + Math.max(0, 1 - r * 0.65) * 0.34));\n      }\n      out.set(x, z, v * (1 - k) + s * k);\n    }\n  }\n  return { grid: out.normalize() };\n}",
+            serde_json::json!({
+                "grid": { "kind": "native", "className": "Grid2D" },
+                "shape": { "kind": "enum", "options": ["island", "alpine", "volcano", "canyon"], "default": "island" },
+                "strength": { "kind": "number", "min": 0, "max": 1, "step": 0.05, "widget": "slider", "default": 0.85 }
+            }),
+            serde_json::json!({
+                "grid": { "kind": "native", "className": "Grid2D" }
+            }),
+        ),
+        NodeTemplate::GridErode => make_preset(
+            "erode",
+            "grid-erode",
+            "Terrain",
+            "Thermal Erosion",
+            "type Inputs = { grid: RustGrid; iterations: number; talus: number; rate: number };\ntype Outputs = { grid: RustGrid };\nfunction generate(inputs: Inputs): Outputs {\n  const iters = Math.max(0, Math.round(inputs.iterations));\n  if (iters === 0) return { grid: inputs.grid };\n  return { grid: inputs.grid.erode(iters, inputs.talus, inputs.rate).normalize() };\n}",
+            serde_json::json!({
+                "grid": { "kind": "native", "className": "Grid2D" },
+                "iterations": { "kind": "number", "min": 0, "max": 50, "step": 1, "widget": "slider", "default": 18 },
+                "talus": { "kind": "number", "min": 0.01, "max": 0.12, "step": 0.005, "widget": "slider", "default": 0.03 },
+                "rate": { "kind": "number", "min": 0.05, "max": 0.6, "step": 0.05, "widget": "slider", "default": 0.25 }
+            }),
+            serde_json::json!({
+                "grid": { "kind": "native", "className": "Grid2D" }
+            }),
+        ),
+        NodeTemplate::GridFilter => make_preset(
+            "filter",
+            "grid-filter",
+            "Terrain",
+            "Terrace & Smooth",
+            "type Inputs = { grid: RustGrid; terrace_steps: number; blur: number };\ntype Outputs = { grid: RustGrid };\nfunction generate(inputs: Inputs): Outputs {\n  let g = inputs.grid;\n  if (inputs.blur > 0) g = g.blur(Math.round(inputs.blur));\n  if (inputs.terrace_steps > 1) g = g.terrace(Math.round(inputs.terrace_steps));\n  return { grid: g.normalize() };\n}",
+            serde_json::json!({
+                "grid": { "kind": "native", "className": "Grid2D" },
+                "terrace_steps": { "kind": "number", "min": 0, "max": 24, "step": 1, "widget": "slider", "default": 0 },
+                "blur": { "kind": "number", "min": 0, "max": 6, "step": 1, "widget": "slider", "default": 0 }
+            }),
+            serde_json::json!({
+                "grid": { "kind": "native", "className": "Grid2D" }
+            }),
+        ),
+        NodeTemplate::GridCombine => make_preset(
+            "gcomb",
+            "grid-combine",
+            "Terrain",
+            "Combine Grids",
+            "type Inputs = { a: RustGrid; b: RustGrid; op: 'lerp' | 'add' | 'sub' | 'mul' | 'min' | 'max'; factor: number };\ntype Outputs = { grid: RustGrid };\nfunction generate(inputs: Inputs): Outputs {\n  let g = inputs.a;\n  if (inputs.op === 'add') g = inputs.a.add(inputs.b);\n  else if (inputs.op === 'sub') g = inputs.a.sub(inputs.b);\n  else if (inputs.op === 'mul') g = inputs.a.mul(inputs.b);\n  else if (inputs.op === 'min') g = inputs.a.min(inputs.b);\n  else if (inputs.op === 'max') g = inputs.a.max(inputs.b);\n  else g = inputs.a.lerp(inputs.b, inputs.factor);\n  return { grid: g.normalize() };\n}",
+            serde_json::json!({
+                "a": { "kind": "native", "className": "Grid2D" },
+                "b": { "kind": "native", "className": "Grid2D" },
+                "op": { "kind": "enum", "options": ["lerp", "add", "sub", "mul", "min", "max"], "default": "lerp" },
+                "factor": { "kind": "number", "min": 0, "max": 1, "step": 0.05, "widget": "slider", "default": 0.5 }
+            }),
+            serde_json::json!({
+                "grid": { "kind": "native", "className": "Grid2D" }
+            }),
+        ),
+        NodeTemplate::GridToTerrain => make_preset(
+            "terrain",
+            "grid-to-terrain",
+            "Terrain",
+            "Terrain to Schematic",
+            "type Inputs = { elevation: RustGrid; moisture: RustGrid; amplitude: number; sea_level: number; snow_line: number; surface: string; rock: string };\ntype Outputs = { schematic: Build; map: Image };\nfunction generate(inputs: Inputs): Outputs {\n  const moist = inputs.moisture || Grid.create(inputs.elevation.width, inputs.elevation.height, 0.4);\n  const amp = Math.max(4, Math.round(inputs.amplitude));\n  const waterY = Math.round(inputs.sea_level * amp);\n  const schematic = inputs.elevation.toBiomes(moist, {\n    amplitude: amp,\n    waterY,\n    biomes: [\n      { max_elev: inputs.sea_level + 0.06, surface: 'minecraft:sand', subsurface: 'minecraft:sandstone', deep: inputs.rock },\n      { min_elev: inputs.snow_line, surface: 'minecraft:snow_block', subsurface: inputs.rock, deep: 'minecraft:deepslate' },\n      { min_elev: inputs.snow_line - 0.14, surface: inputs.rock, subsurface: inputs.rock, deep: 'minecraft:deepslate' },\n      { min_moist: 0.56, surface: 'minecraft:moss_block', subsurface: 'minecraft:dirt', deep: inputs.rock },\n      { surface: inputs.surface, subsurface: 'minecraft:dirt', deep: inputs.rock },\n    ],\n  });\n  return { schematic, map: Image.fromField(inputs.elevation, 'terrain') };\n}",
+            serde_json::json!({
+                "elevation": { "kind": "native", "className": "Grid2D" },
+                "moisture": { "kind": "native", "className": "Grid2D" },
+                "amplitude": { "kind": "number", "min": 4, "max": 48, "step": 2, "widget": "slider", "default": 20 },
+                "sea_level": { "kind": "number", "min": 0, "max": 0.8, "step": 0.02, "widget": "slider", "default": 0.32 },
+                "snow_line": { "kind": "number", "min": 0.4, "max": 1, "step": 0.02, "widget": "slider", "default": 0.78 },
+                "surface": { "kind": "block", "default": "minecraft:grass_block" },
+                "rock": { "kind": "block", "default": "minecraft:stone" }
+            }),
+            serde_json::json!({
+                "schematic": { "kind": "schematic" },
+                "map": { "kind": "image" }
+            }),
+        ),
+        // ── Builds & Math ───────────────────────────────────────────────────
+        NodeTemplate::BuildPaste => make_preset(
+            "paste",
+            "build-paste",
+            "Builds",
+            "Combine Builds",
+            "type Inputs = { base: Build; overlay: Build; x: number; y: number; z: number };\ntype Outputs = { schematic: Build };\nfunction generate(inputs: Inputs): Outputs {\n  const out = Build.create('Combined');\n  if (inputs.base) out.paste(inputs.base, 0, 0, 0);\n  if (inputs.overlay) out.paste(inputs.overlay, Math.round(inputs.x), Math.round(inputs.y), Math.round(inputs.z));\n  return { schematic: out };\n}",
+            serde_json::json!({
+                "base": { "kind": "schematic" },
+                "overlay": { "kind": "schematic" },
+                "x": { "kind": "number", "min": -64, "max": 64, "step": 1, "widget": "slider", "default": 0 },
+                "y": { "kind": "number", "min": -64, "max": 64, "step": 1, "widget": "slider", "default": 0 },
+                "z": { "kind": "number", "min": -64, "max": 64, "step": 1, "widget": "slider", "default": 0 }
+            }),
+            serde_json::json!({
+                "schematic": { "kind": "schematic" }
+            }),
+        ),
+        NodeTemplate::BuildTransform => make_preset(
+            "bxf",
+            "build-transform",
+            "Builds",
+            "Rotate / Flip Build",
+            "type Inputs = { schematic: Build; rotate_y: '0' | '90' | '180' | '270'; flip_x: boolean; flip_z: boolean };\ntype Outputs = { schematic: Build };\nfunction generate(inputs: Inputs): Outputs {\n  const out = Build.create('Transformed');\n  if (inputs.schematic) out.paste(inputs.schematic, 0, 0, 0);\n  const deg = Number(inputs.rotate_y) || 0;\n  if (deg !== 0) out.rotateY(deg);\n  if (inputs.flip_x) out.flipX();\n  if (inputs.flip_z) out.flipZ();\n  return { schematic: out };\n}",
+            serde_json::json!({
+                "schematic": { "kind": "schematic" },
+                "rotate_y": { "kind": "enum", "options": ["0", "90", "180", "270"], "default": "0" },
+                "flip_x": { "kind": "boolean", "default": false },
+                "flip_z": { "kind": "boolean", "default": false }
+            }),
+            serde_json::json!({
+                "schematic": { "kind": "schematic" }
+            }),
+        ),
+        NodeTemplate::BuildReplace => make_preset(
+            "replace",
+            "build-replace",
+            "Builds",
+            "Replace Block",
+            "type Inputs = { schematic: Build; from: string; to: string };\ntype Outputs = { schematic: Build };\nfunction generate(inputs: Inputs): Outputs {\n  const out = Build.create('Replaced');\n  if (inputs.schematic) {\n    out.paste(inputs.schematic, 0, 0, 0);\n    out.replace({ [inputs.from]: inputs.to });\n  }\n  return { schematic: out };\n}",
+            serde_json::json!({
+                "schematic": { "kind": "schematic" },
+                "from": { "kind": "block", "default": "minecraft:stone" },
+                "to": { "kind": "block", "default": "minecraft:deepslate_bricks" }
+            }),
+            serde_json::json!({
+                "schematic": { "kind": "schematic" }
+            }),
+        ),
+        NodeTemplate::MathOp => make_preset(
+            "math",
+            "math-op",
+            "Builds",
+            "Math",
+            "type Inputs = { a: number; b: number; op: 'add' | 'sub' | 'mul' | 'div' | 'min' | 'max' };\ntype Outputs = { value: number };\nfunction generate(inputs: Inputs): Outputs {\n  const a = Number(inputs.a) || 0, b = Number(inputs.b) || 0;\n  if (inputs.op === 'sub') return { value: a - b };\n  if (inputs.op === 'mul') return { value: a * b };\n  if (inputs.op === 'div') return { value: b === 0 ? 0 : a / b };\n  if (inputs.op === 'min') return { value: Math.min(a, b) };\n  if (inputs.op === 'max') return { value: Math.max(a, b) };\n  return { value: a + b };\n}",
+            serde_json::json!({
+                "a": { "kind": "number", "min": -256, "max": 256, "step": 1, "default": 10 },
+                "b": { "kind": "number", "min": -256, "max": 256, "step": 1, "default": 2 },
+                "op": { "kind": "enum", "options": ["add", "sub", "mul", "div", "min", "max"], "default": "add" }
+            }),
+            serde_json::json!({
+                "value": { "kind": "number" }
+            }),
+        ),
         NodeTemplate::InputNumber => make_input(
             "number",
             "Number",

@@ -63,6 +63,7 @@ pub const PIGMENT_ENUM: u32 = 0xc29b5bff;
 pub const PIGMENT_BLOCK: u32 = 0xc2845bff;
 pub const PIGMENT_SCHEMATIC: u32 = 0x9584bfff;
 pub const PIGMENT_IMAGE: u32 = 0x5e9e9aff;
+pub const PIGMENT_GRID: u32 = 0x4ea898ff;
 pub const PIGMENT_NATIVE: u32 = 0x9f7db5ff;
 pub const PIGMENT_VEC3: u32 = 0x768ec2ff;
 pub const PIGMENT_LIST: u32 = 0x7b84b8ff;

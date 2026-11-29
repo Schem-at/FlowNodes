@@ -69,8 +69,17 @@ impl std::fmt::Debug for FlowProjectionMap {
     }
 }
 
-fn node_accent_rgba(node_type: &str) -> u32 {
-    match node_type {
+fn node_accent_rgba(node: &FlowNode) -> u32 {
+    if let Some(cat) = node.preset_category() {
+        return match cat {
+            "Shapes" => PIGMENT_NATIVE,
+            "Materials" => PIGMENT_BLOCK,
+            "Terrain" => PIGMENT_GRID,
+            "Builds" => PIGMENT_SCHEMATIC,
+            _ => PIGMENT_SCHEMATIC,
+        };
+    }
+    match node.node_type.as_str() {
         "input" | "file_input" => PIGMENT_NUMBER,
         "code" => PIGMENT_SCHEMATIC,
         "output" => PIGMENT_STRING,
@@ -338,24 +347,57 @@ pub fn project_flow_to_graph_with_run(
 
         let (width, body_height, body_interactive, subtitle) = match node.node_type.as_str() {
             "code" => {
-                let preview: Vec<String> = node
-                    .code()
-                    .unwrap_or("")
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .take(4)
-                    .map(|l| {
-                        let trimmed = l.trim_end();
-                        if trimmed.len() > 40 {
-                            format!("{}…", &trimmed[..39])
-                        } else {
-                            trimmed.to_owned()
-                        }
-                    })
-                    .collect();
-                let h = if preview.is_empty() { 0.0 } else { 78.0 };
-                map.code_previews.insert(node.id.clone(), preview);
-                (310.0, h, false, None)
+                if node.is_preset_node() {
+                    let wired_handles: HashSet<&str> = flow
+                        .edges
+                        .iter()
+                        .filter(|e| e.target == node.id)
+                        .filter_map(|e| e.target_handle.as_deref())
+                        .collect();
+                    let summary: Vec<String> = ports
+                        .inputs
+                        .iter()
+                        .filter(|p| !wired_handles.contains(p.id.as_str()))
+                        .filter_map(|p| {
+                            let val = node.code_input_default(&p.id)?;
+                            let short = match &val {
+                                Value::String(s) => s
+                                    .strip_prefix("minecraft:")
+                                    .unwrap_or(s)
+                                    .to_owned(),
+                                _ => format_value_short(&val),
+                            };
+                            Some(format!("{}: {}", p.label, short))
+                        })
+                        .take(3)
+                        .collect();
+                    let h = if summary.is_empty() {
+                        0.0
+                    } else {
+                        (summary.len() as f32 * 15.0 + 14.0).min(64.0)
+                    };
+                    map.code_previews.insert(node.id.clone(), summary);
+                    (254.0, h, false, None)
+                } else {
+                    let preview: Vec<String> = node
+                        .code()
+                        .unwrap_or("")
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .take(4)
+                        .map(|l| {
+                            let trimmed = l.trim_end();
+                            if trimmed.len() > 40 {
+                                format!("{}…", &trimmed[..39])
+                            } else {
+                                trimmed.to_owned()
+                            }
+                        })
+                        .collect();
+                    let h = if preview.is_empty() { 0.0 } else { 78.0 };
+                    map.code_previews.insert(node.id.clone(), preview);
+                    (310.0, h, false, None)
+                }
             }
             "input" | "file_input" => {
                 // Standalone input node with live interactive control right inside its body!
@@ -421,8 +463,12 @@ pub fn project_flow_to_graph_with_run(
             width,
             kind: NodeKind::Standard {
                 subtitle,
-                badge: Some(node.node_type.clone()),
-                accent_rgba: Some(node_accent_rgba(&node.node_type)),
+                badge: Some(
+                    node.preset_category()
+                        .unwrap_or(&node.node_type)
+                        .to_owned(),
+                ),
+                accent_rgba: Some(node_accent_rgba(node)),
                 body_height,
                 body_interactive,
                 resizable: matches!(node.node_type.as_str(), "output" | "preview" | "export"),
