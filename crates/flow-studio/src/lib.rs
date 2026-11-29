@@ -5,6 +5,7 @@ pub mod code_editor;
 pub mod dock;
 pub mod flow_doc;
 pub mod host;
+pub mod icons;
 pub mod projection;
 pub mod runner;
 pub mod theme;
@@ -81,7 +82,9 @@ pub fn run_native() {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_FLOW_PATH));
 
-    gpui_platform::application().run(move |cx: &mut App| {
+    gpui_platform::application()
+        .with_assets(crate::icons::StudioAssets)
+        .run(move |cx: &mut App| {
         register_studio_fonts(cx);
         configure_studio_theme(cx);
 
@@ -120,7 +123,9 @@ pub fn start_flow_studio() -> Result<(), wasm_bindgen::JsValue> {
     let _ = console_log::init_with_level(log::Level::Info);
     gpui_platform::web_init();
 
-    let handle = gpui_platform::single_threaded_web().run_embedded(|cx: &mut gpui::App| {
+    let handle = gpui_platform::single_threaded_web()
+        .with_assets(crate::icons::StudioAssets)
+        .run_embedded(|cx: &mut gpui::App| {
         use gpui::AppContext as _;
         register_studio_fonts(cx);
         configure_studio_theme(cx);

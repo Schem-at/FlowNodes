@@ -25,6 +25,7 @@ use gpui_component::dock::{
 use gpui_graph::GraphCanvasView;
 
 use crate::app::FlowStudioView;
+use crate::icons::{StudioIcon, icon};
 use crate::theme::*;
 
 /// Logical panels that can be docked, tabbed, split, maximized, or closed in Flow Studio.
@@ -383,6 +384,14 @@ fn panel_display_title(panel: &std::sync::Arc<dyn BasePanelView>, cx: &App) -> S
         .unwrap_or_else(|| SharedString::from(name))
 }
 
+fn panel_icon(panel: &std::sync::Arc<dyn BasePanelView>, cx: &App) -> StudioIcon {
+    match StudioPanelKind::from_panel_name(panel.panel_name(cx)) {
+        Some(StudioPanelKind::Inspect) => StudioIcon::Sliders,
+        Some(StudioPanelKind::Run) => StudioIcon::Terminal,
+        Some(StudioPanelKind::Graph) | None => StudioIcon::Layers,
+    }
+}
+
 fn panel_hides_chrome_alone(panel: &std::sync::Arc<dyn BasePanelView>, cx: &App) -> bool {
     StudioPanelKind::from_panel_name(panel.panel_name(cx))
         .is_some_and(StudioPanelKind::hide_title_bar_when_alone)
@@ -447,6 +456,7 @@ impl TabGroupRenderer for StudioTabGroupSkin {
         for ix in visible_indices {
             let panel = &group.panels()[ix];
             let title = panel_display_title(panel, cx);
+            let p_icon = panel_icon(panel, cx);
             let panel_id = panel.panel_id(cx);
             let is_active = ix == active_ix;
             let closable = group.is_panel_closable(panel_id, cx);
@@ -458,19 +468,17 @@ impl TabGroupRenderer for StudioTabGroupSkin {
 
             let mut tab = div()
                 .id((SharedString::from(format!("dock-tab-{node_id}-{ix}")), ix))
+                .relative()
                 .h_full()
-                .px_3()
+                .px(px(10.0))
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
                 .border_r_1()
-                .border_b_2()
                 .border_color(rgba(BORDER_SUBTLE))
                 .when(is_active, |s| {
                     s.bg(rgba(BG_SURFACE))
-                        .border_b_2()
-                        .border_color(rgba(TAB_ACTIVE_INDICATOR))
                         .text_color(rgba(TEXT_PRIMARY))
                         .font_weight(FontWeight::SEMIBOLD)
                 })
@@ -510,30 +518,34 @@ impl TabGroupRenderer for StudioTabGroupSkin {
                 });
 
             if draggable {
-                tab = tab.child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(rgba(TEXT_DISABLED))
-                        .child("⋮⋮"),
-                );
+                tab = tab.child(icon(
+                    StudioIcon::Grip,
+                    11.0,
+                    if is_active { TEXT_MUTED } else { TEXT_DISABLED },
+                ));
             }
 
-            tab = tab.child(title);
+            tab = tab
+                .child(icon(
+                    p_icon,
+                    12.5,
+                    if is_active { TEXT_SECONDARY } else { TEXT_MUTED },
+                ))
+                .child(title);
 
             if closable {
                 tab = tab.child(
                     div()
                         .id((SharedString::from(format!("dock-close-{node_id}-{ix}")), ix))
-                        .px(px(4.0))
-                        .py(px(1.0))
-                        .rounded(px(3.0))
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .rounded(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .cursor_pointer()
-                        .text_size(px(11.0))
-                        .text_color(rgba(TEXT_MUTED))
-                        .hover(|s| {
-                            s.bg(rgba(BG_SURFACE_HOVER))
-                                .text_color(rgba(TEXT_PRIMARY))
-                        })
+                        .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                        .active(|s| s.opacity(0.75))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
@@ -541,7 +553,19 @@ impl TabGroupRenderer for StudioTabGroupSkin {
                             cx.stop_propagation();
                             group_for_close.close(panel_id, window, cx);
                         })
-                        .child("×"),
+                        .child(icon(StudioIcon::Close, 10.5, TEXT_MUTED)),
+                );
+            }
+
+            if is_active {
+                tab = tab.child(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .right(px(0.0))
+                        .bottom_0()
+                        .h(px(2.0))
+                        .bg(rgba(TAB_ACTIVE_INDICATOR)),
                 );
             }
 
@@ -568,23 +592,28 @@ impl TabGroupRenderer for StudioTabGroupSkin {
         let group_for_zoom = group.clone();
         let zoom_btn = div()
             .id(("flow-tab-zoom", node_id))
-            .px(px(7.0))
-            .py(px(3.0))
+            .w(px(24.0))
+            .h(px(22.0))
             .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .justify_center()
             .cursor_pointer()
-            .text_size(px(11.0))
-            .text_color(if is_zoomed {
-                rgba(TEXT_PRIMARY)
-            } else {
-                rgba(TEXT_MUTED)
-            })
             .when(is_zoomed, |s| s.bg(rgba(BG_SURFACE_ACTIVE)))
-            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)).text_color(rgba(TEXT_PRIMARY)))
+            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
             .active(|s| s.opacity(0.8))
             .on_click(move |_, window, cx| {
                 group_for_zoom.toggle_zoom(window, cx);
             })
-            .child(if is_zoomed { "⤡" } else { "⤢" });
+            .child(icon(
+                if is_zoomed {
+                    StudioIcon::Minimize
+                } else {
+                    StudioIcon::Maximize
+                },
+                12.5,
+                if is_zoomed { TEXT_PRIMARY } else { TEXT_MUTED },
+            ));
 
         div()
             .id(("flow-tab-bar", node_id))

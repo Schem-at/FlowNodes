@@ -37,6 +37,7 @@ use crate::flow_doc::{
     toggle_output_section_bundle, unmerge_section, validate_field_name,
 };
 use crate::host::{InitialContext, SampleEntry, is_web};
+use crate::icons::{StudioIcon, icon};
 #[cfg(target_arch = "wasm32")]
 use crate::host::{FileInputPayload, PickedFile};
 use crate::projection::{
@@ -2626,7 +2627,6 @@ impl FlowStudioView {
         let can_undo = self.canvas.read(cx).commands.can_undo();
         let can_redo = self.canvas.read(cx).commands.can_redo();
         let snap_on = self.canvas.read(cx).graph.snap_to_grid;
-        let pan_on = self.canvas.read(cx).pan_mode;
         let selected_count = self.canvas.read(cx).graph.selection.nodes.len();
 
         let web_mode = is_web();
@@ -2638,44 +2638,61 @@ impl FlowStudioView {
         let active_preset = self.active_preset;
 
         type ClickCb = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>;
-        let seg_btn = |id: &'static str, label: &'static str, active: bool, on_click: ClickCb| {
-            div()
-                .id(id)
-                .px_2()
-                .py(px(3.0))
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .whitespace_nowrap()
-                .bg(if active {
-                    rgba(BG_SURFACE_ACTIVE)
-                } else {
-                    rgba(0x00000000)
-                })
-                .hover(move |s| {
-                    if active {
-                        s.bg(rgba(BG_SURFACE_ACTIVE))
+        let layout_seg_btn =
+            |id: &'static str,
+             ic: StudioIcon,
+             label: &'static str,
+             active: bool,
+             on_click: ClickCb| {
+                div()
+                    .id(id)
+                    .h(px(24.0))
+                    .px(px(7.0))
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.5))
+                    .bg(if active {
+                        rgba(BG_SURFACE_ACTIVE)
                     } else {
-                        s.bg(rgba(BG_SURFACE_HOVER)).text_color(rgba(TEXT_PRIMARY))
-                    }
-                })
-                .active(|s| s.opacity(0.82))
-                .text_xs()
-                .font_weight(if active {
-                    gpui::FontWeight::MEDIUM
-                } else {
-                    gpui::FontWeight::NORMAL
-                })
-                .text_color(if active {
-                    rgba(TEXT_PRIMARY)
-                } else {
-                    rgba(TEXT_MUTED)
-                })
-                .on_click(move |ev, win, app| on_click(ev, win, app))
-                .child(label)
+                        rgba(0x00000000)
+                    })
+                    .hover(move |s| {
+                        if active {
+                            s.bg(rgba(BG_SURFACE_ACTIVE))
+                        } else {
+                            s.bg(rgba(BG_SURFACE_HOVER)).text_color(rgba(TEXT_PRIMARY))
+                        }
+                    })
+                    .active(|s| s.opacity(0.82))
+                    .text_xs()
+                    .font_weight(if active {
+                        gpui::FontWeight::MEDIUM
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(if active {
+                        rgba(TEXT_PRIMARY)
+                    } else {
+                        rgba(TEXT_MUTED)
+                    })
+                    .on_click(move |ev, win, app| on_click(ev, win, app))
+                    .child(icon(ic, 12.5, if active { TEXT_PRIMARY } else { TEXT_MUTED }))
+                    .child(label)
+            };
+
+        let divider = || {
+            div()
+                .flex_shrink_0()
+                .w(px(1.0))
+                .h(px(18.0))
+                .bg(rgba(BORDER_SUBTLE))
         };
 
         div()
-            .h(px(46.0))
+            .h(px(48.0))
             .w_full()
             .px_3()
             .bg(rgba(BG_PANEL))
@@ -2686,7 +2703,7 @@ impl FlowStudioView {
             .justify_between()
             .gap_2()
             .child(
-                // Left: back (web), flow title + dirty dot, compact Examples picker
+                // Left: quiet back icon, flow identity + dirty dot, sleek Examples menu
                 div()
                     .flex()
                     .items_center()
@@ -2694,9 +2711,9 @@ impl FlowStudioView {
                     .min_w_0()
                     .flex_shrink(1.0)
                     .children(web_mode.then(|| {
-                        toolbar_btn(
+                        toolbar_icon_btn(
                             "btn-web-back",
-                            "← Tools",
+                            StudioIcon::ArrowLeft,
                             true,
                             false,
                             cx.listener(|_, _, _, _| {
@@ -2709,8 +2726,22 @@ impl FlowStudioView {
                         div()
                             .flex()
                             .items_center()
-                            .gap_1p5()
-                            .max_w(px(185.0))
+                            .gap(px(7.0))
+                            .max_w(px(190.0))
+                            .child(
+                                div()
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(6.0))
+                                    .bg(rgba(BG_SURFACE))
+                                    .border_1()
+                                    .border_color(rgba(BORDER_CONTROL))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(StudioIcon::Layers, 13.0, TEXT_PRIMARY)),
+                            )
                             .child(
                                 div()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -2732,35 +2763,66 @@ impl FlowStudioView {
                                     .bg(rgba(SEMANTIC_MODIFIED))
                             })),
                     )
+                    .children(has_samples.then(divider))
                     .children(has_samples.then(|| {
                         div()
+                            .id("btn-examples-menu")
+                            .h(px(28.0))
+                            .px(px(9.0))
                             .flex_shrink_0()
-                            .w(px(1.0))
-                            .h(px(16.0))
-                            .bg(rgba(BORDER_SUBTLE))
-                    }))
-                    .children(has_samples.then(|| {
-                        toolbar_btn(
-                            "btn-examples-menu",
-                            if examples_open {
-                                "Examples ↑"
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .border_1()
+                            .bg(if examples_open {
+                                rgba(BG_SURFACE_ACTIVE)
                             } else {
-                                "Examples ↓"
-                            },
-                            true,
-                            examples_open,
-                            cx.listener(|this, _, _, cx| {
+                                rgba(BG_SURFACE)
+                            })
+                            .border_color(if examples_open {
+                                rgba(BORDER_ACTIVE)
+                            } else {
+                                rgba(BORDER_CONTROL)
+                            })
+                            .hover(|s| {
+                                s.bg(rgba(BG_SURFACE_HOVER))
+                                    .border_color(rgba(BORDER_STRONG))
+                                    .text_color(rgba(TEXT_PRIMARY))
+                            })
+                            .active(|s| s.opacity(0.82))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_xs()
+                            .text_color(if examples_open {
+                                rgba(TEXT_PRIMARY)
+                            } else {
+                                rgba(TEXT_SECONDARY)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.examples_menu_open = !this.examples_menu_open;
                                 if this.examples_menu_open {
                                     this.add_menu = None;
                                 }
                                 cx.notify();
-                            }),
-                        )
+                            }))
+                            .child("Examples")
+                            .child(icon(
+                                if examples_open {
+                                    StudioIcon::ChevronUp
+                                } else {
+                                    StudioIcon::ChevronDown
+                                },
+                                12.0,
+                                if examples_open {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_MUTED
+                                },
+                            ))
                     })),
             )
             .child(
-                // Center: modern lean canvas tool bar (no Frame/Reroute/disabled clutter)
+                // Center + Right: crisp icon-first canvas controls, layout switcher, and elevated Run cluster
                 div()
                     .flex()
                     .items_center()
@@ -2772,17 +2834,17 @@ impl FlowStudioView {
                         div()
                             .flex()
                             .items_center()
-                            .gap_1p5()
+                            .gap(px(6.0))
                             .overflow_hidden()
                             .min_w_0()
                             .child(
                                 // Primary Add Node pill
                                 div()
                                     .id("btn-add-node")
+                                    .h(px(28.0))
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .px_2p5()
-                                    .py_1()
+                                    .px(px(10.0))
                                     .rounded(px(6.0))
                                     .cursor_pointer()
                                     .border_1()
@@ -2802,6 +2864,9 @@ impl FlowStudioView {
                                     } else {
                                         rgba(BORDER_CONTROL)
                                     })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(if self.add_menu.is_some() {
@@ -2825,43 +2890,22 @@ impl FlowStudioView {
                                             );
                                         }
                                     }))
-                                    .child("+ Node"),
-                            )
-                            .child(
-                                // Segmented Select / Hand pointer switcher (V / H)
-                                div()
-                                    .flex_shrink_0()
-                                    .p(px(2.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgba(BG_INSET))
-                                    .border_1()
-                                    .border_color(rgba(BORDER_SUBTLE))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.0))
-                                    .child(seg_btn(
-                                        "tool-select",
-                                        "Select",
-                                        !pan_on,
-                                        Box::new(cx.listener(|this, _, _, cx| {
-                                            this.canvas.update(cx, |c, cx| c.set_pan_mode(false, cx));
-                                            cx.notify();
-                                        })),
+                                    .child(icon(
+                                        StudioIcon::Plus,
+                                        13.0,
+                                        if self.add_menu.is_some() {
+                                            ACCENT_INVERT_TEXT
+                                        } else {
+                                            TEXT_PRIMARY
+                                        },
                                     ))
-                                    .child(seg_btn(
-                                        "tool-hand",
-                                        "Hand",
-                                        pan_on,
-                                        Box::new(cx.listener(|this, _, _, cx| {
-                                            this.canvas.update(cx, |c, cx| c.set_pan_mode(true, cx));
-                                            cx.notify();
-                                        })),
-                                    )),
+                                    .child("Node"),
                             )
                             .child(
-                                // Segmented Undo / Redo group
+                                // Compact icon-only Undo / Redo segmented pill
                                 div()
                                     .flex_shrink_0()
+                                    .h(px(28.0))
                                     .p(px(2.0))
                                     .rounded(px(6.0))
                                     .bg(rgba(BG_INSET))
@@ -2870,112 +2914,88 @@ impl FlowStudioView {
                                     .flex()
                                     .items_center()
                                     .gap(px(2.0))
-                                    .child(toolbar_seg_action(
+                                    .child(toolbar_seg_icon(
                                         "btn-undo",
-                                        "Undo",
+                                        StudioIcon::Undo,
                                         can_undo,
+                                        false,
                                         cx.listener(|this, _, _, cx| {
                                             this.canvas.update(cx, |c, cx| c.undo(cx));
                                         }),
                                     ))
-                                    .child(toolbar_seg_action(
+                                    .child(toolbar_seg_icon(
                                         "btn-redo",
-                                        "Redo",
+                                        StudioIcon::Redo,
                                         can_redo,
+                                        false,
                                         cx.listener(|this, _, _, cx| {
                                             this.canvas.update(cx, |c, cx| c.redo(cx));
                                         }),
                                     )),
                             )
-                            .child(toolbar_btn(
-                                "btn-fit",
-                                "Fit",
-                                true,
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.canvas.update(cx, |c, cx| {
-                                        c.fit_to_content();
-                                        cx.notify();
-                                    });
-                                }),
-                            ))
                             .child(
+                                // Compact icon-only Fit / Snap pill
                                 div()
-                                    .id("btn-snap")
                                     .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .px_2()
-                                    .py_1()
+                                    .h(px(28.0))
+                                    .p(px(2.0))
                                     .rounded(px(6.0))
-                                    .cursor_pointer()
+                                    .bg(rgba(BG_INSET))
                                     .border_1()
-                                    .bg(if snap_on {
-                                        rgba(BG_SURFACE_ACTIVE)
-                                    } else {
-                                        rgba(BG_SURFACE)
-                                    })
-                                    .hover(|s| {
-                                        s.bg(rgba(BG_SURFACE_HOVER))
-                                            .border_color(rgba(BORDER_STRONG))
-                                            .text_color(rgba(TEXT_PRIMARY))
-                                    })
-                                    .active(|s| s.opacity(0.82))
-                                    .border_color(if snap_on {
-                                        rgba(BORDER_ACTIVE)
-                                    } else {
-                                        rgba(BORDER_CONTROL)
-                                    })
+                                    .border_color(rgba(BORDER_SUBTLE))
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
-                                    .text_xs()
-                                    .text_color(if snap_on {
-                                        rgba(TEXT_PRIMARY)
-                                    } else {
-                                        rgba(TEXT_SECONDARY)
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.canvas.update(cx, |c, cx| c.toggle_snap_to_grid(cx));
-                                    }))
-                                    .children(snap_on.then(|| {
-                                        div()
-                                            .w(px(5.5))
-                                            .h(px(5.5))
-                                            .rounded_full()
-                                            .bg(rgba(SEMANTIC_OK))
-                                    }))
-                                    .child("Snap"),
+                                    .gap(px(2.0))
+                                    .child(toolbar_seg_icon(
+                                        "btn-fit",
+                                        StudioIcon::Fit,
+                                        true,
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.canvas.update(cx, |c, cx| {
+                                                c.fit_to_content();
+                                                cx.notify();
+                                            });
+                                        }),
+                                    ))
+                                    .child(toolbar_seg_icon(
+                                        "btn-snap",
+                                        StudioIcon::Snap,
+                                        true,
+                                        snap_on,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.canvas
+                                                .update(cx, |c, cx| c.toggle_snap_to_grid(cx));
+                                        }),
+                                    )),
                             )
                             .children((selected_count >= 2).then(|| {
-                                toolbar_btn(
+                                toolbar_btn_with_icon(
                                     "btn-merge",
-                                    "Merge Section",
+                                    StudioIcon::Merge,
+                                    "Merge",
                                     true,
                                     true,
                                     cx.listener(|this, _, _, cx| this.merge_selected_nodes(cx)),
                                 )
                             }))
+                            .child(divider())
                             .child(
+                                // Visual dock workspace layout switcher (Tabbed | Split | Studio)
                                 div()
                                     .flex_shrink_0()
-                                    .w(px(1.0))
-                                    .h(px(16.0))
-                                    .bg(rgba(BORDER_SUBTLE)),
-                            )
-                            .child(
-                                // Segmented workspace dock layout presets (Tabbed | Split | Studio)
-                                div()
-                                    .flex_shrink_0()
+                                    .h(px(28.0))
                                     .flex()
                                     .items_center()
                                     .p(px(2.0))
                                     .rounded(px(6.0))
                                     .bg(rgba(BG_INSET))
                                     .border_1()
-                                    .border_color(rgba(BORDER_CONTROL))
+                                    .border_color(rgba(BORDER_SUBTLE))
                                     .gap(px(2.0))
-                                    .child(seg_btn(
+                                    .child(layout_seg_btn(
                                         "btn-layout-default",
+                                        StudioIcon::LayoutTabbed,
                                         WorkspacePreset::Default.label(),
                                         active_preset == Some(WorkspacePreset::Default),
                                         Box::new(cx.listener(|this, _, window, cx| {
@@ -2986,8 +3006,9 @@ impl FlowStudioView {
                                             );
                                         })),
                                     ))
-                                    .child(seg_btn(
+                                    .child(layout_seg_btn(
                                         "btn-layout-split",
+                                        StudioIcon::LayoutSplit,
                                         WorkspacePreset::Split.label(),
                                         active_preset == Some(WorkspacePreset::Split),
                                         Box::new(cx.listener(|this, _, window, cx| {
@@ -2998,8 +3019,9 @@ impl FlowStudioView {
                                             );
                                         })),
                                     ))
-                                    .child(seg_btn(
+                                    .child(layout_seg_btn(
                                         "btn-layout-studio",
+                                        StudioIcon::LayoutStudio,
                                         WorkspacePreset::Studio.label(),
                                         active_preset == Some(WorkspacePreset::Studio),
                                         Box::new(cx.listener(|this, _, window, cx| {
@@ -3012,9 +3034,10 @@ impl FlowStudioView {
                                     )),
                             )
                             .children((!inspect_in_dock).then(|| {
-                                toolbar_btn(
+                                toolbar_btn_with_icon(
                                     "btn-reopen-inspect",
-                                    "+ Inspect",
+                                    StudioIcon::Sliders,
+                                    "Inspect",
                                     true,
                                     false,
                                     cx.listener(|this, _, window, cx| {
@@ -3023,9 +3046,10 @@ impl FlowStudioView {
                                 )
                             }))
                             .children((!run_in_dock).then(|| {
-                                toolbar_btn(
+                                toolbar_btn_with_icon(
                                     "btn-reopen-run",
-                                    "+ Run",
+                                    StudioIcon::Terminal,
+                                    "Run",
                                     true,
                                     false,
                                     cx.listener(|this, _, window, cx| {
@@ -3033,16 +3057,11 @@ impl FlowStudioView {
                                     }),
                                 )
                             }))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .w(px(1.0))
-                                    .h(px(16.0))
-                                    .bg(rgba(BORDER_SUBTLE)),
-                            )
+                            .child(divider())
                             .children(web_mode.then(|| {
-                                toolbar_btn(
+                                toolbar_btn_with_icon(
                                     "btn-web-save",
+                                    StudioIcon::Save,
                                     if self.is_saving { "Saving..." } else { "Save" },
                                     !self.is_saving,
                                     self.dirty,
@@ -3053,25 +3072,27 @@ impl FlowStudioView {
                                 )
                             }))
                             .children((!web_mode).then(|| {
-                                toolbar_btn(
+                                toolbar_btn_with_icon(
                                     "btn-save-json",
-                                    "Save .json",
+                                    StudioIcon::Save,
+                                    ".json",
                                     true,
                                     false,
                                     cx.listener(|this, _, _, cx| this.save_export(false, cx)),
                                 )
                             }))
-                            .child(toolbar_btn(
+                            .child(toolbar_btn_with_icon(
                                 "btn-save-flow",
-                                if web_mode { ".flow" } else { "Save .flow" },
+                                StudioIcon::Download,
+                                ".flow",
                                 true,
                                 false,
                                 cx.listener(|this, _, _, cx| this.save_export(true, cx)),
                             ))
                             .children(run_tool_id.filter(|_| web_mode).map(|id| {
-                                toolbar_btn(
+                                toolbar_icon_btn(
                                     "btn-web-run-tool",
-                                    "Run Tool",
+                                    StudioIcon::ExternalLink,
                                     true,
                                     false,
                                     cx.listener(move |_, _, _, _| {
@@ -3082,9 +3103,9 @@ impl FlowStudioView {
                                 )
                             }))
                             .children(web_mode.then(|| {
-                                toolbar_btn(
+                                toolbar_icon_btn(
                                     "btn-web-docs",
-                                    "Docs",
+                                    StudioIcon::Book,
                                     true,
                                     false,
                                     cx.listener(|_, _, _, _| {
@@ -3095,53 +3116,27 @@ impl FlowStudioView {
                             })),
                     )
                     .child(
-                        // Pinned flush-right run cluster: never shrinks or clips
+                        // Pinned flush-right execution cluster: real Auto toggle switch + hero Run Flow CTA
                         div()
                             .flex()
                             .items_center()
-                            .gap_1p5()
+                            .gap(px(8.0))
                             .flex_shrink_0()
+                            .child(divider())
                             .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .w(px(1.0))
-                                    .h(px(16.0))
-                                    .bg(rgba(BORDER_SUBTLE)),
-                            )
-                            .child(
+                                // Auto-run with real pill toggle switch
                                 div()
                                     .id("btn-autorun")
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(7.0))
                                     .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded(px(6.0))
                                     .cursor_pointer()
-                                    .border_1()
-                                    .bg(if self.auto_run {
-                                        rgba(BG_SURFACE_ACTIVE)
-                                    } else {
-                                        rgba(BG_SURFACE)
-                                    })
-                                    .hover(|s| {
-                                        s.bg(rgba(BG_SURFACE_HOVER))
-                                            .border_color(rgba(BORDER_STRONG))
-                                    })
-                                    .active(|s| s.opacity(0.82))
-                                    .border_color(if self.auto_run {
-                                        rgba(BORDER_ACTIVE)
-                                    } else {
-                                        rgba(BORDER_CONTROL)
-                                    })
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
-                                    .text_xs()
-                                    .text_color(if self.auto_run {
-                                        rgba(TEXT_PRIMARY)
-                                    } else {
-                                        rgba(TEXT_SECONDARY)
-                                    })
+                                    .gap(px(7.0))
+                                    .hover(|s| s.bg(rgba(BG_SURFACE)))
+                                    .active(|s| s.opacity(0.85))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.auto_run = !this.auto_run;
                                         this.status = if this.auto_run {
@@ -3158,69 +3153,106 @@ impl FlowStudioView {
                                     }))
                                     .child(
                                         div()
-                                            .w(px(6.0))
-                                            .h(px(6.0))
-                                            .rounded_full()
-                                            .bg(if self.auto_run {
-                                                rgba(SEMANTIC_OK)
+                                            .text_xs()
+                                            .font_weight(if self.auto_run {
+                                                gpui::FontWeight::MEDIUM
                                             } else {
-                                                rgba(TEXT_DISABLED)
-                                            }),
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .text_color(if self.auto_run {
+                                                rgba(TEXT_PRIMARY)
+                                            } else {
+                                                rgba(TEXT_MUTED)
+                                            })
+                                            .child("Auto"),
                                     )
-                                    .child("Auto-run"),
+                                    .child(
+                                        // Pill switch track + sliding white thumb knob
+                                        div()
+                                            .w(px(30.0))
+                                            .h(px(16.0))
+                                            .rounded_full()
+                                            .p(px(2.0))
+                                            .border_1()
+                                            .border_color(if self.auto_run {
+                                                rgba(0x4ade8066)
+                                            } else {
+                                                rgba(BORDER_CONTROL)
+                                            })
+                                            .bg(if self.auto_run {
+                                                rgba(0x16a34aff)
+                                            } else {
+                                                rgba(SWITCH_OFF_TRACK)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .when(self.auto_run, |s| s.justify_end())
+                                            .child(
+                                                div()
+                                                    .w(px(10.0))
+                                                    .h(px(10.0))
+                                                    .rounded_full()
+                                                    .bg(rgba(SWITCH_KNOB))
+                                                    .shadow_sm(),
+                                            ),
+                                    ),
                             )
                             .child(
+                                // Hero Run Flow CTA button
                                 div()
                                     .id("btn-run-flow")
+                                    .h(px(30.0))
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(6.0))
+                                    .px(px(13.0))
+                                    .rounded(px(7.0))
                                     .cursor_pointer()
                                     .border_1()
                                     .bg(if self.is_running {
-                                        rgba(BG_SURFACE_ACTIVE)
+                                        rgba(0x2a2518ff)
                                     } else {
-                                        rgba(SEMANTIC_RUN_BG)
+                                        rgba(0x16a34aff)
                                     })
-                                    .hover(|s| {
-                                        if self.is_running {
-                                            s.bg(rgba(BG_SURFACE_ACTIVE))
-                                        } else {
-                                            s.bg(rgba(SEMANTIC_RUN_HOVER))
-                                        }
-                                    })
-                                    .active(|s| s.opacity(0.85))
                                     .border_color(if self.is_running {
                                         rgba(SEMANTIC_WARN)
                                     } else {
-                                        rgba(SEMANTIC_RUN_BG)
+                                        rgba(0x4ade8077)
                                     })
+                                    .hover(|s| {
+                                        if self.is_running {
+                                            s.bg(rgba(0x332c1bff))
+                                        } else {
+                                            s.bg(rgba(0x1db954ff)).border_color(rgba(0x86efac99))
+                                        }
+                                    })
+                                    .active(|s| s.opacity(0.85))
+                                    .shadow_sm()
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap(px(6.0))
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(if self.is_running {
-                                        rgba(TEXT_PRIMARY)
+                                        rgba(0xfde68aff)
                                     } else {
-                                        rgba(SEMANTIC_RUN_TEXT)
+                                        rgba(0xffffffff)
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.run_current_flow(window, cx)
                                     }))
-                                    .child(
-                                        div()
-                                            .w(px(6.0))
-                                            .h(px(6.0))
-                                            .rounded_full()
-                                            .bg(if self.is_running {
-                                                rgba(SEMANTIC_WARN)
-                                            } else {
-                                                rgba(SEMANTIC_RUN_TEXT)
-                                            }),
-                                    )
+                                    .child(icon(
+                                        if self.is_running {
+                                            StudioIcon::Sparkles
+                                        } else {
+                                            StudioIcon::Play
+                                        },
+                                        12.5,
+                                        if self.is_running {
+                                            0xfbbf24ff
+                                        } else {
+                                            0xffffffff
+                                        },
+                                    ))
                                     .child(if self.is_running {
                                         "Running..."
                                     } else {
@@ -4869,6 +4901,9 @@ impl FlowStudioView {
                                         } else {
                                             rgba(TEXT_SECONDARY)
                                         })
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.toggle_panel_zoom(
                                                 StudioPanelKind::Inspect,
@@ -4876,7 +4911,16 @@ impl FlowStudioView {
                                                 cx,
                                             );
                                         }))
-                                        .child(if is_zoomed { "⤡ Restore" } else { "⤢ Maximize" }),
+                                        .child(icon(
+                                            if is_zoomed {
+                                                StudioIcon::Minimize
+                                            } else {
+                                                StudioIcon::Maximize
+                                            },
+                                            11.5,
+                                            if is_zoomed { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                                        ))
+                                        .child(if is_zoomed { "Restore" } else { "Maximize" }),
                                 ),
                         ),
                 )
@@ -6163,36 +6207,89 @@ impl Render for FlowStudioView {
                     .text_xs()
                     .text_color(rgba(TEXT_MUTED))
                     .child(SharedString::from(self.status.clone()))
-                    .child("Drag tabs to split/dock • Hand (H) / Space+Drag: pan • Right-click: add node • Alt+Drag: cut wires • Cmd/Ctrl+Scroll: zoom"),
+                    .child("Right-drag / Space+drag: pan • Right-click: add node • Drag tabs: split/dock • Alt+drag: cut wires • Scroll: zoom"),
             )
             .children(add_palette)
             .children(examples_menu)
     }
 }
 
-fn toolbar_seg_action(
+fn toolbar_seg_icon(
     id: &'static str,
-    label: &'static str,
+    which: StudioIcon,
     enabled: bool,
+    active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
-    let fg = if enabled {
-        rgba(TEXT_SECONDARY)
+    let fg = if !enabled {
+        TEXT_DISABLED
+    } else if active {
+        SEMANTIC_OK
     } else {
-        rgba(TEXT_DISABLED)
+        TEXT_SECONDARY
     };
     let el = div()
         .id(id)
-        .px_2()
-        .py(px(3.0))
-        .rounded(px(4.0))
-        .whitespace_nowrap()
-        .text_xs()
-        .text_color(fg)
-        .child(label);
+        .w(px(26.0))
+        .h(px(24.0))
+        .rounded(px(4.5))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(if active {
+            rgba(BG_SURFACE_ACTIVE)
+        } else {
+            rgba(0x00000000)
+        })
+        .child(icon(which, 13.5, fg));
     if enabled {
         el.cursor_pointer()
-            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)).text_color(rgba(TEXT_PRIMARY)))
+            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+            .active(|s| s.opacity(0.78))
+            .on_click(on_click)
+    } else {
+        el
+    }
+}
+
+fn toolbar_icon_btn(
+    id: &'static str,
+    which: StudioIcon,
+    enabled: bool,
+    active: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let fg = if !enabled {
+        TEXT_DISABLED
+    } else if active {
+        TEXT_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+    let el = div()
+        .id(id)
+        .w(px(28.0))
+        .h(px(28.0))
+        .flex_shrink_0()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(if active {
+            rgba(BORDER_ACTIVE)
+        } else {
+            rgba(0x00000000)
+        })
+        .bg(if active {
+            rgba(BG_SURFACE_ACTIVE)
+        } else {
+            rgba(0x00000000)
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon(which, 14.0, fg));
+    if enabled {
+        el.cursor_pointer()
+            .hover(|s| s.bg(rgba(BG_SURFACE)).border_color(rgba(BORDER_CONTROL)))
             .active(|s| s.opacity(0.8))
             .on_click(on_click)
     } else {
@@ -6200,8 +6297,9 @@ fn toolbar_seg_action(
     }
 }
 
-fn toolbar_btn(
+fn toolbar_btn_with_icon(
     id: &'static str,
+    which: StudioIcon,
     label: &'static str,
     enabled: bool,
     active: bool,
@@ -6222,24 +6320,28 @@ fn toolbar_btn(
         rgba(BORDER_SUBTLE)
     };
     let fg = if active {
-        rgba(TEXT_PRIMARY)
+        TEXT_PRIMARY
     } else if enabled {
-        rgba(TEXT_SECONDARY)
+        TEXT_SECONDARY
     } else {
-        rgba(TEXT_DISABLED)
+        TEXT_DISABLED
     };
     let el = div()
         .id(id)
+        .h(px(28.0))
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px_2()
-        .py_1()
+        .px(px(9.0))
         .rounded(px(6.0))
         .border_1()
         .border_color(border)
         .bg(bg)
+        .flex()
+        .items_center()
+        .gap(px(5.0))
         .text_xs()
-        .text_color(fg)
+        .text_color(rgba(fg))
+        .child(icon(which, 13.0, fg))
         .child(label);
     if enabled {
         el.cursor_pointer()
