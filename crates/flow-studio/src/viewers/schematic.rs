@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::catalog::{BlockCatalog, canonical_block_id, catalog};
+use crate::theme::{VIEWPORT_3D_BG_LINEAR, VIEWPORT_3D_GRID_LINEAR};
 use crate::viewers::rgba_to_render_image;
 
 static PROCEDURAL_PACK: OnceLock<ResourcePackSource> = OnceLock::new();
@@ -83,7 +84,7 @@ impl CameraState {
             } else {
                 Projection::Perspective
             },
-            background: Some([0.045, 0.058, 0.088, 1.0]),
+            background: Some(VIEWPORT_3D_BG_LINEAR),
             sphere_fit: true,
             light_direction: [0.45, 1.0, 0.55],
             directional_intensity: 1.15,
@@ -119,7 +120,7 @@ fn default_grid_config(min_y: i32) -> GridConfig {
         spacing: 2,
         plane_y: min_y as f32,
         show_axes: true,
-        line_rgba: [0.35, 0.44, 0.58, 0.40],
+        line_rgba: VIEWPORT_3D_GRID_LINEAR,
     }
 }
 

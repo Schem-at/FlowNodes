@@ -4,6 +4,7 @@ mod catalog;
 mod flow_doc;
 mod projection;
 mod runner;
+mod theme;
 mod viewers;
 
 use gpui::{App, AppContext, Application, Bounds, WindowBounds, WindowOptions, px, size};

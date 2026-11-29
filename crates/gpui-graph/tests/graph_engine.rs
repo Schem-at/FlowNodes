@@ -103,12 +103,12 @@ fn can_connect_hook_and_cycle_detection() {
     let mut g = GraphState::new();
     let mut n1 = GraphNode::standard("n1", "N1", Vec2::new(0.0, 0.0));
     n1.outputs
-        .push(PortSpec::output("out", "num").with_type("number", 0x38bdf8ff));
+        .push(PortSpec::output("out", "num").with_type("number", 0x6e9bc2ff));
     let mut n2 = GraphNode::standard("n2", "N2", Vec2::new(300.0, 0.0));
     n2.inputs
-        .push(PortSpec::input("in", "str").with_type("string", 0x34d399ff));
+        .push(PortSpec::input("in", "str").with_type("string", 0x6ba382ff));
     n2.outputs
-        .push(PortSpec::output("out", "str").with_type("string", 0x34d399ff));
+        .push(PortSpec::output("out", "str").with_type("string", 0x6ba382ff));
     g.add_node(n1);
     g.add_node(n2);
 
@@ -174,8 +174,8 @@ fn frames_reroutes_and_collapsible_section_cards() {
         kind: NodeKind::Section {
             description: Some("Group parameters".to_owned()),
             collapsed: false,
-            accent_rgba: Some(0x38bdf8ff),
-            header_port: Some(PortSpec::output("section", "{ }").with_type("object", 0xfacc15ff)),
+            accent_rgba: Some(0x6e9bc2ff),
+            header_port: Some(PortSpec::output("section", "{ }").with_type("object", 0xb8a45cff)),
             rows: vec![
                 SectionRow {
                     id: "count".to_owned(),

@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::theme::*;
 use crate::viewers::ViewerData;
 use crate::viewers::grid::GridColormap;
 use crate::viewers::schematic::CameraState;
@@ -197,7 +198,7 @@ impl Render for ViewerPanelView {
                 .flex_1()
                 .p_3()
                 .text_xs()
-                .text_color(rgba(0x94a3b8ff))
+                .text_color(rgba(TEXT_MUTED))
                 .child("Run the flow or select an output/preview node to inspect schematics, images, grids, and structured data.");
         };
 
@@ -207,7 +208,7 @@ impl Render for ViewerPanelView {
             .justify_between()
             .pb_2()
             .border_b_1()
-            .border_color(rgba(0x283044ff))
+            .border_color(rgba(BORDER_SUBTLE))
             .child(
                 div()
                     .flex()
@@ -216,25 +217,27 @@ impl Render for ViewerPanelView {
                     .child(
                         div()
                             .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgba(0xf8fafcff))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgba(TEXT_PRIMARY))
                             .child(self.title.clone()),
                     )
                     .child(
                         div()
                             .px_1p5()
                             .py_0p5()
-                            .rounded_sm()
-                            .bg(rgba(0x1e3a8aff))
+                            .rounded(px(3.0))
+                            .bg(rgba(BG_SURFACE))
+                            .border_1()
+                            .border_color(rgba(BORDER_SUBTLE))
                             .text_xs()
-                            .text_color(rgba(0x93c5fdff))
+                            .text_color(rgba(TEXT_SECONDARY))
                             .child(data.kind_label()),
                     ),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgba(0x94a3b8ff))
+                    .text_color(rgba(TEXT_MUTED))
                     .child(data.short_summary()),
             );
 
@@ -264,10 +267,10 @@ impl Render for ViewerPanelView {
                         div()
                             .px_2()
                             .py_1()
-                            .rounded_sm()
-                            .bg(rgba(0x0f131dff))
+                            .rounded(px(4.0))
+                            .bg(rgba(BG_SURFACE))
                             .border_1()
-                            .border_color(rgba(0x283044ff))
+                            .border_color(rgba(BORDER_SUBTLE))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -288,14 +291,14 @@ impl Render for ViewerPanelView {
                                     )
                                     .child(
                                         div()
-                                            .text_color(rgba(0xe2e8f0ff))
+                                            .text_color(rgba(TEXT_PRIMARY))
                                             .truncate()
                                             .child(stat.display_name.clone()),
                                     ),
                             )
                             .child(
                                 div()
-                                    .text_color(rgba(0x94a3b8ff))
+                                    .text_color(rgba(TEXT_MUTED))
                                     .child(format!("{} ({:.0}%)", stat.count, pct)),
                             )
                     })
@@ -314,11 +317,11 @@ impl Render for ViewerPanelView {
                             .relative()
                             .w_full()
                             .h(px(250.0))
-                            .rounded_md()
+                            .rounded(px(6.0))
                             .overflow_hidden()
-                            .bg(rgba(0x0d1017ff))
+                            .bg(rgba(BG_INSET))
                             .border_1()
-                            .border_color(rgba(0x334155ff))
+                            .border_color(rgba(BORDER_SUBTLE))
                             .cursor_grab()
                             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_orbit_down))
                             .on_mouse_move(cx.listener(Self::handle_orbit_move))
@@ -344,10 +347,10 @@ impl Render for ViewerPanelView {
                                     .bottom_1()
                                     .px_1p5()
                                     .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgba(0x090b10aa))
+                                    .rounded(px(3.0))
+                                    .bg(rgba(BG_HUD))
                                     .text_xs()
-                                    .text_color(rgba(0x94a3b8ff))
+                                    .text_color(rgba(TEXT_SECONDARY))
                                     .child("Drag: orbit • Scroll: zoom"),
                             ),
                     )
@@ -437,13 +440,13 @@ impl Render for ViewerPanelView {
                         // Interactive Y-Layer Slice Bar
                         div()
                             .p_2()
-                            .rounded_md()
-                            .bg(rgba(0x0f131dff))
+                            .rounded(px(6.0))
+                            .bg(rgba(BG_SURFACE))
                             .border_1()
-                            .border_color(rgba(0x283044ff))
+                            .border_color(rgba(BORDER_SUBTLE))
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap_1p5()
                             .child(
                                 div()
                                     .flex()
@@ -452,7 +455,7 @@ impl Render for ViewerPanelView {
                                     .text_xs()
                                     .child(
                                         div()
-                                            .text_color(rgba(0xcbd5e1ff))
+                                            .text_color(rgba(TEXT_SECONDARY))
                                             .child(format!("Y-Layer Slice: {cur_y} / {max_y}")),
                                     )
                                     .child(
@@ -462,7 +465,7 @@ impl Render for ViewerPanelView {
                                             .gap_1()
                                             .child(mini_btn(
                                                 "yslice-dec",
-                                                "-",
+                                                "−",
                                                 cx.listener(move |this, _, _, cx| {
                                                     this.cam.y_slice =
                                                         (this.cam.y_slice - 1).clamp(0, max_y);
@@ -494,15 +497,15 @@ impl Render for ViewerPanelView {
                             .child(
                                 div()
                                     .w_full()
-                                    .h(px(6.0))
+                                    .h(px(4.0))
                                     .rounded_full()
-                                    .bg(rgba(0x1e293bff))
+                                    .bg(rgba(SLIDER_TRACK))
                                     .overflow_hidden()
                                     .child(
                                         div()
                                             .h_full()
                                             .w(px(slice_pct * 360.0))
-                                            .bg(rgba(0x38bdf8ff)),
+                                            .bg(rgba(SLIDER_FILL)),
                                     ),
                             ),
                     )
@@ -510,7 +513,7 @@ impl Render for ViewerPanelView {
                         // Stats + Top-N Block Palette Breakdown
                         div()
                             .text_xs()
-                            .text_color(rgba(0x94a3b8ff))
+                            .text_color(rgba(TEXT_MUTED))
                             .child(format!(
                                 "Dims: {}×{}×{}  •  Voxels: {}  •  Unique blocks: {}",
                                 model.dims[0],
@@ -569,10 +572,10 @@ impl Render for ViewerPanelView {
                         div()
                             .w_full()
                             .h(px(280.0))
-                            .rounded_md()
-                            .bg(rgba(0x1e2430ff))
+                            .rounded(px(6.0))
+                            .bg(rgba(BG_INSET))
                             .border_1()
-                            .border_color(rgba(0x334155ff))
+                            .border_color(rgba(BORDER_SUBTLE))
                             .overflow_hidden()
                             .flex()
                             .items_center()
@@ -588,7 +591,7 @@ impl Render for ViewerPanelView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgba(0x94a3b8ff))
+                            .text_color(rgba(TEXT_MUTED))
                             .child(format!(
                                 "{}×{} px  •  {}  •  {:.1} KiB",
                                 decoded.width,
@@ -614,15 +617,25 @@ impl Render for ViewerPanelView {
                             .id(SharedString::from(format!("cmap-{}", cm.label())))
                             .px_2()
                             .py_0p5()
-                            .rounded_sm()
+                            .rounded(px(4.0))
                             .cursor_pointer()
                             .bg(if active {
-                                rgba(0x2563ebff)
+                                rgba(BG_SURFACE_ACTIVE)
                             } else {
-                                rgba(0x232938ff)
+                                rgba(BG_SURFACE)
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                rgba(BORDER_ACTIVE)
+                            } else {
+                                rgba(BORDER_CONTROL)
                             })
                             .text_xs()
-                            .text_color(rgba(0xffffffff))
+                            .text_color(if active {
+                                rgba(TEXT_PRIMARY)
+                            } else {
+                                rgba(TEXT_SECONDARY)
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.grid_cmap = cm;
                                 this.cached_grid_img = g.render_image(cm);
@@ -661,10 +674,10 @@ impl Render for ViewerPanelView {
                         div()
                             .w_full()
                             .h(px(250.0))
-                            .rounded_md()
-                            .bg(rgba(0x0d1017ff))
+                            .rounded(px(6.0))
+                            .bg(rgba(BG_INSET))
                             .border_1()
-                            .border_color(rgba(0x334155ff))
+                            .border_color(rgba(BORDER_SUBTLE))
                             .overflow_hidden()
                             .children(
                                 self.cached_grid_img
@@ -676,7 +689,7 @@ impl Render for ViewerPanelView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgba(0x94a3b8ff))
+                            .text_color(rgba(TEXT_MUTED))
                             .child(format!(
                                 "{}×{}  •  min: {:.3}  •  max: {:.3}  •  mean: {:.3}",
                                 grid.width, grid.height, grid.min_val, grid.max_val, grid.mean_val
@@ -697,8 +710,8 @@ impl Render for ViewerPanelView {
                             .flex_1()
                             .px_1p5()
                             .py_1()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgba(0x93c5fdff))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgba(TEXT_SECONDARY))
                             .truncate()
                             .child(c.clone())
                     })
@@ -711,13 +724,13 @@ impl Render for ViewerPanelView {
                             .flex()
                             .flex_row()
                             .border_t_1()
-                            .border_color(rgba(0x28304488))
+                            .border_color(rgba(BORDER_SUBTLE))
                             .children(r.iter().map(|cell| {
                                 div()
                                     .flex_1()
                                     .px_1p5()
                                     .py_0p5()
-                                    .text_color(rgba(0xe2e8f0ff))
+                                    .text_color(rgba(TEXT_PRIMARY))
                                     .truncate()
                                     .child(cell.clone())
                             }))
@@ -741,17 +754,17 @@ impl Render for ViewerPanelView {
                     .child(
                         div()
                             .flex_1()
-                            .rounded_md()
-                            .bg(rgba(0x0d1017ff))
+                            .rounded(px(6.0))
+                            .bg(rgba(BG_INSET))
                             .border_1()
-                            .border_color(rgba(0x283044ff))
+                            .border_color(rgba(BORDER_SUBTLE))
                             .text_xs()
                             .overflow_hidden()
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
-                                    .bg(rgba(0x161d2dff))
+                                    .bg(rgba(BG_SURFACE))
                                     .children(hdr_cells),
                             )
                             .children(row_els),
@@ -779,12 +792,12 @@ impl Render for ViewerPanelView {
                         div()
                             .flex_1()
                             .p_2()
-                            .rounded_md()
-                            .bg(rgba(0x0d1017ff))
+                            .rounded(px(6.0))
+                            .bg(rgba(BG_INSET))
                             .border_1()
-                            .border_color(rgba(0x283044ff))
+                            .border_color(rgba(BORDER_SUBTLE))
                             .text_xs()
-                            .text_color(rgba(0x34d399ff))
+                            .text_color(rgba(TEXT_PRIMARY))
                             .overflow_hidden()
                             .child(pretty),
                     )
@@ -811,12 +824,12 @@ impl Render for ViewerPanelView {
                             .child(
                                 div()
                                     .w(px(26.0))
-                                    .text_color(rgba(0x64748bff))
+                                    .text_color(rgba(TEXT_MUTED))
                                     .child(format!("{:>3}", i + 1)),
                             )
                             .child(
                                 div()
-                                    .text_color(rgba(0xe2e8f0ff))
+                                    .text_color(rgba(TEXT_PRIMARY))
                                     .truncate()
                                     .child(line.to_owned()),
                             )
@@ -859,10 +872,10 @@ impl Render for ViewerPanelView {
                         div()
                             .flex_1()
                             .p_2()
-                            .rounded_md()
-                            .bg(rgba(0x0d1017ff))
+                            .rounded(px(6.0))
+                            .bg(rgba(BG_INSET))
                             .border_1()
-                            .border_color(rgba(0x283044ff))
+                            .border_color(rgba(BORDER_SUBTLE))
                             .flex()
                             .flex_col()
                             .overflow_hidden()
@@ -888,7 +901,7 @@ impl Render for ViewerPanelView {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgba(0xcbd5e1ff))
+                                    .text_color(rgba(TEXT_SECONDARY))
                                     .child(format!("Frame {} / {}", idx + 1, total)),
                             )
                             .child(
@@ -917,12 +930,12 @@ impl Render for ViewerPanelView {
                         div()
                             .flex_1()
                             .p_2()
-                            .rounded_md()
-                            .bg(rgba(0x0d1017ff))
+                            .rounded(px(6.0))
+                            .bg(rgba(BG_INSET))
                             .border_1()
-                            .border_color(rgba(0x283044ff))
+                            .border_color(rgba(BORDER_SUBTLE))
                             .text_xs()
-                            .text_color(rgba(0xc084fcff))
+                            .text_color(rgba(TEXT_PRIMARY))
                             .overflow_hidden()
                             .child(frame_json),
                     )
@@ -945,18 +958,18 @@ impl Render for ViewerPanelView {
                     .child(
                         div()
                             .p_3()
-                            .rounded_md()
-                            .bg(rgba(0x0f131dff))
+                            .rounded(px(6.0))
+                            .bg(rgba(BG_SURFACE))
                             .border_1()
-                            .border_color(rgba(0x283044ff))
+                            .border_color(rgba(BORDER_SUBTLE))
                             .flex()
                             .flex_col()
                             .gap_1()
                             .text_xs()
-                            .child(div().text_color(rgba(0xf8fafcff)).child(filename))
+                            .child(div().text_color(rgba(TEXT_PRIMARY)).child(filename))
                             .child(
                                 div()
-                                    .text_color(rgba(0x94a3b8ff))
+                                    .text_color(rgba(TEXT_MUTED))
                                     .child(format!(
                                         "Format: .{format}  •  Size: {:.1} KiB ({byte_len} bytes)",
                                         byte_len as f64 / 1024.0
@@ -985,7 +998,7 @@ impl Render for ViewerPanelView {
                 div()
                     .pt_1()
                     .text_xs()
-                    .text_color(rgba(0x38bdf8ff))
+                    .text_color(rgba(TEXT_SECONDARY))
                     .child(n.clone())
             }))
     }
@@ -1000,13 +1013,14 @@ fn mini_btn(
         .id(id)
         .px_2()
         .py_0p5()
-        .rounded_sm()
+        .rounded(px(4.0))
         .cursor_pointer()
-        .bg(rgba(0x232938ff))
+        .bg(rgba(BG_SURFACE))
+        .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
         .border_1()
-        .border_color(rgba(0x334155ff))
+        .border_color(rgba(BORDER_CONTROL))
         .text_xs()
-        .text_color(rgba(0xe2e8f0ff))
+        .text_color(rgba(TEXT_PRIMARY))
         .on_click(on_click)
         .child(label)
 }

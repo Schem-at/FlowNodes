@@ -545,23 +545,24 @@ impl FlowType {
         }
     }
 
-    /// Signature color (`0xRRGGBBAA`) for ports and wires carrying this type.
+    /// Signature desaturated studio pigment (`0xRRGGBBAA`) for ports and wires carrying this type.
     pub fn color_rgba(&self) -> u32 {
+        use crate::theme::*;
         match self {
-            FlowType::Number { .. } => 0x38bdf8ff,      // Sky blue
-            FlowType::String { .. } | FlowType::Username { .. } => 0x34d399ff, // Emerald
-            FlowType::Boolean { .. } => 0xf472b6ff,     // Pink
-            FlowType::Enum { .. } | FlowType::Set { .. } => 0xfbbf24ff, // Amber
-            FlowType::Block { .. } | FlowType::Palette { .. } => 0xfb923cff, // Orange
-            FlowType::Schematic { .. } => 0xa78bfaff,   // Violet
-            FlowType::Image { .. } | FlowType::File { .. } => 0x2dd4bfff, // Teal
+            FlowType::Number { .. } => PIGMENT_NUMBER,
+            FlowType::String { .. } | FlowType::Username { .. } => PIGMENT_STRING,
+            FlowType::Boolean { .. } => PIGMENT_BOOLEAN,
+            FlowType::Enum { .. } | FlowType::Set { .. } => PIGMENT_ENUM,
+            FlowType::Block { .. } | FlowType::Palette { .. } => PIGMENT_BLOCK,
+            FlowType::Schematic { .. } => PIGMENT_SCHEMATIC,
+            FlowType::Image { .. } | FlowType::File { .. } => PIGMENT_IMAGE,
             FlowType::Native { .. } | FlowType::Animation {} | FlowType::Simulation {} => {
-                0xc084fcff // Purple
+                PIGMENT_NATIVE
             }
-            FlowType::Vec3 { .. } | FlowType::Chart {} => 0x60a5faff, // Blue
-            FlowType::List { .. } => 0x818cf8ff,        // Indigo
-            FlowType::Object { .. } => 0xfacc15ff,      // Gold
-            FlowType::Unknown => 0x94a3b8ff,            // Slate
+            FlowType::Vec3 { .. } | FlowType::Chart {} => PIGMENT_VEC3,
+            FlowType::List { .. } => PIGMENT_LIST,
+            FlowType::Object { .. } => PIGMENT_OBJECT,
+            FlowType::Unknown => PIGMENT_UNKNOWN,
         }
     }
 

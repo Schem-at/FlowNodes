@@ -381,7 +381,7 @@ impl GraphCanvasView {
             center
         };
         let id = self.graph.next_node_id("reroute");
-        let node = GraphNode::reroute(id.clone(), pos, Some(0x60a5faff));
+        let node = GraphNode::reroute(id.clone(), pos, None);
         self.commands
             .execute(GraphCommand::AddNode { node }, &mut self.graph);
         self.graph.selection.select_only_node(id);
@@ -1327,22 +1327,22 @@ impl GraphCanvasView {
             };
 
             let width = (if is_selected || is_hovered || is_cut {
-                3.2
+                2.6
             } else {
-                2.2
+                1.8
             } * vp.zoom)
-                .clamp(1.2, 6.0);
+                .clamp(1.1, 4.5);
 
             let p0 = to_win(curve.p0);
             let p1 = to_win(curve.p1);
             let p2 = to_win(curve.p2);
             let p3 = to_win(curve.p3);
 
-            // Only tessellate a soft highlight halo for hovered/selected edges (keeps regular edges 1-pass).
+            // Restrained subtle highlight only when selected or hovered (no garish neon glow).
             if is_selected || is_hovered {
                 let mut halo_color = color;
-                halo_color.a = 0.25;
-                let mut halo = PathBuilder::stroke(px(width + 4.0));
+                halo_color.a = 0.14;
+                let mut halo = PathBuilder::stroke(px(width + 3.0));
                 halo.move_to(p0);
                 halo.cubic_bezier_to(p3, p1, p2);
                 if let Ok(path) = halo.build() {
@@ -1498,7 +1498,7 @@ impl GraphCanvasView {
             } => {
                 let accent: Hsla = accent_rgba
                     .map(|c| rgba(c).into())
-                    .unwrap_or(rgba(0x38bdf8ff).into());
+                    .unwrap_or(self.theme.port_default);
                 let border_color = if selected {
                     self.theme.node_selected_border
                 } else {
@@ -1507,6 +1507,7 @@ impl GraphCanvasView {
                 let font_sm = (11.5 * z).round().clamp(8.0, 22.0);
                 let font_xs = (10.0 * z).round().clamp(7.0, 18.0);
                 let pad_x = (10.0 * z).max(3.0);
+                let radius = (6.0 * z).clamp(3.0, 12.0);
 
                 let mut card = div()
                     .id(ElementId::Name(SharedString::from(format!(
@@ -1518,22 +1519,22 @@ impl GraphCanvasView {
                     .top(px(screen_pos.y))
                     .w(px(sw))
                     .h(px(sh))
-                    .rounded(px((9.0 * z).clamp(3.0, 18.0)))
+                    .rounded(px(radius))
                     .bg(self.theme.node_bg)
-                    .border(px(if selected { 2.0 } else { 1.0 }))
+                    .border(px(if selected { 1.5 } else { 1.0 }))
                     .border_color(border_color)
                     .flex()
                     .flex_col();
 
-                // Header bar with collapse chevron, title, count pill, and optional emitObject port
+                // Header bar with collapse chevron, subtle pigment dot, title, and quiet count
                 let chevron = if *collapsed { "▸" } else { "▾" };
-                let mut header = div()
+                let header = div()
                     .h(px(NODE_HEADER_HEIGHT * z))
                     .px(px(pad_x))
                     .bg(self.theme.node_header_bg)
                     .border_b_1()
                     .border_color(self.theme.node_border)
-                    .rounded_t(px((8.0 * z).clamp(2.0, 16.0)))
+                    .rounded_t(px((radius - 1.0).max(2.0)))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1547,13 +1548,20 @@ impl GraphCanvasView {
                             .child(
                                 div()
                                     .text_size(px(font_sm))
-                                    .text_color(accent)
+                                    .text_color(self.theme.node_muted_text)
                                     .child(chevron),
                             )
                             .child(
                                 div()
+                                    .w(px((5.5 * z).clamp(3.5, 8.0)))
+                                    .h(px((5.5 * z).clamp(3.5, 8.0)))
+                                    .rounded_full()
+                                    .bg(accent),
+                            )
+                            .child(
+                                div()
                                     .text_size(px(font_sm))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(self.theme.node_text)
                                     .truncate()
                                     .child(node.title.clone()),
@@ -1566,10 +1574,6 @@ impl GraphCanvasView {
                             .gap(px(5.0 * z))
                             .child(
                                 div()
-                                    .px(px(5.0 * z))
-                                    .py(px(1.0 * z))
-                                    .rounded(px(4.0 * z))
-                                    .bg(rgba(0x33415599))
                                     .text_size(px(font_xs))
                                     .text_color(self.theme.node_muted_text)
                                     .child(format!("{} fields", rows.len())),
@@ -1577,19 +1581,18 @@ impl GraphCanvasView {
                             .when_some(header_port.as_ref(), |el, hp| {
                                 el.child(
                                     div()
-                                        .px(px(5.0 * z))
+                                        .px(px(4.0 * z))
                                         .py(px(1.0 * z))
-                                        .rounded(px(4.0 * z))
-                                        .bg(rgba(0xfacc1533))
+                                        .rounded(px(3.0 * z))
+                                        .bg(rgba(0x252529ff))
+                                        .border_1()
+                                        .border_color(rgba(0x36363dff))
                                         .text_size(px(font_xs))
-                                        .text_color(rgba(0xfacc15ff))
+                                        .text_color(hp.color(self.theme.node_muted_text))
                                         .child(hp.label.clone()),
                                 )
                             }),
                     );
-
-                // Accent left strip on header
-                header = header.border_l(px((3.0 * z).max(1.5))).border_color(accent);
                 card = card.child(header);
 
                 if !*collapsed {
@@ -1617,7 +1620,7 @@ impl GraphCanvasView {
                                     .h(px(SECTION_ROW_HEIGHT * z))
                                     .px(px(pad_x))
                                     .border_t_1()
-                                    .border_color(rgba(0x28304488))
+                                    .border_color(rgba(0x232327cc))
                                     .flex()
                                     .items_center()
                                     .overflow_hidden()
@@ -1629,7 +1632,7 @@ impl GraphCanvasView {
                                     .h(px(SECTION_ROW_HEIGHT * z))
                                     .px(px(pad_x))
                                     .border_t_1()
-                                    .border_color(rgba(0x28304488))
+                                    .border_color(rgba(0x232327cc))
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -1652,10 +1655,12 @@ impl GraphCanvasView {
                                                     div()
                                                         .px(px(5.0 * z))
                                                         .py(px(1.0 * z))
-                                                        .rounded(px(4.0 * z))
-                                                        .bg(rgba(0x0f172acc))
+                                                        .rounded(px(3.0 * z))
+                                                        .bg(rgba(0x0c0c0eff))
+                                                        .border_1()
+                                                        .border_color(rgba(0x232327ff))
                                                         .text_size(px(font_xs))
-                                                        .text_color(rgba(0xcbd5e1ff))
+                                                        .text_color(self.theme.node_text)
                                                         .child(val.clone()),
                                                 )
                                             })
@@ -1711,20 +1716,21 @@ impl GraphCanvasView {
             } => {
                 let accent: Hsla = accent_rgba
                     .map(|c| rgba(c).into())
-                    .unwrap_or(rgba(0x60a5faff).into());
+                    .unwrap_or(self.theme.port_default);
                 let border_color = if selected {
                     self.theme.node_selected_border
                 } else {
                     match node.status {
-                        NodeStatus::Error => rgba(0xef4444ff).into(),
-                        NodeStatus::Running => rgba(0xfacc15ff).into(),
+                        NodeStatus::Error => self.theme.status_error,
+                        NodeStatus::Running => self.theme.status_running,
                         _ => self.theme.node_border,
                     }
                 };
-                let font_title = (12.0 * z).round().clamp(8.0, 22.0);
-                let font_port = (11.0 * z).round().clamp(7.0, 20.0);
+                let font_title = (11.5 * z).round().clamp(8.0, 22.0);
+                let font_port = (10.5 * z).round().clamp(7.0, 20.0);
                 let font_badge = (9.5 * z).round().clamp(7.0, 16.0);
                 let pad_x = (10.0 * z).max(3.0);
+                let radius = (6.0 * z).clamp(3.0, 12.0);
 
                 let mut card = div()
                     .id(ElementId::Name(SharedString::from(format!(
@@ -1736,9 +1742,9 @@ impl GraphCanvasView {
                     .top(px(screen_pos.y))
                     .w(px(sw))
                     .h(px(sh))
-                    .rounded(px((8.0 * z).clamp(3.0, 16.0)))
+                    .rounded(px(radius))
                     .bg(self.theme.node_bg)
-                    .border(px(if selected { 2.0 } else { 1.0 }))
+                    .border(px(if selected { 1.5 } else { 1.0 }))
                     .border_color(border_color)
                     .flex()
                     .flex_col();
@@ -1749,10 +1755,10 @@ impl GraphCanvasView {
 
                 let status_dot_color: Option<Hsla> = match node.status {
                     NodeStatus::Idle => None,
-                    NodeStatus::Running => Some(rgba(0xfacc15ff).into()),
-                    NodeStatus::Ok => Some(rgba(0x22c55eff).into()),
-                    NodeStatus::Error => Some(rgba(0xef4444ff).into()),
-                    NodeStatus::Pruned => Some(rgba(0x64748bff).into()),
+                    NodeStatus::Running => Some(self.theme.status_running),
+                    NodeStatus::Ok => Some(self.theme.status_ok),
+                    NodeStatus::Error => Some(self.theme.status_error),
+                    NodeStatus::Pruned => Some(self.theme.status_pruned),
                 };
                 let timing_text = node.status_ms.map(|ms| {
                     if ms >= 100.0 {
@@ -1762,16 +1768,14 @@ impl GraphCanvasView {
                     }
                 });
 
-                // Header
+                // Header: quiet neutral chrome, subtle accent dot when idle (semantic dot when run)
                 let header = div()
                     .h(px(NODE_HEADER_HEIGHT * z))
                     .px(px(pad_x))
                     .bg(self.theme.node_header_bg)
                     .border_b_1()
                     .border_color(self.theme.node_border)
-                    .border_l(px((3.0 * z).max(1.5)))
-                    .border_color(accent)
-                    .rounded_t(px((7.0 * z).clamp(2.0, 14.0)))
+                    .rounded_t(px((radius - 1.0).max(2.0)))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1781,16 +1785,20 @@ impl GraphCanvasView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(5.0 * z))
+                            .gap(px(6.0 * z))
                             .overflow_hidden()
-                            .when_some(status_dot_color, |el, dot_c| {
-                                let d = (7.0 * z).clamp(4.0, 10.0);
-                                el.child(div().w(px(d)).h(px(d)).rounded_full().bg(dot_c))
+                            .child({
+                                let d = (6.0 * z).clamp(3.5, 9.0);
+                                div()
+                                    .w(px(d))
+                                    .h(px(d))
+                                    .rounded_full()
+                                    .bg(status_dot_color.unwrap_or(accent))
                             })
                             .child(
                                 div()
                                     .text_size(px(font_title))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(self.theme.node_text)
                                     .truncate()
                                     .child(node.title.clone()),
@@ -1800,30 +1808,20 @@ impl GraphCanvasView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(4.0 * z))
+                            .gap(px(6.0 * z))
                             .when_some(timing_text, |el, tm| {
                                 el.child(
                                     div()
-                                        .px(px(4.0 * z))
-                                        .py(px(1.0 * z))
-                                        .rounded(px(3.0 * z))
-                                        .bg(rgba(0x0f172acc))
                                         .text_size(px(font_badge))
-                                        .text_color(rgba(0x94a3b8ff))
+                                        .text_color(self.theme.node_muted_text)
                                         .child(tm),
                                 )
                             })
                             .when_some(badge.as_ref(), |el, b| {
-                                let mut pill_bg = accent;
-                                pill_bg.a = 0.22;
                                 el.child(
                                     div()
-                                        .px(px(5.0 * z))
-                                        .py(px(1.5 * z))
-                                        .rounded(px(4.0 * z))
-                                        .bg(pill_bg)
                                         .text_size(px(font_badge))
-                                        .text_color(accent)
+                                        .text_color(self.theme.node_muted_text)
                                         .child(b.clone()),
                                 )
                             }),
@@ -1929,7 +1927,7 @@ impl GraphCanvasView {
                 card = card.children(port_dots);
 
                 if *resizable {
-                    let grip = (8.0 * z).clamp(4.0, 12.0);
+                    let grip = (7.0 * z).clamp(4.0, 10.0);
                     card = card.child(
                         div()
                             .absolute()
@@ -1937,8 +1935,8 @@ impl GraphCanvasView {
                             .bottom(px(3.0 * z))
                             .w(px(grip))
                             .h(px(grip))
-                            .rounded(px(2.0))
-                            .bg(rgba(0x475569aa)),
+                            .rounded(px(1.5))
+                            .bg(rgba(0x3a3a42aa)),
                     );
                 }
 
@@ -2026,12 +2024,12 @@ impl Render for GraphCanvasView {
                         .top(px(sp.y - 24.0))
                         .px_2()
                         .py_1()
-                        .rounded_md()
-                        .bg(rgba(0x7f1d1dee))
+                        .rounded(px(4.0))
+                        .bg(rgba(0x2c1a1af0))
                         .border_1()
                         .border_color(self.theme.wire_invalid)
                         .text_xs()
-                        .text_color(rgba(0xfecacaff))
+                        .text_color(rgba(0xe8b4b4ff))
                         .child(reason.clone())
                         .into_any_element(),
                 )
@@ -2094,8 +2092,8 @@ impl Render for GraphCanvasView {
                     .bottom(px(10.0))
                     .px_2()
                     .py_1()
-                    .rounded_md()
-                    .bg(rgba(0x0f1218cc))
+                    .rounded(px(4.0))
+                    .bg(rgba(0x111113cc))
                     .border_1()
                     .border_color(self.theme.node_border)
                     .text_xs()

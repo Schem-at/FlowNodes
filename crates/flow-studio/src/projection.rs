@@ -18,6 +18,7 @@ use crate::flow_doc::{
     section_object_type,
 };
 use crate::runner::FlowRunResult;
+use crate::theme::*;
 
 /// User interaction triggered directly from an inline widget embedded inside a canvas node or section row.
 #[derive(Clone, Debug)]
@@ -70,18 +71,18 @@ impl std::fmt::Debug for FlowProjectionMap {
 
 fn node_accent_rgba(node_type: &str) -> u32 {
     match node_type {
-        "input" | "file_input" => 0x38bdf8ff, // Sky
-        "code" => 0xa78bfaff,                 // Violet
-        "output" => 0x34d399ff,               // Emerald
-        "preview" => 0x60a5faff,              // Blue
-        "constant" => 0xfbbf24ff,             // Amber
-        "bundle" | "unbundle" => 0xfacc15ff,  // Gold
-        "switch" | "branch" => 0xf472b6ff,    // Pink
-        "map" | "repeat" => 0xfb923cff,       // Orange
-        "group" => 0x818cf8ff,                // Indigo
-        "export" => 0x2dd4bfff,               // Teal
-        "asset" => 0x60a5faff,                // Blue
-        _ => 0x94a3b8ff,
+        "input" | "file_input" => PIGMENT_NUMBER,
+        "code" => PIGMENT_SCHEMATIC,
+        "output" => PIGMENT_STRING,
+        "preview" => PIGMENT_VEC3,
+        "constant" => PIGMENT_ENUM,
+        "bundle" | "unbundle" => PIGMENT_OBJECT,
+        "switch" | "branch" => PIGMENT_BOOLEAN,
+        "map" | "repeat" => PIGMENT_BLOCK,
+        "group" => PIGMENT_LIST,
+        "export" => PIGMENT_IMAGE,
+        "asset" => PIGMENT_NATIVE,
+        _ => PIGMENT_UNKNOWN,
     }
 }
 
@@ -221,7 +222,7 @@ pub fn project_flow_to_graph_with_run(
                 kind: NodeKind::Section {
                     description: section.description.clone(),
                     collapsed: section.collapsed.unwrap_or(false),
-                    accent_rgba: Some(0x38bdf8ff),
+                    accent_rgba: Some(PIGMENT_NUMBER),
                     header_port,
                     rows,
                 },
@@ -295,7 +296,7 @@ pub fn project_flow_to_graph_with_run(
                 kind: NodeKind::Section {
                     description: section.description.clone(),
                     collapsed: section.collapsed.unwrap_or(false),
-                    accent_rgba: Some(0x34d399ff),
+                    accent_rgba: Some(PIGMENT_STRING),
                     header_port: None,
                     rows,
                 },
@@ -660,10 +661,12 @@ fn render_inline_field_control(
                             .py(px(btn_py))
                             .rounded(px((3.0 * z).max(2.0)))
                             .cursor_pointer()
-                            .bg(rgba(0x232c40ff))
-                            .hover(|s| s.bg(rgba(0x334155ff)))
+                            .bg(rgba(BG_SURFACE))
+                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                            .border_1()
+                            .border_color(rgba(BORDER_CONTROL))
                             .text_size(px(font_sm))
-                            .text_color(rgba(0xe2e8f0ff))
+                            .text_color(rgba(TEXT_SECONDARY))
                             .on_click(move |_, window, cx| {
                                 cb_dec(
                                     InlineNodeAction::SetValue {
@@ -682,17 +685,17 @@ fn render_inline_field_control(
                             .px(px((4.0 * z).max(2.0)))
                             .py(px(btn_py))
                             .rounded(px((3.0 * z).max(2.0)))
-                            .bg(rgba(0x0b0f18ff))
+                            .bg(rgba(BG_INSET))
                             .border_1()
                             .border_color(if snap.is_overridden {
-                                rgba(0x38bdf8bb)
+                                rgba(SEMANTIC_MODIFIED)
                             } else {
-                                rgba(0x283044ff)
+                                rgba(BORDER_SUBTLE)
                             })
                             .flex()
                             .justify_center()
                             .text_size(px(font_sm))
-                            .text_color(rgba(0x38bdf8ff))
+                            .text_color(rgba(TEXT_PRIMARY))
                             .child(if is_int {
                                 format!("{}", cur.round() as i64)
                             } else {
@@ -706,10 +709,12 @@ fn render_inline_field_control(
                             .py(px(btn_py))
                             .rounded(px((3.0 * z).max(2.0)))
                             .cursor_pointer()
-                            .bg(rgba(0x232c40ff))
-                            .hover(|s| s.bg(rgba(0x334155ff)))
+                            .bg(rgba(BG_SURFACE))
+                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                            .border_1()
+                            .border_color(rgba(BORDER_CONTROL))
                             .text_size(px(font_sm))
-                            .text_color(rgba(0xe2e8f0ff))
+                            .text_color(rgba(TEXT_SECONDARY))
                             .on_click(move |_, window, cx| {
                                 cb_inc(
                                     InlineNodeAction::SetValue {
@@ -740,12 +745,12 @@ fn render_inline_field_control(
                         div()
                             .id(SharedString::from(format!("{id_prefix}-sl-{node_id}-{i}")))
                             .flex_1()
-                            .h(px((5.0 * z).clamp(3.0, 9.0)))
+                            .h(px((4.0 * z).clamp(2.5, 7.0)))
                             .cursor_pointer()
                             .bg(if filled {
-                                rgba(0x38bdf8ff)
+                                rgba(SLIDER_FILL)
                             } else {
-                                rgba(0x1e293bff)
+                                rgba(SLIDER_TRACK)
                             })
                             .on_click(move |_, window, cx| {
                                 cb_s(
@@ -780,7 +785,7 @@ fn render_inline_field_control(
                 .unwrap_or(false);
             let cb = on_action.clone();
             let nid = node_id.clone();
-            let track_w = (28.0 * z).clamp(16.0, 44.0);
+            let track_w = (26.0 * z).clamp(16.0, 42.0);
             let track_h = (14.0 * z).clamp(8.0, 22.0);
             let knob = (10.0 * z).clamp(6.0, 18.0);
             div()
@@ -806,25 +811,31 @@ fn render_inline_field_control(
                         .p(px((2.0 * z).max(1.0)))
                         .rounded_full()
                         .bg(if cur {
-                            rgba(0x22c55eff)
+                            rgba(SWITCH_ON_TRACK)
                         } else {
-                            rgba(0x334155ff)
+                            rgba(SWITCH_OFF_TRACK)
                         })
                         .flex()
                         .items_center()
                         .justify_start()
                         .when(cur, |el| el.justify_end())
-                        .child(div().w(px(knob)).h(px(knob)).rounded_full().bg(rgba(0xffffffff))),
+                        .child(
+                            div()
+                                .w(px(knob))
+                                .h(px(knob))
+                                .rounded_full()
+                                .bg(rgba(SWITCH_KNOB)),
+                        ),
                 )
                 .child(
                     div()
                         .text_size(px(font_xs))
                         .text_color(if cur {
-                            rgba(0x4ade80ff)
+                            rgba(TEXT_PRIMARY)
                         } else {
-                            rgba(0x94a3b8ff)
+                            rgba(TEXT_MUTED)
                         })
-                        .child(if cur { "ON" } else { "OFF" }),
+                        .child(if cur { "On" } else { "Off" }),
                 )
                 .into_any_element()
         }
@@ -858,14 +869,14 @@ fn render_inline_field_control(
                 .py(px((2.0 * z).max(1.0)))
                 .rounded(px((4.0 * z).max(2.0)))
                 .cursor_pointer()
-                .bg(rgba(0x1e293bff))
+                .bg(rgba(BG_INSET))
                 .border_1()
-                .border_color(rgba(0x334155ff))
+                .border_color(rgba(BORDER_CONTROL))
                 .flex()
                 .items_center()
                 .justify_between()
                 .text_size(px(font_sm))
-                .text_color(rgba(0xfbbf24ff))
+                .text_color(rgba(TEXT_PRIMARY))
                 .on_click(move |_, window, cx| {
                     cb(
                         InlineNodeAction::SetValue {
@@ -877,7 +888,7 @@ fn render_inline_field_control(
                     );
                 })
                 .child(div().truncate().child(cur_lbl))
-                .child(div().text_color(rgba(0x64748bff)).child("▾"))
+                .child(div().text_color(rgba(TEXT_MUTED)).child("▾"))
                 .into_any_element()
         }
         FlowType::Block { .. } => {
@@ -900,9 +911,9 @@ fn render_inline_field_control(
                 .py(px((2.0 * z).max(1.0)))
                 .rounded(px((4.0 * z).max(2.0)))
                 .cursor_pointer()
-                .bg(rgba(0x0f172aff))
+                .bg(rgba(BG_INSET))
                 .border_1()
-                .border_color(rgba(0x334155ff))
+                .border_color(rgba(BORDER_CONTROL))
                 .flex()
                 .items_center()
                 .gap(px((5.0 * z).max(2.0)))
@@ -920,7 +931,7 @@ fn render_inline_field_control(
                     div()
                         .flex_1()
                         .text_size(px(font_xs))
-                        .text_color(rgba(0xe2e8f0ff))
+                        .text_color(rgba(TEXT_PRIMARY))
                         .truncate()
                         .child(short),
                 )
@@ -952,9 +963,9 @@ fn render_inline_field_control(
                 .py(px((2.0 * z).max(1.0)))
                 .rounded(px((4.0 * z).max(2.0)))
                 .cursor_pointer()
-                .bg(rgba(0x0f172aff))
+                .bg(rgba(BG_INSET))
                 .border_1()
-                .border_color(rgba(0x334155ff))
+                .border_color(rgba(BORDER_CONTROL))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -971,7 +982,7 @@ fn render_inline_field_control(
                 .child(
                     div()
                         .text_size(px(font_xs))
-                        .text_color(rgba(0xfb923cff))
+                        .text_color(rgba(TEXT_SECONDARY))
                         .child(choice.preset),
                 )
                 .child(div().flex().gap(px(1.5)).children(swatches))
@@ -993,11 +1004,11 @@ fn render_inline_field_control(
                 .py(px((2.0 * z).max(1.0)))
                 .rounded(px((4.0 * z).max(2.0)))
                 .cursor_pointer()
-                .bg(rgba(0x1e3a8a88))
+                .bg(rgba(BG_SURFACE))
                 .border_1()
-                .border_color(rgba(0x3b82f688))
+                .border_color(rgba(BORDER_CONTROL))
                 .text_size(px(font_xs))
-                .text_color(rgba(0x93c5fdff))
+                .text_color(rgba(TEXT_PRIMARY))
                 .truncate()
                 .on_click(move |_, window, cx| {
                     cb(
@@ -1026,11 +1037,11 @@ fn render_inline_field_control(
                 .py(px((2.0 * z).max(1.0)))
                 .rounded(px((4.0 * z).max(2.0)))
                 .cursor_pointer()
-                .bg(rgba(0x0f172aff))
+                .bg(rgba(BG_INSET))
                 .border_1()
-                .border_color(rgba(0x334155ff))
+                .border_color(rgba(BORDER_CONTROL))
                 .text_size(px(font_xs))
-                .text_color(rgba(0x34d399ff))
+                .text_color(rgba(TEXT_PRIMARY))
                 .truncate()
                 .on_click(move |_, window, cx| {
                     cb(
@@ -1083,10 +1094,10 @@ pub fn build_flow_body_renderer(
                 .w_full()
                 .h_full()
                 .p(px((5.0 * zoom).max(2.0)))
-                .rounded(px((5.0 * zoom).max(2.0)))
-                .bg(rgba(0x0d1017ee))
+                .rounded(px((4.0 * zoom).max(2.0)))
+                .bg(rgba(BG_INSET))
                 .border_1()
-                .border_color(rgba(0x283044aa))
+                .border_color(rgba(BORDER_SUBTLE))
                 .flex()
                 .flex_col()
                 .justify_center()
@@ -1096,7 +1107,7 @@ pub fn build_flow_body_renderer(
                 box_el = box_el.child(
                     div()
                         .text_size(px(font_sz))
-                        .text_color(rgba(0xc4b5fdff))
+                        .text_color(rgba(TEXT_SECONDARY))
                         .truncate()
                         .child(line.clone()),
                 );
@@ -1109,10 +1120,10 @@ pub fn build_flow_body_renderer(
                 .w_full()
                 .h_full()
                 .p(px((4.0 * zoom).max(2.0)))
-                .rounded(px((5.0 * zoom).max(2.0)))
-                .bg(rgba(0x0b0e15ee))
+                .rounded(px((4.0 * zoom).max(2.0)))
+                .bg(rgba(BG_INSET))
                 .border_1()
-                .border_color(rgba(0x2d3852aa))
+                .border_color(rgba(BORDER_SUBTLE))
                 .flex()
                 .flex_col()
                 .gap(px((3.0 * zoom).max(1.0)))
@@ -1130,7 +1141,7 @@ pub fn build_flow_body_renderer(
             container = container.child(
                 div()
                     .text_size(px(font_sz))
-                    .text_color(rgba(0x93c5fdff))
+                    .text_color(rgba(TEXT_SECONDARY))
                     .truncate()
                     .child(summary.clone()),
             );
@@ -1144,13 +1155,13 @@ pub fn build_flow_body_renderer(
                     .h_full()
                     .px(px((6.0 * zoom).max(2.0)))
                     .rounded(px((4.0 * zoom).max(2.0)))
-                    .bg(rgba(0x0f172add))
+                    .bg(rgba(BG_INSET))
                     .border_1()
-                    .border_color(rgba(0x334155aa))
+                    .border_color(rgba(BORDER_SUBTLE))
                     .flex()
                     .items_center()
                     .text_size(px(font_sz))
-                    .text_color(rgba(0xfbbf24ff))
+                    .text_color(rgba(TEXT_PRIMARY))
                     .truncate()
                     .child(val.clone())
                     .into_any_element(),
@@ -1180,7 +1191,7 @@ pub fn build_flow_section_row_renderer(
                 div()
                     .w(px((122.0 * zoom).max(44.0)))
                     .text_size(px(font_lbl))
-                    .text_color(rgba(0xe5e7ebff))
+                    .text_color(rgba(TEXT_PRIMARY))
                     .truncate()
                     .child(row.label.clone()),
             )
