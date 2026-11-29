@@ -57,6 +57,7 @@ fn configure_studio_theme(cx: &mut gpui::App) {
     // triggers key_char = Some(" ") key-repeats that otherwise make the hand cursor vanish).
     cx.set_cursor_hide_mode(gpui::CursorHideMode::Never);
     gpui_component::init(cx);
+    register_cross_platform_editor_keybindings(cx);
     gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
     gpui_component::Theme::update(cx, |theme| {
         theme.font_family = crate::theme::FONT_SANS.into();
@@ -64,6 +65,58 @@ fn configure_studio_theme(cx: &mut gpui::App) {
         theme.colors.border = gpui::rgba(crate::theme::BORDER_SUBTLE).into();
         theme.colors.drag_border = gpui::rgba(crate::theme::TAB_ACTIVE_INDICATOR).into();
     });
+}
+
+/// `gpui-base` gates all `cmd-*` and macOS `alt-*` Input/Editor keybindings behind
+/// `#[cfg(target_os = "macos")]`, which compiles to `false` on `wasm32-unknown-unknown`
+/// even when the browser runs on macOS. Registering them here ensures `Cmd+Z` / `Ctrl+Z`,
+/// `Cmd+Shift+Z` / `Ctrl+Shift+Z`, `Cmd+A/C/X/V/F/.`, and word/line navigation work
+/// identically across macOS, Windows/Linux, and Web.
+fn register_cross_platform_editor_keybindings(cx: &mut gpui::App) {
+    use gpui::KeyBinding;
+    use gpui_component::input::{
+        Copy, Cut, DeleteToBeginningOfLine, DeleteToNextWordEnd, DeleteToPreviousWordStart,
+        MoveEnd, MoveHome, MoveToEnd, MoveToNextWord, MoveToPreviousWord, MoveToStart, Paste, Redo,
+        Replace, Search, SelectAll, SelectToEnd, SelectToEndOfLine, SelectToNextWordEnd,
+        SelectToPreviousWordStart, SelectToStart, SelectToStartOfLine, ToggleCodeActions, Undo,
+    };
+
+    const CTX: &str = "Input";
+    cx.bind_keys([
+        // Always support both Cmd and Ctrl Undo/Redo everywhere (including wasm32 on macOS)
+        KeyBinding::new("cmd-z", Undo, Some(CTX)),
+        KeyBinding::new("ctrl-z", Undo, Some(CTX)),
+        KeyBinding::new("cmd-shift-z", Redo, Some(CTX)),
+        KeyBinding::new("ctrl-shift-z", Redo, Some(CTX)),
+        KeyBinding::new("cmd-y", Redo, Some(CTX)),
+        KeyBinding::new("ctrl-y", Redo, Some(CTX)),
+        // Clipboard & selection
+        KeyBinding::new("cmd-a", SelectAll, Some(CTX)),
+        KeyBinding::new("cmd-c", Copy, Some(CTX)),
+        KeyBinding::new("cmd-x", Cut, Some(CTX)),
+        KeyBinding::new("cmd-v", Paste, Some(CTX)),
+        // Search, Replace & Quick Fixes
+        KeyBinding::new("cmd-f", Search, Some(CTX)),
+        KeyBinding::new("cmd-alt-f", Replace, Some(CTX)),
+        KeyBinding::new("cmd-.", ToggleCodeActions, Some(CTX)),
+        KeyBinding::new("ctrl-.", ToggleCodeActions, Some(CTX)),
+        // macOS line / document / word navigation & deletion on Web
+        KeyBinding::new("cmd-left", MoveHome, Some(CTX)),
+        KeyBinding::new("cmd-right", MoveEnd, Some(CTX)),
+        KeyBinding::new("shift-cmd-left", SelectToStartOfLine, Some(CTX)),
+        KeyBinding::new("shift-cmd-right", SelectToEndOfLine, Some(CTX)),
+        KeyBinding::new("cmd-up", MoveToStart, Some(CTX)),
+        KeyBinding::new("cmd-down", MoveToEnd, Some(CTX)),
+        KeyBinding::new("cmd-shift-up", SelectToStart, Some(CTX)),
+        KeyBinding::new("cmd-shift-down", SelectToEnd, Some(CTX)),
+        KeyBinding::new("alt-left", MoveToPreviousWord, Some(CTX)),
+        KeyBinding::new("alt-right", MoveToNextWord, Some(CTX)),
+        KeyBinding::new("alt-shift-left", SelectToPreviousWordStart, Some(CTX)),
+        KeyBinding::new("alt-shift-right", SelectToNextWordEnd, Some(CTX)),
+        KeyBinding::new("cmd-backspace", DeleteToBeginningOfLine, Some(CTX)),
+        KeyBinding::new("alt-backspace", DeleteToPreviousWordStart, Some(CTX)),
+        KeyBinding::new("alt-delete", DeleteToNextWordEnd, Some(CTX)),
+    ]);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
