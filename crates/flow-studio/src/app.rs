@@ -688,21 +688,7 @@ impl FlowStudioView {
                     studio.prompt_input_file(node_id, cx);
                 }
                 InlineNodeAction::FocusInspector { node_id } => {
-                    let target_canvas_node = studio
-                        .projection
-                        .member_to_section
-                        .get(&node_id)
-                        .map(|(sec_id, _)| sec_id.clone())
-                        .unwrap_or_else(|| node_id.clone());
-                    studio.canvas.update(cx, |c, cx| {
-                        c.graph
-                            .selection
-                            .select_only_node(NodeId::new(target_canvas_node));
-                        cx.notify();
-                    });
-                    studio.active_tab = RightTab::Inspector;
-                    studio.sync_inspector_from_selection(window, cx);
-                    cx.notify();
+                    studio.focus_field_in_inspector(&node_id, window, cx);
                 }
             });
         })
@@ -957,6 +943,15 @@ impl FlowStudioView {
                     });
                     self.suppress_editor_sync = false;
                 }
+                // Auto-open the first field member's authoring editor so min/max/step/etc. are immediately editable!
+                if let Some(first_field) = sec
+                    .items
+                    .iter()
+                    .find(|r| self.flow.find_node(&r.field).is_some_and(|n| n.is_field_node()))
+                {
+                    let member_id = first_field.field.clone();
+                    self.load_field_authoring_inputs(&member_id, window, cx);
+                }
             }
             return;
         }
@@ -1047,95 +1042,133 @@ impl FlowStudioView {
                 return;
             }
             if node.is_field_node() {
-                let val_str = node
-                    .effective_value()
-                    .map(|v| match v {
-                        Value::String(s) => s,
-                        other => other.to_string(),
-                    })
-                    .unwrap_or_default();
-                let field_opt = node.field();
-                let (fname, flabel) = field_opt
-                    .as_ref()
-                    .map(|f| (f.name.clone(), f.label.clone().unwrap_or_default()))
-                    .unwrap_or_default();
-                self.editing_value_node = Some(id);
-                self.suppress_editor_sync = true;
-                if self.value_input.read(cx).value().as_ref() != val_str.as_str() {
-                    self.value_input.update(cx, |input, cx| {
-                        input.set_value(val_str, window, cx);
-                    });
-                }
-                if self.field_name_input.read(cx).value().as_ref() != fname.as_str() {
-                    self.field_name_input.update(cx, |input, cx| {
-                        input.set_value(fname, window, cx);
-                    });
-                }
-                if self.field_label_input.read(cx).value().as_ref() != flabel.as_str() {
-                    self.field_label_input.update(cx, |input, cx| {
-                        input.set_value(flabel, window, cx);
-                    });
-                }
-                if let Some(field) = field_opt {
-                    let fmt_opt_num = |o: Option<f64>| -> String {
-                        o.map(|v| {
-                            if (v - v.round()).abs() < 1e-9 {
-                                format!("{}", v.round() as i64)
-                            } else {
-                                format!("{v}")
-                            }
-                        })
-                        .unwrap_or_default()
-                    };
-                    match &field.field_type {
-                        FlowType::Number {
-                            min,
-                            max,
-                            step,
-                            default,
-                            ..
-                        } => {
-                            let pairs = [
-                                (&self.field_num_min_input, fmt_opt_num(*min)),
-                                (&self.field_num_max_input, fmt_opt_num(*max)),
-                                (&self.field_num_step_input, fmt_opt_num(*step)),
-                                (&self.field_num_default_input, fmt_opt_num(*default)),
-                            ];
-                            for (inp, txt) in pairs {
-                                if inp.read(cx).value().as_ref() != txt.as_str() {
-                                    inp.update(cx, |s, cx| s.set_value(txt, window, cx));
-                                }
-                            }
-                        }
-                        FlowType::Enum { options, .. } => {
-                            let joined = options
-                                .iter()
-                                .map(|v| match v {
-                                    Value::String(s) => s.clone(),
-                                    other => other.to_string(),
-                                })
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            if self.field_options_input.read(cx).value().as_ref() != joined.as_str()
-                            {
-                                self.field_options_input
-                                    .update(cx, |s, cx| s.set_value(joined, window, cx));
-                            }
-                        }
-                        FlowType::Set { options, .. } => {
-                            let joined = options.join(", ");
-                            if self.field_options_input.read(cx).value().as_ref() != joined.as_str()
-                            {
-                                self.field_options_input
-                                    .update(cx, |s, cx| s.set_value(joined, window, cx));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                self.suppress_editor_sync = false;
+                self.load_field_authoring_inputs(&id, window, cx);
             }
         }
+    }
+
+    fn load_field_authoring_inputs(
+        &mut self,
+        node_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(node) = self.flow.find_node(node_id).cloned() else {
+            return;
+        };
+        if !node.is_field_node() {
+            return;
+        }
+        let val_str = node
+            .effective_value()
+            .map(|v| match v {
+                Value::String(s) => s,
+                other => other.to_string(),
+            })
+            .unwrap_or_default();
+        let field_opt = node.field();
+        let (fname, flabel) = field_opt
+            .as_ref()
+            .map(|f| (f.name.clone(), f.label.clone().unwrap_or_default()))
+            .unwrap_or_default();
+        self.editing_value_node = Some(node_id.to_owned());
+        self.field_name_error = None;
+        self.suppress_editor_sync = true;
+        if self.value_input.read(cx).value().as_ref() != val_str.as_str() {
+            self.value_input.update(cx, |input, cx| {
+                input.set_value(val_str, window, cx);
+            });
+        }
+        if self.field_name_input.read(cx).value().as_ref() != fname.as_str() {
+            self.field_name_input.update(cx, |input, cx| {
+                input.set_value(fname, window, cx);
+            });
+        }
+        if self.field_label_input.read(cx).value().as_ref() != flabel.as_str() {
+            self.field_label_input.update(cx, |input, cx| {
+                input.set_value(flabel, window, cx);
+            });
+        }
+        if let Some(field) = field_opt {
+            let fmt_opt_num = |o: Option<f64>| -> String {
+                o.map(|v| {
+                    if (v - v.round()).abs() < 1e-9 {
+                        format!("{}", v.round() as i64)
+                    } else {
+                        format!("{v}")
+                    }
+                })
+                .unwrap_or_default()
+            };
+            match &field.field_type {
+                FlowType::Number {
+                    min,
+                    max,
+                    step,
+                    default,
+                    ..
+                } => {
+                    let pairs = [
+                        (&self.field_num_min_input, fmt_opt_num(*min)),
+                        (&self.field_num_max_input, fmt_opt_num(*max)),
+                        (&self.field_num_step_input, fmt_opt_num(*step)),
+                        (&self.field_num_default_input, fmt_opt_num(*default)),
+                    ];
+                    for (inp, txt) in pairs {
+                        if inp.read(cx).value().as_ref() != txt.as_str() {
+                            inp.update(cx, |s, cx| s.set_value(txt, window, cx));
+                        }
+                    }
+                }
+                FlowType::Enum { options, .. } => {
+                    let joined = options
+                        .iter()
+                        .map(|v| match v {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if self.field_options_input.read(cx).value().as_ref() != joined.as_str() {
+                        self.field_options_input
+                            .update(cx, |s, cx| s.set_value(joined, window, cx));
+                    }
+                }
+                FlowType::Set { options, .. } => {
+                    let joined = options.join(", ");
+                    if self.field_options_input.read(cx).value().as_ref() != joined.as_str() {
+                        self.field_options_input
+                            .update(cx, |s, cx| s.set_value(joined, window, cx));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.suppress_editor_sync = false;
+    }
+
+    fn focus_field_in_inspector(
+        &mut self,
+        node_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_canvas_node = self
+            .projection
+            .member_to_section
+            .get(node_id)
+            .map(|(sec_id, _)| sec_id.clone())
+            .unwrap_or_else(|| node_id.to_owned());
+        self.canvas.update(cx, |c, cx| {
+            c.graph
+                .selection
+                .select_only_node(NodeId::new(target_canvas_node));
+            cx.notify();
+        });
+        self.active_tab = RightTab::Inspector;
+        self.sync_inspector_from_selection(window, cx);
+        self.load_field_authoring_inputs(node_id, window, cx);
+        cx.notify();
     }
 
     /// Update a field's canvas working value, reproject the graph, and trigger debounced Auto-run if enabled.
@@ -1699,6 +1732,25 @@ impl FlowStudioView {
                                     }))
                                     .child("Set Default"),
                             )
+                    }))
+                    .children((id_prefix != "insp" && id_prefix != "sec-insp").then(|| {
+                        let nid_cfg = node_id.to_owned();
+                        div()
+                            .id(SharedString::from(format!("{id_prefix}-cfg-{node_id}")))
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .bg(rgba(BG_SURFACE))
+                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                            .border_1()
+                            .border_color(rgba(BORDER_CONTROL))
+                            .text_xs()
+                            .text_color(rgba(TEXT_SECONDARY))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.focus_field_in_inspector(&nid_cfg, window, cx);
+                            }))
+                            .child("Edit")
                     }))
                     .child(
                         div()
@@ -2861,6 +2913,542 @@ impl FlowStudioView {
             )
     }
 
+    fn render_field_authoring_card(
+        &self,
+        node_id: &str,
+        field: &FlowField,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let sel_id = node_id.to_owned();
+        let kinds = [
+            ("number", "Number"),
+            ("boolean", "Bool"),
+            ("string", "String"),
+            ("block", "Block"),
+            ("palette", "Palette"),
+            ("enum", "Enum"),
+            ("set", "Set"),
+            ("vec3", "Vec3"),
+            ("file", "File"),
+        ];
+        let cur_kind = field.field_type.display_name();
+        let kind_pills: Vec<_> = kinds
+            .into_iter()
+            .map(|(k, lbl)| {
+                let nid_k = sel_id.clone();
+                let active = cur_kind == k
+                    || (k == "number" && cur_kind == "int")
+                    || (k == "boolean" && cur_kind == "bool");
+                div()
+                    .id(SharedString::from(format!("fkind-{sel_id}-{k}")))
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .border_1()
+                    .bg(if active {
+                        rgba(BG_SURFACE_ACTIVE)
+                    } else {
+                        rgba(BG_SURFACE)
+                    })
+                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                    .border_color(if active {
+                        rgba(BORDER_ACTIVE)
+                    } else {
+                        rgba(BORDER_CONTROL)
+                    })
+                    .text_xs()
+                    .text_color(if active {
+                        rgba(TEXT_PRIMARY)
+                    } else {
+                        rgba(TEXT_SECONDARY)
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(n) = this.flow.find_node_mut(&nid_k)
+                            && let Some(mut f) = n.field()
+                        {
+                            f.field_type = match k {
+                                "number" => FlowType::Number {
+                                    min: Some(0.0),
+                                    max: Some(64.0),
+                                    step: Some(1.0),
+                                    integer: Some(true),
+                                    default: Some(16.0),
+                                    widget: Some("slider".to_owned()),
+                                },
+                                "boolean" => FlowType::Boolean {
+                                    default: Some(false),
+                                },
+                                "string" => FlowType::String {
+                                    default: Some(String::new()),
+                                    multiline: None,
+                                    required: None,
+                                },
+                                "block" => FlowType::Block {
+                                    default: Some("minecraft:stone_bricks".to_owned()),
+                                    tag: None,
+                                    block_kind: None,
+                                },
+                                "palette" => FlowType::Palette {
+                                    default: Some(serde_json::json!({
+                                        "preset": "solid",
+                                        "include": [],
+                                        "exclude": [],
+                                        "replace": {}
+                                    })),
+                                    presets: None,
+                                },
+                                "enum" => FlowType::Enum {
+                                    options: vec![
+                                        Value::String("a".into()),
+                                        Value::String("b".into()),
+                                    ],
+                                    labels: None,
+                                    default: Some(Value::String("a".into())),
+                                },
+                                "set" => FlowType::Set {
+                                    options: vec!["a".into(), "b".into()],
+                                    labels: None,
+                                    default: Some(vec![]),
+                                },
+                                "vec3" => FlowType::Vec3 {
+                                    default: Some([0.0, 0.0, 0.0]),
+                                },
+                                _ => FlowType::File {
+                                    accept: None,
+                                    max_bytes: None,
+                                    default: None,
+                                },
+                            };
+                            n.set_field(&f);
+                            n.reset_to_default();
+                            this.mark_dirty();
+                            this.reproject_canvas(false, cx);
+                            this.load_field_authoring_inputs(&nid_k, window, cx);
+                            cx.notify();
+                        }
+                    }))
+                    .child(lbl)
+            })
+            .collect();
+
+        let req_on = field.required.unwrap_or(false);
+        let adv_on = field.advanced.unwrap_or(false);
+        let nid_req = sel_id.clone();
+        let nid_adv = sel_id.clone();
+
+        div()
+            .p_2()
+            .rounded(px(6.0))
+            .bg(rgba(BG_INSET))
+            .border_1()
+            .border_color(rgba(BORDER_SUBTLE))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgba(TEXT_MUTED))
+                    .child("RANGE & FIELD SETTINGS"),
+            )
+            .children(match &field.field_type {
+                FlowType::Number {
+                    integer, widget, ..
+                } => {
+                    let is_int = integer.unwrap_or(false);
+                    let is_slider = widget.as_deref() != Some("input");
+                    let nid_int = sel_id.clone();
+                    let nid_wid = sel_id.clone();
+                    Some(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgba(TEXT_MUTED))
+                                                    .child("Min"),
+                                            )
+                                            .child(Input::new(&self.field_num_min_input)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgba(TEXT_MUTED))
+                                                    .child("Max"),
+                                            )
+                                            .child(Input::new(&self.field_num_max_input)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgba(TEXT_MUTED))
+                                                    .child("Step"),
+                                            )
+                                            .child(Input::new(&self.field_num_step_input)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgba(TEXT_MUTED))
+                                                    .child("Default"),
+                                            )
+                                            .child(Input::new(&self.field_num_default_input)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "field-num-int-{sel_id}"
+                                            )))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .border_1()
+                                            .bg(if is_int {
+                                                rgba(BG_SURFACE_ACTIVE)
+                                            } else {
+                                                rgba(BG_SURFACE)
+                                            })
+                                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                            .border_color(if is_int {
+                                                rgba(BORDER_ACTIVE)
+                                            } else {
+                                                rgba(BORDER_CONTROL)
+                                            })
+                                            .text_xs()
+                                            .text_color(if is_int {
+                                                rgba(TEXT_PRIMARY)
+                                            } else {
+                                                rgba(TEXT_SECONDARY)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(n) = this.flow.find_node_mut(&nid_int)
+                                                    && let Some(mut f) = n.field()
+                                                    && let FlowType::Number { integer, .. } =
+                                                        &mut f.field_type
+                                                {
+                                                    *integer = Some(!is_int);
+                                                    n.set_field(&f);
+                                                    this.mark_dirty();
+                                                    this.reproject_canvas(false, cx);
+                                                }
+                                            }))
+                                            .child(if is_int {
+                                                "Mode: Integer"
+                                            } else {
+                                                "Mode: Float"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "field-num-wid-{sel_id}"
+                                            )))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .border_1()
+                                            .bg(if is_slider {
+                                                rgba(BG_SURFACE_ACTIVE)
+                                            } else {
+                                                rgba(BG_SURFACE)
+                                            })
+                                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                            .border_color(if is_slider {
+                                                rgba(BORDER_ACTIVE)
+                                            } else {
+                                                rgba(BORDER_CONTROL)
+                                            })
+                                            .text_xs()
+                                            .text_color(if is_slider {
+                                                rgba(TEXT_PRIMARY)
+                                            } else {
+                                                rgba(TEXT_SECONDARY)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(n) = this.flow.find_node_mut(&nid_wid)
+                                                    && let Some(mut f) = n.field()
+                                                    && let FlowType::Number { widget, .. } =
+                                                        &mut f.field_type
+                                                {
+                                                    *widget = Some(
+                                                        if is_slider { "input" } else { "slider" }
+                                                            .to_owned(),
+                                                    );
+                                                    n.set_field(&f);
+                                                    this.mark_dirty();
+                                                    this.reproject_canvas(false, cx);
+                                                }
+                                            }))
+                                            .child(if is_slider {
+                                                "Widget: Slider"
+                                            } else {
+                                                "Widget: Input"
+                                            }),
+                                    ),
+                            )
+                            .into_any_element(),
+                    )
+                }
+                FlowType::Enum { .. } | FlowType::Set { .. } => Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(TEXT_MUTED))
+                                .child("Options (comma-separated):"),
+                        )
+                        .child(Input::new(&self.field_options_input))
+                        .into_any_element(),
+                ),
+                FlowType::String { multiline, .. } => {
+                    let is_multi = multiline.unwrap_or(false);
+                    let nid_ml = sel_id.clone();
+                    Some(
+                        div()
+                            .id(SharedString::from(format!("field-str-ml-{sel_id}")))
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .border_1()
+                            .bg(if is_multi {
+                                rgba(BG_SURFACE_ACTIVE)
+                            } else {
+                                rgba(BG_SURFACE)
+                            })
+                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                            .border_color(if is_multi {
+                                rgba(BORDER_ACTIVE)
+                            } else {
+                                rgba(BORDER_CONTROL)
+                            })
+                            .text_xs()
+                            .text_color(if is_multi {
+                                rgba(TEXT_PRIMARY)
+                            } else {
+                                rgba(TEXT_SECONDARY)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(n) = this.flow.find_node_mut(&nid_ml)
+                                    && let Some(mut f) = n.field()
+                                    && let FlowType::String { multiline, .. } = &mut f.field_type
+                                {
+                                    *multiline = Some(!is_multi);
+                                    n.set_field(&f);
+                                    this.mark_dirty();
+                                    this.reproject_canvas(false, cx);
+                                }
+                            }))
+                            .child(if is_multi {
+                                "Multiline: ON"
+                            } else {
+                                "Multiline: OFF"
+                            })
+                            .into_any_element(),
+                    )
+                }
+                _ => None,
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(TEXT_MUTED))
+                            .child("Contract Key (name):"),
+                    )
+                    .child(Input::new(&self.field_name_input))
+                    .children(self.field_name_error.as_ref().map(|e| {
+                        div()
+                            .text_xs()
+                            .text_color(rgba(SEMANTIC_ERR))
+                            .child(e.clone())
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_xs().text_color(rgba(TEXT_MUTED)).child("Label:"))
+                    .child(Input::new(&self.field_label_input)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(TEXT_MUTED))
+                            .child("Type Kind:"),
+                    )
+                    .child(div().flex().flex_wrap().gap_1().children(kind_pills)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("field-req-{sel_id}")))
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .border_1()
+                            .bg(if req_on {
+                                rgba(BG_SURFACE_ACTIVE)
+                            } else {
+                                rgba(BG_SURFACE)
+                            })
+                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                            .border_color(if req_on {
+                                rgba(BORDER_ACTIVE)
+                            } else {
+                                rgba(BORDER_CONTROL)
+                            })
+                            .text_xs()
+                            .text_color(if req_on {
+                                rgba(TEXT_PRIMARY)
+                            } else {
+                                rgba(TEXT_SECONDARY)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(n) = this.flow.find_node_mut(&nid_req)
+                                    && let Some(mut f) = n.field()
+                                {
+                                    f.required = if req_on { None } else { Some(true) };
+                                    n.set_field(&f);
+                                    this.mark_dirty();
+                                    cx.notify();
+                                }
+                            }))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .children(req_on.then(|| {
+                                div()
+                                    .w(px(5.5))
+                                    .h(px(5.5))
+                                    .rounded_full()
+                                    .bg(rgba(SEMANTIC_OK))
+                            }))
+                            .child("Required"),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("field-adv-{sel_id}")))
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .border_1()
+                            .bg(if adv_on {
+                                rgba(BG_SURFACE_ACTIVE)
+                            } else {
+                                rgba(BG_SURFACE)
+                            })
+                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                            .border_color(if adv_on {
+                                rgba(BORDER_ACTIVE)
+                            } else {
+                                rgba(BORDER_CONTROL)
+                            })
+                            .text_xs()
+                            .text_color(if adv_on {
+                                rgba(TEXT_PRIMARY)
+                            } else {
+                                rgba(TEXT_SECONDARY)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(n) = this.flow.find_node_mut(&nid_adv)
+                                    && let Some(mut f) = n.field()
+                                {
+                                    f.advanced = if adv_on { None } else { Some(true) };
+                                    n.set_field(&f);
+                                    this.mark_dirty();
+                                    cx.notify();
+                                }
+                            }))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .children(adv_on.then(|| {
+                                div()
+                                    .w(px(5.5))
+                                    .h(px(5.5))
+                                    .rounded_full()
+                                    .bg(rgba(SEMANTIC_OK))
+                            }))
+                            .child("Advanced"),
+                    ),
+            )
+            .children(field.when.as_ref().map(|w| {
+                div()
+                    .text_xs()
+                    .text_color(rgba(SEMANTIC_WARN))
+                    .child(format!(
+                        "Condition: when {} {}{}",
+                        w.field,
+                        w.is.as_ref().map(|v| format!("== {v}")).unwrap_or_default(),
+                        w.not.as_ref().map(|v| format!("!= {v}")).unwrap_or_default()
+                    ))
+            }))
+            .into_any_element()
+    }
+
     fn render_inspector_tab(&self, cx: &Context<Self>) -> gpui::AnyElement {
         let selected: Vec<NodeId> = self
             .canvas
@@ -2979,6 +3567,9 @@ impl FlowStudioView {
                             if !is_field_visible(&field, &eff_vals) {
                                 return None;
                             }
+                            let is_editing_member =
+                                self.editing_value_node.as_deref() == Some(node.id.as_str());
+                            let nid_edit = node.id.clone();
                             Some(
                                 div()
                                     .flex()
@@ -2996,63 +3587,127 @@ impl FlowStudioView {
                                     .child(
                                         div()
                                             .flex()
-                                            .justify_end()
+                                            .items_center()
+                                            .justify_between()
                                             .gap_1()
                                             .child(
                                                 div()
                                                     .id(SharedString::from(format!(
-                                                        "secm-up-{}-{idx}",
+                                                        "secm-edit-{}-{idx}",
                                                         sec.id
                                                     )))
-                                                    .px_1p5()
+                                                    .px_2()
+                                                    .py_0p5()
                                                     .rounded(px(3.0))
                                                     .cursor_pointer()
-                                                    .bg(rgba(BG_SURFACE))
+                                                    .bg(if is_editing_member {
+                                                        rgba(BG_SURFACE_ACTIVE)
+                                                    } else {
+                                                        rgba(BG_SURFACE)
+                                                    })
                                                     .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
                                                     .border_1()
-                                                    .border_color(rgba(BORDER_CONTROL))
+                                                    .border_color(if is_editing_member {
+                                                        rgba(BORDER_ACTIVE)
+                                                    } else {
+                                                        rgba(BORDER_CONTROL)
+                                                    })
                                                     .text_xs()
-                                                    .text_color(rgba(TEXT_SECONDARY))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if reorder_section_member(
-                                                            &mut this.flow,
-                                                            &sid_up,
-                                                            idx,
-                                                            -1,
-                                                        ) {
-                                                            this.reproject_canvas(false, cx);
+                                                    .text_color(if is_editing_member {
+                                                        rgba(TEXT_PRIMARY)
+                                                    } else {
+                                                        rgba(TEXT_SECONDARY)
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        if this.editing_value_node.as_deref()
+                                                            == Some(nid_edit.as_str())
+                                                        {
+                                                            this.editing_value_node = None;
+                                                        } else {
+                                                            this.load_field_authoring_inputs(
+                                                                &nid_edit, window, cx,
+                                                            );
                                                         }
+                                                        cx.notify();
                                                     }))
-                                                    .child("↑"),
+                                                    .child(if is_editing_member {
+                                                        "Range & Settings ↓"
+                                                    } else {
+                                                        "Range & Settings ›"
+                                                    }),
                                             )
                                             .child(
                                                 div()
-                                                    .id(SharedString::from(format!(
-                                                        "secm-dn-{}-{idx}",
-                                                        sec.id
-                                                    )))
-                                                    .px_1p5()
-                                                    .rounded(px(3.0))
-                                                    .cursor_pointer()
-                                                    .bg(rgba(BG_SURFACE))
-                                                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
-                                                    .border_1()
-                                                    .border_color(rgba(BORDER_CONTROL))
-                                                    .text_xs()
-                                                    .text_color(rgba(TEXT_SECONDARY))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if reorder_section_member(
-                                                            &mut this.flow,
-                                                            &sid_dn,
-                                                            idx,
-                                                            1,
-                                                        ) {
-                                                            this.reproject_canvas(false, cx);
-                                                        }
-                                                    }))
-                                                    .child("↓"),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "secm-up-{}-{idx}",
+                                                                sec.id
+                                                            )))
+                                                            .px_1p5()
+                                                            .rounded(px(3.0))
+                                                            .cursor_pointer()
+                                                            .bg(rgba(BG_SURFACE))
+                                                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                                            .border_1()
+                                                            .border_color(rgba(BORDER_CONTROL))
+                                                            .text_xs()
+                                                            .text_color(rgba(TEXT_SECONDARY))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if reorder_section_member(
+                                                                        &mut this.flow,
+                                                                        &sid_up,
+                                                                        idx,
+                                                                        -1,
+                                                                    ) {
+                                                                        this.reproject_canvas(
+                                                                            false, cx,
+                                                                        );
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child("↑"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "secm-dn-{}-{idx}",
+                                                                sec.id
+                                                            )))
+                                                            .px_1p5()
+                                                            .rounded(px(3.0))
+                                                            .cursor_pointer()
+                                                            .bg(rgba(BG_SURFACE))
+                                                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                                            .border_1()
+                                                            .border_color(rgba(BORDER_CONTROL))
+                                                            .text_xs()
+                                                            .text_color(rgba(TEXT_SECONDARY))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if reorder_section_member(
+                                                                        &mut this.flow,
+                                                                        &sid_dn,
+                                                                        idx,
+                                                                        1,
+                                                                    ) {
+                                                                        this.reproject_canvas(
+                                                                            false, cx,
+                                                                        );
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child("↓"),
+                                                    ),
                                             ),
-                                    ),
+                                    )
+                                    .children(is_editing_member.then(|| {
+                                        self.render_field_authoring_card(&node.id, &field, cx)
+                                    })),
                             )
                         } else {
                             Some(
@@ -3071,12 +3726,13 @@ impl FlowStudioView {
                     .collect();
 
                 return div()
+                    .id("sec-inspector-scroll")
                     .flex_1()
                     .p_3()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .overflow_hidden()
+                    .overflow_y_scroll()
                     .child(
                         div()
                             .flex()
@@ -3194,11 +3850,9 @@ impl FlowStudioView {
                     )
                     .child(
                         div()
-                            .flex_1()
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .overflow_hidden()
                             .children(member_widgets),
                     )
                     .into_any_element();
@@ -3866,113 +4520,6 @@ impl FlowStudioView {
         } else if node.is_field_node()
             && let Some(field) = node.field()
         {
-            let kinds = [
-                ("number", "Number"),
-                ("boolean", "Bool"),
-                ("string", "String"),
-                ("block", "Block"),
-                ("palette", "Palette"),
-                ("enum", "Enum"),
-                ("set", "Set"),
-                ("vec3", "Vec3"),
-                ("file", "File"),
-            ];
-            let cur_kind = field.field_type.display_name();
-            let kind_pills: Vec<_> = kinds
-                .into_iter()
-                .map(|(k, lbl)| {
-                    let nid_k = sel_id.clone();
-                    let active = cur_kind == k || (k == "number" && cur_kind == "int") || (k == "boolean" && cur_kind == "bool");
-                    div()
-                        .id(SharedString::from(format!("fkind-{k}")))
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(px(4.0))
-                        .cursor_pointer()
-                        .border_1()
-                        .bg(if active {
-                            rgba(BG_SURFACE_ACTIVE)
-                        } else {
-                            rgba(BG_SURFACE)
-                        })
-                        .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
-                        .border_color(if active {
-                            rgba(BORDER_ACTIVE)
-                        } else {
-                            rgba(BORDER_CONTROL)
-                        })
-                        .text_xs()
-                        .text_color(if active {
-                            rgba(TEXT_PRIMARY)
-                        } else {
-                            rgba(TEXT_SECONDARY)
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(n) = this.flow.find_node_mut(&nid_k)
-                                && let Some(mut f) = n.field()
-                            {
-                                f.field_type = match k {
-                                    "number" => FlowType::Number {
-                                        min: Some(0.0),
-                                        max: Some(64.0),
-                                        step: Some(1.0),
-                                        integer: Some(true),
-                                        default: Some(16.0),
-                                        widget: Some("slider".to_owned()),
-                                    },
-                                    "boolean" => FlowType::Boolean { default: Some(false) },
-                                    "string" => FlowType::String {
-                                        default: Some(String::new()),
-                                        multiline: None,
-                                        required: None,
-                                    },
-                                    "block" => FlowType::Block {
-                                        default: Some("minecraft:stone_bricks".to_owned()),
-                                        tag: None,
-                                        block_kind: None,
-                                    },
-                                    "palette" => FlowType::Palette {
-                                        default: Some(serde_json::json!({
-                                            "preset": "solid",
-                                            "include": [],
-                                            "exclude": [],
-                                            "replace": {}
-                                        })),
-                                        presets: None,
-                                    },
-                                    "enum" => FlowType::Enum {
-                                        options: vec![Value::String("a".into()), Value::String("b".into())],
-                                        labels: None,
-                                        default: Some(Value::String("a".into())),
-                                    },
-                                    "set" => FlowType::Set {
-                                        options: vec!["a".into(), "b".into()],
-                                        labels: None,
-                                        default: Some(vec![]),
-                                    },
-                                    "vec3" => FlowType::Vec3 { default: Some([0.0, 0.0, 0.0]) },
-                                    _ => FlowType::File {
-                                        accept: None,
-                                        max_bytes: None,
-                                        default: None,
-                                    },
-                                };
-                                n.set_field(&f);
-                                n.reset_to_default();
-                                this.reproject_canvas(false, cx);
-                                this.sync_inspector_from_selection(window, cx);
-                                cx.notify();
-                            }
-                        }))
-                        .child(lbl)
-                })
-                .collect();
-
-            let req_on = field.required.unwrap_or(false);
-            let adv_on = field.advanced.unwrap_or(false);
-            let nid_req = sel_id.clone();
-            let nid_adv = sel_id.clone();
-
             panel = panel
                 .child(self.render_typed_field_widget(
                     &node.id,
@@ -3983,316 +4530,7 @@ impl FlowStudioView {
                     "insp",
                     cx,
                 ))
-                .child(
-                    div()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(rgba(BORDER_SUBTLE))
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgba(TEXT_MUTED))
-                                .child("FIELD AUTHORING (FORMAT 3)"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(div().text_xs().text_color(rgba(TEXT_MUTED)).child("Contract Key (name):"))
-                                .child(Input::new(&self.field_name_input))
-                                .children(self.field_name_error.as_ref().map(|e| {
-                                    div().text_xs().text_color(rgba(SEMANTIC_ERR)).child(e.clone())
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(div().text_xs().text_color(rgba(TEXT_MUTED)).child("Label:"))
-                                .child(Input::new(&self.field_label_input)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(div().text_xs().text_color(rgba(TEXT_MUTED)).child("Type Kind:"))
-                                .child(div().flex().flex_wrap().gap_1().children(kind_pills)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .id("field-toggle-req")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded(px(4.0))
-                                        .cursor_pointer()
-                                        .border_1()
-                                        .bg(if req_on { rgba(BG_SURFACE_ACTIVE) } else { rgba(BG_SURFACE) })
-                                        .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
-                                        .border_color(if req_on { rgba(BORDER_ACTIVE) } else { rgba(BORDER_CONTROL) })
-                                        .text_xs()
-                                        .text_color(if req_on { rgba(TEXT_PRIMARY) } else { rgba(TEXT_SECONDARY) })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(n) = this.flow.find_node_mut(&nid_req)
-                                                && let Some(mut f) = n.field()
-                                            {
-                                                f.required = if req_on { None } else { Some(true) };
-                                                n.set_field(&f);
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .children(req_on.then(|| {
-                                            div()
-                                                .w(px(5.5))
-                                                .h(px(5.5))
-                                                .rounded_full()
-                                                .bg(rgba(SEMANTIC_OK))
-                                        }))
-                                        .child("Required"),
-                                )
-                                .child(
-                                    div()
-                                        .id("field-toggle-adv")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded(px(4.0))
-                                        .cursor_pointer()
-                                        .border_1()
-                                        .bg(if adv_on { rgba(BG_SURFACE_ACTIVE) } else { rgba(BG_SURFACE) })
-                                        .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
-                                        .border_color(if adv_on { rgba(BORDER_ACTIVE) } else { rgba(BORDER_CONTROL) })
-                                        .text_xs()
-                                        .text_color(if adv_on { rgba(TEXT_PRIMARY) } else { rgba(TEXT_SECONDARY) })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(n) = this.flow.find_node_mut(&nid_adv)
-                                                && let Some(mut f) = n.field()
-                                            {
-                                                f.advanced = if adv_on { None } else { Some(true) };
-                                                n.set_field(&f);
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .children(adv_on.then(|| {
-                                            div()
-                                                .w(px(5.5))
-                                                .h(px(5.5))
-                                                .rounded_full()
-                                                .bg(rgba(SEMANTIC_OK))
-                                        }))
-                                        .child("Advanced"),
-                                ),
-                        )
-                        .children(match &field.field_type {
-                            FlowType::Number {
-                                integer, widget, ..
-                            } => {
-                                let is_int = integer.unwrap_or(false);
-                                let is_slider = widget.as_deref() != Some("input");
-                                let nid_int = sel_id.clone();
-                                let nid_wid = sel_id.clone();
-                                Some(
-                                    div()
-                                        .p_2()
-                                        .rounded(px(6.0))
-                                        .bg(rgba(BG_INSET))
-                                        .border_1()
-                                        .border_color(rgba(BORDER_SUBTLE))
-                                        .flex()
-                                        .flex_col()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(rgba(TEXT_SECONDARY))
-                                                .child("Number Constraints"),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap_0p5()
-                                                        .child(div().text_xs().text_color(rgba(TEXT_MUTED)).child("Min"))
-                                                        .child(Input::new(&self.field_num_min_input)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap_0p5()
-                                                        .child(div().text_xs().text_color(rgba(TEXT_MUTED)).child("Max"))
-                                                        .child(Input::new(&self.field_num_max_input)),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap_0p5()
-                                                        .child(div().text_xs().text_color(rgba(TEXT_MUTED)).child("Step"))
-                                                        .child(Input::new(&self.field_num_step_input)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap_0p5()
-                                                        .child(div().text_xs().text_color(rgba(TEXT_MUTED)).child("Default"))
-                                                        .child(Input::new(&self.field_num_default_input)),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .id("field-num-toggle-int")
-                                                        .px_2()
-                                                        .py_0p5()
-                                                        .rounded(px(4.0))
-                                                        .cursor_pointer()
-                                                        .border_1()
-                                                        .bg(if is_int { rgba(BG_SURFACE_ACTIVE) } else { rgba(BG_SURFACE) })
-                                                        .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
-                                                        .border_color(if is_int { rgba(BORDER_ACTIVE) } else { rgba(BORDER_CONTROL) })
-                                                        .text_xs()
-                                                        .text_color(if is_int { rgba(TEXT_PRIMARY) } else { rgba(TEXT_SECONDARY) })
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            if let Some(n) = this.flow.find_node_mut(&nid_int)
-                                                                && let Some(mut f) = n.field()
-                                                                && let FlowType::Number { integer, .. } = &mut f.field_type
-                                                            {
-                                                                *integer = Some(!is_int);
-                                                                n.set_field(&f);
-                                                                this.mark_dirty();
-                                                                this.reproject_canvas(false, cx);
-                                                            }
-                                                        }))
-                                                        .child(if is_int { "Mode: Integer" } else { "Mode: Float" }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id("field-num-toggle-widget")
-                                                        .px_2()
-                                                        .py_0p5()
-                                                        .rounded(px(4.0))
-                                                        .cursor_pointer()
-                                                        .border_1()
-                                                        .bg(if is_slider { rgba(BG_SURFACE_ACTIVE) } else { rgba(BG_SURFACE) })
-                                                        .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
-                                                        .border_color(if is_slider { rgba(BORDER_ACTIVE) } else { rgba(BORDER_CONTROL) })
-                                                        .text_xs()
-                                                        .text_color(if is_slider { rgba(TEXT_PRIMARY) } else { rgba(TEXT_SECONDARY) })
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            if let Some(n) = this.flow.find_node_mut(&nid_wid)
-                                                                && let Some(mut f) = n.field()
-                                                                && let FlowType::Number { widget, .. } = &mut f.field_type
-                                                            {
-                                                                *widget = Some(if is_slider { "input" } else { "slider" }.to_owned());
-                                                                n.set_field(&f);
-                                                                this.mark_dirty();
-                                                                this.reproject_canvas(false, cx);
-                                                            }
-                                                        }))
-                                                        .child(if is_slider { "Widget: Slider" } else { "Widget: Input" }),
-                                                ),
-                                        )
-                                        .into_any_element(),
-                                )
-                            }
-                            FlowType::Enum { .. } | FlowType::Set { .. } => Some(
-                                div()
-                                    .p_2()
-                                    .rounded(px(6.0))
-                                    .bg(rgba(BG_INSET))
-                                    .border_1()
-                                    .border_color(rgba(BORDER_SUBTLE))
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgba(TEXT_MUTED))
-                                            .child("Options (comma-separated):"),
-                                    )
-                                    .child(Input::new(&self.field_options_input))
-                                    .into_any_element(),
-                            ),
-                            FlowType::String { multiline, .. } => {
-                                let is_multi = multiline.unwrap_or(false);
-                                let nid_ml = sel_id.clone();
-                                Some(
-                                    div()
-                                        .id("field-str-toggle-multi")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded(px(4.0))
-                                        .cursor_pointer()
-                                        .border_1()
-                                        .bg(if is_multi { rgba(BG_SURFACE_ACTIVE) } else { rgba(BG_SURFACE) })
-                                        .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
-                                        .border_color(if is_multi { rgba(BORDER_ACTIVE) } else { rgba(BORDER_CONTROL) })
-                                        .text_xs()
-                                        .text_color(if is_multi { rgba(TEXT_PRIMARY) } else { rgba(TEXT_SECONDARY) })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(n) = this.flow.find_node_mut(&nid_ml)
-                                                && let Some(mut f) = n.field()
-                                                && let FlowType::String { multiline, .. } = &mut f.field_type
-                                            {
-                                                *multiline = Some(!is_multi);
-                                                n.set_field(&f);
-                                                this.mark_dirty();
-                                                this.reproject_canvas(false, cx);
-                                            }
-                                        }))
-                                        .child(if is_multi { "Multiline: ON" } else { "Multiline: OFF" })
-                                        .into_any_element(),
-                                )
-                            }
-                            _ => None,
-                        })
-                        .children(field.when.as_ref().map(|w| {
-                            div()
-                                .text_xs()
-                                .text_color(rgba(SEMANTIC_WARN))
-                                .child(format!(
-                                    "Condition: when {} {}{}",
-                                    w.field,
-                                    w.is.as_ref().map(|v| format!("== {v}")).unwrap_or_default(),
-                                    w.not.as_ref().map(|v| format!("!= {v}")).unwrap_or_default()
-                                ))
-                        })),
-                );
+                .child(self.render_field_authoring_card(&node.id, &field, cx));
         } else if matches!(node.node_type.as_str(), "bundle" | "unbundle") {
             let fields: Vec<String> = node
                 .data
