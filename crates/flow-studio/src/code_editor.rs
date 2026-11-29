@@ -2982,19 +2982,293 @@ pub fn compute_code_actions(
 // 4d. Pure-Rust Auto-Formatter & `Cmd+/` Comment Toggle
 // ============================================================================
 
-/// Pure-Rust indentation & whitespace formatter for TypeScript / Psychoscript node scripts.
+/// Split `inner` on top-level commas, respecting quotes and nested `()`, `[]`, `{}`.
+fn split_top_level_commas(inner: &str) -> Vec<String> {
+    let bytes = inner.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => quote = Some(b),
+            b'{' | b'[' | b'(' => depth += 1,
+            b'}' | b']' | b')' => depth -= 1,
+            b',' if depth == 0 => {
+                let item = inner[start..i].trim();
+                if !item.is_empty() {
+                    parts.push(item.to_owned());
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail.to_owned());
+    }
+    parts
+}
+
+/// Find a single-line `{ ... }` object literal or `[ ... ]` array literal that should be
+/// broken across multiple lines (Prettier-style) and return expanded lines.
+fn expand_line_literals(line: &str, max_width: usize) -> Vec<String> {
+    let trimmed = line.trim();
+    // Never touch comment lines
+    if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+        return vec![trimmed.to_owned()];
+    }
+
+    // Scan for candidate balanced `{ ... }` or `[ ... ]` literals outside strings & comments.
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            break;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+
+        if b == b'{' || b == b'[' {
+            // For `{`, verify it is an object literal (not a statement block like `if (x) { ... }`).
+            let is_object_literal = if b == b'{' {
+                let before = trimmed[..i].trim_end();
+                before.is_empty()
+                    || before.ends_with('(')
+                    || before.ends_with(',')
+                    || before.ends_with(':')
+                    || before.ends_with('=')
+                    || before.ends_with('[')
+                    || before.ends_with("return")
+                    || before.ends_with("=>")
+            } else {
+                true
+            };
+            if !is_object_literal {
+                i += 1;
+                continue;
+            }
+
+            // Find matching closing `}` or `]` on this same line.
+            let close_b = if b == b'{' { b'}' } else { b']' };
+            let mut depth = 1i32;
+            let mut j = i + 1;
+            let mut inner_quote: Option<u8> = None;
+            let mut close_idx = None;
+            while j < bytes.len() {
+                let c = bytes[j];
+                if let Some(q) = inner_quote {
+                    if c == b'\\' && j + 1 < bytes.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if c == q {
+                        inner_quote = None;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if c == b'/' && j + 1 < bytes.len() && bytes[j + 1] == b'/' {
+                    break;
+                }
+                if matches!(c, b'\'' | b'"' | b'`') {
+                    inner_quote = Some(c);
+                } else if c == b {
+                    depth += 1;
+                } else if c == close_b {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_idx = Some(j);
+                        break;
+                    }
+                }
+                j += 1;
+            }
+
+            if let Some(end_idx) = close_idx {
+                let inner = trimmed[i + 1..end_idx].trim();
+                let entries = split_top_level_commas(inner);
+                let has_nested_obj = inner.contains('{');
+                let should_expand = if b == b'{' {
+                    entries.len() >= 3
+                        || (entries.len() >= 2 && (trimmed.len() > max_width || has_nested_obj))
+                } else {
+                    entries.len() >= 4 && trimmed.len() > max_width
+                };
+
+                if should_expand {
+                    let prefix = trimmed[..=i].trim_end().to_owned();
+                    let suffix = trimmed[end_idx..].trim_start().to_owned();
+                    let mut out = vec![prefix];
+                    for entry in entries {
+                        let entry_with_comma = if entry.ends_with(',') {
+                            entry
+                        } else {
+                            format!("{entry},")
+                        };
+                        // Recursively expand any nested long object inside this entry
+                        out.extend(expand_line_literals(&entry_with_comma, max_width));
+                    }
+                    out.push(suffix);
+                    return out;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    vec![trimmed.to_owned()]
+}
+
+/// Pure-Rust indentation & structure formatter for TypeScript / Psychoscript node scripts.
 ///
-/// Preserves string literals, template literals, and comments verbatim while normalizing
+/// Preserves string literals, template literals, and comments verbatim while expanding
+/// multi-property dictionaries / long arrays across lines (Prettier-style), normalizing
 /// 2-space bracket indentation, trimming trailing spaces, and collapsing excess blank lines.
 pub fn format_flow_script(src: &str) -> String {
     let normalized = src.replace("\r\n", "\n").replace('\r', "\n");
+
+    // Pass 1: expand long single-line object/array literals while preserving template literals
+    // and block comments verbatim.
+    let mut expanded_lines: Vec<String> = Vec::new();
+    let mut pass1_block_comment = false;
+    let mut pass1_template = false;
+    for raw_line in normalized.split('\n') {
+        if pass1_template {
+            expanded_lines.push(raw_line.to_owned());
+            let mut escaped = false;
+            for b in raw_line.bytes() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if b == b'\\' {
+                    escaped = true;
+                } else if b == b'`' {
+                    pass1_template = false;
+                }
+            }
+            continue;
+        }
+        let trimmed = raw_line.trim();
+        if pass1_block_comment {
+            expanded_lines.push(raw_line.to_owned());
+            if trimmed.contains("*/") {
+                pass1_block_comment = false;
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            expanded_lines.push(String::new());
+            continue;
+        }
+        // Check if this line opens an unclosed template literal or block comment
+        let mut opens_unclosed_special = false;
+        let bytes = trimmed.as_bytes();
+        let mut idx = 0usize;
+        let mut q: Option<u8> = None;
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if let Some(qc) = q {
+                if b == b'\\' && idx + 1 < bytes.len() {
+                    idx += 2;
+                    continue;
+                }
+                if b == qc {
+                    q = None;
+                }
+                idx += 1;
+                continue;
+            }
+            if b == b'/' && idx + 1 < bytes.len() {
+                if bytes[idx + 1] == b'/' {
+                    break;
+                }
+                if bytes[idx + 1] == b'*' {
+                    if !trimmed[idx + 2..].contains("*/") {
+                        pass1_block_comment = true;
+                        opens_unclosed_special = true;
+                    }
+                    break;
+                }
+            }
+            if b == b'`' {
+                let mut k = idx + 1;
+                let mut closed = false;
+                while k < bytes.len() {
+                    if bytes[k] == b'\\' {
+                        k += 2;
+                        continue;
+                    }
+                    if bytes[k] == b'`' {
+                        closed = true;
+                        idx = k + 1;
+                        break;
+                    }
+                    k += 1;
+                }
+                if !closed {
+                    pass1_template = true;
+                    opens_unclosed_special = true;
+                    break;
+                }
+                continue;
+            }
+            if matches!(b, b'\'' | b'"') {
+                q = Some(b);
+            }
+            idx += 1;
+        }
+
+        if opens_unclosed_special {
+            expanded_lines.push(raw_line.to_owned());
+        } else {
+            expanded_lines.extend(expand_line_literals(trimmed, 76));
+        }
+    }
+
+    // Pass 2: compute clean 2-space Prettier-style bracket indentation (each line adds at most
+    // one indent level even when opening `(` and `{` together like `fn(a, {`) and collapse
+    // excess blank lines.
     let mut out_lines: Vec<String> = Vec::new();
+    let mut indent_stack: Vec<(u8, i32)> = Vec::new();
     let mut indent_level: i32 = 0;
     let mut in_block_comment = false;
     let mut in_template_str = false;
     let mut prev_blank = false;
 
-    for raw_line in normalized.split('\n') {
+    for raw_line in &expanded_lines {
         if in_template_str {
             out_lines.push(raw_line.trim_end().to_owned());
             let mut escaped = false;
@@ -3023,12 +3297,15 @@ pub fn format_flow_script(src: &str) -> String {
         }
         prev_blank = false;
 
-        // Count leading closing delimiters (`}`, `]`, `)`) to dedent this line first.
-        let mut leading_closes = 0i32;
+        // Pop leading closing delimiters (`}`, `]`, `)`) before computing this line's indent.
+        let mut leading_close_count = 0usize;
         if !in_block_comment {
-            for ch in trimmed.chars() {
-                if matches!(ch, '}' | ']' | ')') {
-                    leading_closes += 1;
+            for b in trimmed.bytes() {
+                if matches!(b, b'}' | b']' | b')') {
+                    leading_close_count += 1;
+                    if let Some((_, added)) = indent_stack.pop() {
+                        indent_level = (indent_level - added).max(0);
+                    }
                 } else {
                     break;
                 }
@@ -3036,7 +3313,7 @@ pub fn format_flow_script(src: &str) -> String {
         }
         let is_case_label = !in_block_comment
             && (trimmed.starts_with("case ") || trimmed.starts_with("default:"));
-        let line_indent = (indent_level - leading_closes - i32::from(is_case_label)).max(0);
+        let line_indent = (indent_level - i32::from(is_case_label)).max(0);
 
         let prefix = "  ".repeat(line_indent as usize);
         if in_block_comment {
@@ -3049,11 +3326,12 @@ pub fn format_flow_script(src: &str) -> String {
             out_lines.push(format!("{prefix}{trimmed}"));
         }
 
-        // Scan the line for net bracket balance outside strings & comments.
+        // Scan the rest of the line (after leading closes) for brackets outside strings/comments.
         let bytes = trimmed.as_bytes();
-        let mut i = 0usize;
-        let mut net_delta = 0i32;
+        let mut i = leading_close_count;
         let mut quote: Option<u8> = None;
+        let line_stack_base = indent_stack.len();
+        let mut line_added_indent = false;
 
         while i < bytes.len() {
             let b = bytes[i];
@@ -3090,7 +3368,6 @@ pub fn format_flow_script(src: &str) -> String {
             match b {
                 b'\'' | b'"' => quote = Some(b),
                 b'`' => {
-                    // Track inline vs multi-line template literals
                     let mut j = i + 1;
                     let mut closed = false;
                     while j < bytes.len() {
@@ -3111,14 +3388,30 @@ pub fn format_flow_script(src: &str) -> String {
                     }
                     continue;
                 }
-                b'{' | b'[' | b'(' => net_delta += 1,
-                b'}' | b']' | b')' => net_delta -= 1,
+                b'{' | b'[' | b'(' => {
+                    let add = if !line_added_indent {
+                        line_added_indent = true;
+                        1
+                    } else {
+                        0
+                    };
+                    indent_stack.push((b, add));
+                    indent_level += add;
+                }
+                b'}' | b']' | b')' => {
+                    if let Some((_, added)) = indent_stack.pop() {
+                        indent_level = (indent_level - added).max(0);
+                        // If a same-line open+close pair consumed `line_added_indent`, allow a later
+                        // opener on the same line (e.g. `if (cond) {`) to add the line's 1 level.
+                        if added > 0 && indent_stack.len() <= line_stack_base {
+                            line_added_indent = false;
+                        }
+                    }
+                }
                 _ => {}
             }
             i += 1;
         }
-
-        indent_level = (indent_level + net_delta).max(0);
     }
 
     while out_lines.last().is_some_and(|l| l.is_empty()) {
@@ -3707,6 +4000,32 @@ return { schematic: field!.voxelize(mat) };"#;
             "if (true) {\n  const x = 1;\n  for (let i = 0; i < 4; i++) {\n    Logger.log(i);\n  }\n}"
         );
         assert_eq!(format_flow_script(&formatted), formatted);
+
+        // Multi-property dictionary & nested return expansion (Prettier-style)
+        let dict_src = concat!(
+            "const mat = Material.oklabGradient('#38bdf8', '#1e3a8a', { family: 'concrete', axis: 'y', min: -16, max: 16, dither: true });\n",
+            "const schematic = field!.voxelize(mat, { name: 'SDF blend' });\n",
+            "return { schematic, definition: { blocks: schematic.blockCount() } };"
+        );
+        let dict_fmt = format_flow_script(dict_src);
+        assert_eq!(
+            dict_fmt,
+            concat!(
+                "const mat = Material.oklabGradient('#38bdf8', '#1e3a8a', {\n",
+                "  family: 'concrete',\n",
+                "  axis: 'y',\n",
+                "  min: -16,\n",
+                "  max: 16,\n",
+                "  dither: true,\n",
+                "});\n",
+                "const schematic = field!.voxelize(mat, { name: 'SDF blend' });\n",
+                "return {\n",
+                "  schematic,\n",
+                "  definition: { blocks: schematic.blockCount() },\n",
+                "};"
+            )
+        );
+        assert_eq!(format_flow_script(&dict_fmt), dict_fmt);
 
         let (commented, _) = toggle_line_comments("  const a = 1;\n  const b = 2;", 2..20);
         assert_eq!(commented, "  // const a = 1;\n  // const b = 2;");

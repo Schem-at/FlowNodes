@@ -32,12 +32,13 @@ use crate::dock::{
     build_preset_layout, create_studio_dock_area, is_panel_in_dock,
 };
 use crate::flow_doc::{
-    FlowDocument, FlowField, FlowType, InterfaceItem, NodeCategory, NodeTemplate, add_bundle_field,
-    create_node_from_template, extract_node_ports, flow_type_from_port_tag, is_field_visible,
-    merge_fields, next_port_type_tag, normalize_interface, port_tag_for_flow_type,
-    remove_bundle_field, remove_code_node_port, rename_section, reorder_section_member,
-    set_code_node_port, set_node_data_type, sync_code_node_ports_from_source,
-    toggle_output_section_bundle, unmerge_section, validate_field_name,
+    FlowDocument, FlowField, FlowType, InterfaceItem, NodeCategory, NodeTemplate,
+    PORT_TYPE_OPTIONS, add_bundle_field, create_node_from_template, extract_node_ports,
+    flow_type_from_port_tag, is_field_visible, merge_fields, normalize_interface,
+    port_tag_for_flow_type, remove_bundle_field, remove_code_node_port, rename_section,
+    reorder_section_member, set_code_node_port, set_node_data_type,
+    sync_code_node_ports_from_source, toggle_output_section_bundle, unmerge_section,
+    validate_field_name,
 };
 use crate::host::{InitialContext, SampleEntry, is_web};
 use crate::icons::{StudioIcon, icon};
@@ -106,6 +107,7 @@ pub struct FlowStudioView {
     add_node_search_query: String,
     add_node_category: Option<NodeCategory>,
     ports_editor_open: bool,
+    editing_port_type: Option<(bool, String)>,
     editing_code_node: Option<String>,
     editing_value_node: Option<String>,
     editing_node_id: Option<String>,
@@ -675,6 +677,7 @@ impl FlowStudioView {
             add_node_search_query: String::new(),
             add_node_category: None,
             ports_editor_open: false,
+            editing_port_type: None,
             editing_code_node: None,
             editing_value_node: None,
             editing_node_id: None,
@@ -1027,6 +1030,7 @@ impl FlowStudioView {
         self.last_run = None;
         self.selected_output_key = None;
         self.editing_code_node = None;
+        self.editing_port_type = None;
         self.editing_value_node = None;
         self.editing_section_id = None;
         self.add_menu = None;
@@ -1107,6 +1111,7 @@ impl FlowStudioView {
 
         self.field_name_error = None;
         self.editing_code_node = None;
+        self.editing_port_type = None;
         self.editing_value_node = None;
         self.editing_node_id = None;
         self.editing_section_id = None;
@@ -4458,6 +4463,8 @@ impl FlowStudioView {
         let is_code_node = node.node_type == "code";
         let mut panel = div()
             .id("inspector-scroll-panel")
+            .w_full()
+            .min_w(px(0.0))
             .flex_1()
             .p_3()
             .flex()
@@ -4513,26 +4520,32 @@ impl FlowStudioView {
             let in_count = ports.inputs.len();
             let out_count = ports.outputs.len();
             let nid_sync = sel_id.clone();
+            let editing_port_type = self.editing_port_type.clone();
 
             let build_port_chips = |list: &[crate::flow_doc::NodePortDef], is_output: bool| -> Vec<gpui::AnyElement> {
                 list.iter()
                     .enumerate()
                     .map(|(idx, p)| {
-                        let nid_cycle = sel_id.clone();
                         let nid_del = sel_id.clone();
-                        let pname_c = p.id.clone();
+                        let pname_pick = p.id.clone();
                         let pname_d = p.id.clone();
-                        let cur_tag = port_tag_for_flow_type(&p.flow_type);
                         let type_label = p.flow_type.display_name();
                         let type_color = p.flow_type.color_rgba();
                         let dir_tag = if is_output { "out" } else { "in" };
+                        let is_picking = editing_port_type
+                            .as_ref()
+                            .is_some_and(|(o, n)| *o == is_output && n == &p.id);
                         div()
                             .px_1p5()
                             .py_0p5()
                             .rounded(px(4.0))
                             .bg(rgba(BG_SURFACE))
                             .border_1()
-                            .border_color(rgba(BORDER_CONTROL))
+                            .border_color(if is_picking {
+                                rgba(BORDER_ACTIVE)
+                            } else {
+                                rgba(BORDER_CONTROL)
+                            })
                             .flex()
                             .items_center()
                             .gap_1p5()
@@ -4553,26 +4566,29 @@ impl FlowStudioView {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("port-type-{dir_tag}-{idx}-{}", p.id)))
-                                    .px_1()
+                                    .px_1p5()
                                     .rounded(px(3.0))
                                     .cursor_pointer()
-                                    .bg(rgba(BG_INSET))
+                                    .bg(if is_picking {
+                                        rgba(BG_SURFACE_ACTIVE)
+                                    } else {
+                                        rgba(BG_INSET)
+                                    })
                                     .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
                                     .font_family(FONT_MONO)
-                                    .text_color(rgba(TEXT_SECONDARY))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let next_tag = next_port_type_tag(cur_tag);
-                                        if let Some(n) = this.flow.find_node_mut(&nid_cycle) {
-                                            set_code_node_port(
-                                                n,
-                                                is_output,
-                                                &pname_c,
-                                                flow_type_from_port_tag(next_tag),
-                                            );
-                                            this.mark_dirty();
-                                            this.reproject_canvas(false, cx);
-                                            this.sync_inspector_from_selection(window, cx);
+                                    .text_color(if is_picking {
+                                        rgba(TEXT_PRIMARY)
+                                    } else {
+                                        rgba(TEXT_SECONDARY)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let target = (is_output, pname_pick.clone());
+                                        if this.editing_port_type.as_ref() == Some(&target) {
+                                            this.editing_port_type = None;
+                                        } else {
+                                            this.editing_port_type = Some(target);
                                         }
+                                        cx.notify();
                                     }))
                                     .child(type_label),
                             )
@@ -4583,6 +4599,13 @@ impl FlowStudioView {
                                     .text_color(rgba(TEXT_MUTED))
                                     .hover(|s| s.text_color(rgba(SEMANTIC_ERR)))
                                     .on_click(cx.listener(move |this, _, window, cx| {
+                                        if this
+                                            .editing_port_type
+                                            .as_ref()
+                                            .is_some_and(|(o, n)| *o == is_output && n == &pname_d)
+                                        {
+                                            this.editing_port_type = None;
+                                        }
                                         remove_code_node_port(&mut this.flow, &nid_del, is_output, &pname_d);
                                         this.mark_dirty();
                                         this.reproject_canvas(false, cx);
@@ -4595,13 +4618,106 @@ impl FlowStudioView {
                     .collect()
             };
 
+            let build_type_picker = |is_output: bool, list: &[crate::flow_doc::NodePortDef]| -> Option<gpui::AnyElement> {
+                let (_, active_name) = editing_port_type.as_ref().filter(|(o, _)| *o == is_output)?;
+                let cur_port = list.iter().find(|p| &p.id == active_name)?;
+                let cur_tag = port_tag_for_flow_type(&cur_port.flow_type);
+                let dir_tag = if is_output { "out" } else { "in" };
+                let pills: Vec<_> = PORT_TYPE_OPTIONS
+                    .iter()
+                    .map(|(tag, label)| {
+                        let nid_set = sel_id.clone();
+                        let pname_set = active_name.clone();
+                        let tag_s = *tag;
+                        let selected = cur_tag == *tag;
+                        let dot_color = flow_type_from_port_tag(tag_s).color_rgba();
+                        div()
+                            .id(SharedString::from(format!("port-pick-{dir_tag}-{tag_s}")))
+                            .px_1p5()
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .border_1()
+                            .bg(if selected {
+                                rgba(BG_SURFACE_ACTIVE)
+                            } else {
+                                rgba(BG_SURFACE)
+                            })
+                            .border_color(if selected {
+                                rgba(BORDER_ACTIVE)
+                            } else {
+                                rgba(BORDER_SUBTLE)
+                            })
+                            .hover(|s| {
+                                s.bg(rgba(BG_SURFACE_HOVER))
+                                    .border_color(rgba(BORDER_STRONG))
+                            })
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .font_family(FONT_MONO)
+                            .text_color(if selected {
+                                rgba(TEXT_PRIMARY)
+                            } else {
+                                rgba(TEXT_SECONDARY)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(n) = this.flow.find_node_mut(&nid_set) {
+                                    set_code_node_port(
+                                        n,
+                                        is_output,
+                                        &pname_set,
+                                        flow_type_from_port_tag(tag_s),
+                                    );
+                                    this.editing_port_type = None;
+                                    this.mark_dirty();
+                                    this.reproject_canvas(false, cx);
+                                    this.sync_inspector_from_selection(window, cx);
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .w(px(5.0))
+                                    .h(px(5.0))
+                                    .rounded_full()
+                                    .bg(rgba(dot_color)),
+                            )
+                            .child(*label)
+                    })
+                    .collect();
+                Some(
+                    div()
+                        .p_1p5()
+                        .rounded(px(5.0))
+                        .bg(rgba(BG_APP))
+                        .border_1()
+                        .border_color(rgba(BORDER_CONTROL))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(TEXT_MUTED))
+                                .child(format!("Type for `{active_name}`:")),
+                        )
+                        .child(div().flex().flex_wrap().gap_1().children(pills))
+                        .into_any_element(),
+                )
+            };
+
             let in_chips = build_port_chips(&ports.inputs, false);
             let out_chips = build_port_chips(&ports.outputs, true);
+            let in_picker = build_type_picker(false, &ports.inputs);
+            let out_picker = build_type_picker(true, &ports.outputs);
             let nid_add_in = sel_id.clone();
             let nid_add_out = sel_id.clone();
 
             panel = panel.child(
                 div()
+                    .w_full()
+                    .min_w(px(0.0))
                     .p_2()
                     .rounded(px(6.0))
                     .bg(rgba(BG_INSET))
@@ -4612,6 +4728,8 @@ impl FlowStudioView {
                     .gap_1p5()
                     .child(
                         div()
+                            .w_full()
+                            .min_w(px(0.0))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -4619,6 +4737,7 @@ impl FlowStudioView {
                             .child(
                                 div()
                                     .id("code-toggle-ports")
+                                    .min_w(px(0.0))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -4627,6 +4746,9 @@ impl FlowStudioView {
                                     .text_color(rgba(TEXT_PRIMARY))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.ports_editor_open = !this.ports_editor_open;
+                                        if !this.ports_editor_open {
+                                            this.editing_port_type = None;
+                                        }
                                         cx.notify();
                                     }))
                                     .child(if ports_open { "↓" } else { "›" })
@@ -4635,22 +4757,33 @@ impl FlowStudioView {
                             .child(
                                 div()
                                     .id("code-sync-ports")
-                                    .px_1p5()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px_2()
                                     .py_0p5()
-                                    .rounded(px(3.0))
+                                    .rounded(px(4.0))
                                     .cursor_pointer()
                                     .bg(rgba(BG_SURFACE))
-                                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                    .hover(|s| {
+                                        s.bg(rgba(BG_SURFACE_HOVER))
+                                            .border_color(rgba(BORDER_STRONG))
+                                    })
+                                    .active(|s| s.opacity(0.8))
                                     .border_1()
                                     .border_color(rgba(BORDER_CONTROL))
                                     .text_xs()
                                     .text_color(rgba(TEXT_SECONDARY))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if let Some(n) = this.flow.find_node_mut(&nid_sync) {
-                                            let (ai, ao) = sync_code_node_ports_from_source(n);
-                                            this.status = format!(
-                                                "Synced ports from code (+{ai} inputs, +{ao} outputs)"
-                                            );
+                                            let (si, so) = sync_code_node_ports_from_source(n);
+                                            this.editing_port_type = None;
+                                            this.status = if si == 0 && so == 0 {
+                                                "Ports & types already match code".to_owned()
+                                            } else {
+                                                format!(
+                                                    "Synced ports & types from code ({si} in, {so} out)"
+                                                )
+                                            };
                                             this.mark_dirty();
                                             this.reproject_canvas(false, cx);
                                             this.sync_inspector_from_selection(window, cx);
@@ -4672,6 +4805,8 @@ impl FlowStudioView {
                     .when(ports_open, |el| {
                         el.child(
                             div()
+                                .w_full()
+                                .min_w(px(0.0))
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -4679,7 +4814,7 @@ impl FlowStudioView {
                                     div()
                                         .text_xs()
                                         .text_color(rgba(TEXT_MUTED))
-                                        .child("Inputs (click type to cycle):"),
+                                        .child("Inputs (click type to pick):"),
                                 )
                                 .child(if in_chips.is_empty() {
                                     div()
@@ -4694,10 +4829,13 @@ impl FlowStudioView {
                                         .gap_1()
                                         .children(in_chips)
                                         .into_any_element()
-                                }),
+                                })
+                                .children(in_picker),
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w(px(0.0))
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -4705,7 +4843,7 @@ impl FlowStudioView {
                                     div()
                                         .text_xs()
                                         .text_color(rgba(TEXT_MUTED))
-                                        .child("Outputs (click type to cycle):"),
+                                        .child("Outputs (click type to pick):"),
                                 )
                                 .child(if out_chips.is_empty() {
                                     div()
@@ -4720,18 +4858,28 @@ impl FlowStudioView {
                                         .gap_1()
                                         .children(out_chips)
                                         .into_any_element()
-                                }),
+                                })
+                                .children(out_picker),
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w(px(0.0))
                                 .pt_1()
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .child(div().flex_1().child(Input::new(&self.new_port_name_input)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(Input::new(&self.new_port_name_input)),
+                                )
                                 .child(
                                     div()
                                         .id("code-add-in-port")
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .px_2()
                                         .py_1()
                                         .rounded(px(4.0))
@@ -4767,6 +4915,8 @@ impl FlowStudioView {
                                                 this.mark_dirty();
                                                 this.reproject_canvas(false, cx);
                                                 this.sync_inspector_from_selection(window, cx);
+                                                this.editing_port_type = Some((false, name));
+                                                cx.notify();
                                             }
                                         }))
                                         .child("+ In"),
@@ -4774,6 +4924,8 @@ impl FlowStudioView {
                                 .child(
                                     div()
                                         .id("code-add-out-port")
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .px_2()
                                         .py_1()
                                         .rounded(px(4.0))
@@ -4809,6 +4961,8 @@ impl FlowStudioView {
                                                 this.mark_dirty();
                                                 this.reproject_canvas(false, cx);
                                                 this.sync_inspector_from_selection(window, cx);
+                                                this.editing_port_type = Some((true, name));
+                                                cx.notify();
                                             }
                                         }))
                                         .child("+ Out"),
@@ -4948,6 +5102,8 @@ impl FlowStudioView {
             panel = panel
                 .child(
                     div()
+                        .w_full()
+                        .min_w(px(0.0))
                         .flex()
                         .items_center()
                         .justify_between()

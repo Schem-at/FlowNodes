@@ -1457,6 +1457,200 @@ pub fn remove_code_node_port(doc: &mut FlowDocument, node_id: &str, is_output: b
 
 /// Parse `input.<method>('name')` and `return { key, ... }` from a code node's source
 /// and upsert any discovered input/output ports into its `contract`.
+fn infer_flow_type_from_input_method(method: &str) -> FlowType {
+    match method {
+        "slider" | "number" | "integer" | "int" | "float" => FlowType::Number {
+            min: None,
+            max: None,
+            step: None,
+            integer: None,
+            default: None,
+            widget: None,
+        },
+        "toggle" | "boolean" | "bool" => FlowType::Boolean { default: None },
+        "string" | "text" | "textarea" | "enum" | "select" | "color" => FlowType::String {
+            default: None,
+            multiline: None,
+            required: None,
+        },
+        "block" => FlowType::Block {
+            default: None,
+            tag: None,
+            block_kind: None,
+        },
+        "palette" => FlowType::Palette {
+            default: None,
+            presets: None,
+        },
+        "field" => FlowType::Native {
+            class_name: "Field".to_owned(),
+        },
+        "grid" => FlowType::Native {
+            class_name: "Grid".to_owned(),
+        },
+        "build" | "schematic" => FlowType::Schematic { default: None },
+        "image" => FlowType::Image { default: None },
+        "vec3" => FlowType::Vec3 { default: None },
+        "object" => flow_type_from_port_tag("object"),
+        "list" | "array" => FlowType::List {
+            of: Box::new(FlowType::Unknown),
+            length: None,
+            default: None,
+        },
+        "file" => FlowType::File {
+            accept: None,
+            max_bytes: None,
+            default: None,
+        },
+        _ => FlowType::Unknown,
+    }
+}
+
+fn infer_expr_flow_type(
+    expr: &str,
+    var_types: &HashMap<String, FlowType>,
+    fallback_name: &str,
+) -> FlowType {
+    let e = expr.trim().trim_end_matches(';').trim();
+    if e.is_empty() {
+        return FlowType::Unknown;
+    }
+    if let Some(ft) = var_types.get(e) {
+        return ft.clone();
+    }
+    if let Some(rest) = e.strip_prefix("input.") {
+        let method: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let ft = infer_flow_type_from_input_method(&method);
+        if !matches!(ft, FlowType::Unknown) {
+            return ft;
+        }
+    }
+    if e.starts_with('{') && e.ends_with('}') {
+        return flow_type_from_port_tag("object");
+    }
+    if e.starts_with('[') && e.ends_with(']') {
+        return FlowType::List {
+            of: Box::new(FlowType::Unknown),
+            length: None,
+            default: None,
+        };
+    }
+    if (e.starts_with('\'') && e.ends_with('\''))
+        || (e.starts_with('"') && e.ends_with('"'))
+        || (e.starts_with('`') && e.ends_with('`'))
+    {
+        return FlowType::String {
+            default: None,
+            multiline: None,
+            required: None,
+        };
+    }
+    if e == "true" || e == "false" {
+        return FlowType::Boolean { default: None };
+    }
+    if e.parse::<f64>().is_ok()
+        || e.starts_with("Math.")
+        || e.ends_with(".blockCount()")
+        || e.ends_with(".length")
+    {
+        return FlowType::Number {
+            min: None,
+            max: None,
+            step: None,
+            integer: None,
+            default: None,
+            widget: None,
+        };
+    }
+    if e.starts_with("Build.")
+        || e.starts_with("Schematic.")
+        || e.starts_with("new Schematic")
+        || e.contains(".voxelize(")
+        || e.contains(".toTerrain(")
+        || e.contains(".toBiomes(")
+        || e.contains("Blocks.pixelArt(")
+        || e.contains("Blocks.statue(")
+    {
+        return FlowType::Schematic { default: None };
+    }
+    if e.starts_with("Field.")
+        || e.contains(".smoothUnion(")
+        || e.contains(".smoothSubtract(")
+        || e.contains(".smoothIntersect(")
+        || e.contains(".translate(")
+        || e.contains(".rotate")
+    {
+        return FlowType::Native {
+            class_name: "Field".to_owned(),
+        };
+    }
+    if e.starts_with("Grid.")
+        || e.contains(".normalize(")
+        || e.contains(".erode(")
+        || e.contains(".terrace(")
+    {
+        return FlowType::Native {
+            class_name: "Grid".to_owned(),
+        };
+    }
+    if e.starts_with("Image.") || e.contains(".toImage(") {
+        return FlowType::Image { default: None };
+    }
+    if e.starts_with("new Vec3") || e.starts_with("Vec3.") {
+        return FlowType::Vec3 { default: None };
+    }
+
+    match fallback_name {
+        "schematic" | "build" | "island" | "statue" => FlowType::Schematic { default: None },
+        "field" => FlowType::Native {
+            class_name: "Field".to_owned(),
+        },
+        "grid" | "heightmap" => FlowType::Native {
+            class_name: "Grid".to_owned(),
+        },
+        "image" => FlowType::Image { default: None },
+        _ => FlowType::Unknown,
+    }
+}
+
+fn infer_script_var_flow_types(src: &str) -> HashMap<String, FlowType> {
+    let mut map = HashMap::new();
+    for line in src.lines() {
+        let trimmed = line.trim();
+        let rest = trimmed
+            .strip_prefix("const ")
+            .or_else(|| trimmed.strip_prefix("let "))
+            .or_else(|| trimmed.strip_prefix("var "));
+        let Some(rest) = rest else { continue };
+        let Some((lhs, rhs)) = rest.split_once('=') else {
+            continue;
+        };
+        let var_name = lhs
+            .trim()
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if !is_valid_field_name(&var_name) {
+            continue;
+        }
+        let ft = infer_expr_flow_type(rhs, &map, "");
+        if !matches!(ft, FlowType::Unknown) {
+            map.insert(var_name, ft);
+        }
+    }
+    map
+}
+
+/// Parse `input.<type>('name')` calls and `return { ... }` entries from a Code node's source,
+/// adding any missing ports AND updating existing port types when the code infers a concrete
+/// type that differs from the current contract.
+///
+/// Returns `(inputs_synced, outputs_synced)`.
 pub fn sync_code_node_ports_from_source(node: &mut FlowNode) -> (usize, usize) {
     let Some(src) = node.code().map(|s| s.to_owned()) else {
         return (0, 0);
@@ -1472,6 +1666,8 @@ pub fn sync_code_node_ports_from_source(node: &mut FlowNode) -> (usize, usize) {
         .into_iter()
         .map(|p| (p.id, p.flow_type))
         .collect();
+
+    let var_types = infer_script_var_flow_types(&src);
 
     let mut discovered_in: Vec<(String, FlowType)> = Vec::new();
     let mut search = src.as_str();
@@ -1493,46 +1689,7 @@ pub fn sync_code_node_ports_from_source(node: &mut FlowNode) -> (usize, usize) {
                     if is_valid_field_name(port_name)
                         && !discovered_in.iter().any(|(n, _)| n == port_name)
                     {
-                        let ft = match method.as_str() {
-                            "slider" | "number" => FlowType::Number {
-                                min: None,
-                                max: None,
-                                step: None,
-                                integer: None,
-                                default: None,
-                                widget: None,
-                            },
-                            "toggle" | "boolean" => FlowType::Boolean { default: None },
-                            "string" | "text" | "textarea" => FlowType::String {
-                                default: None,
-                                multiline: None,
-                                required: None,
-                            },
-                            "block" => FlowType::Block {
-                                default: None,
-                                tag: None,
-                                block_kind: None,
-                            },
-                            "palette" => FlowType::Palette {
-                                default: None,
-                                presets: None,
-                            },
-                            "field" => FlowType::Native {
-                                class_name: "Field".to_owned(),
-                            },
-                            "grid" => FlowType::Native {
-                                class_name: "Grid".to_owned(),
-                            },
-                            "build" | "schematic" => FlowType::Schematic { default: None },
-                            "image" => FlowType::Image { default: None },
-                            "vec3" => FlowType::Vec3 { default: None },
-                            "file" => FlowType::File {
-                                accept: None,
-                                max_bytes: None,
-                                default: None,
-                            },
-                            _ => FlowType::Unknown,
-                        };
+                        let ft = infer_flow_type_from_input_method(&method);
                         discovered_in.push((port_name.to_owned(), ft));
                     }
                 }
@@ -1541,7 +1698,7 @@ pub fn sync_code_node_ports_from_source(node: &mut FlowNode) -> (usize, usize) {
         search = &search[idx + 6..];
     }
 
-    let mut discovered_out: Vec<String> = Vec::new();
+    let mut discovered_out: Vec<(String, FlowType)> = Vec::new();
     if let Some(ret_idx) = src.rfind("return") {
         let after_ret = src[ret_idx + 6..].trim_start();
         if let Some(after_brace) = after_ret.strip_prefix('{') {
@@ -1585,37 +1742,55 @@ pub fn sync_code_node_ports_from_source(node: &mut FlowNode) -> (usize, usize) {
                 entries.push(cur);
             }
             for entry in entries {
-                let key = entry.split(':').next().unwrap_or("").trim();
-                if is_valid_field_name(key) && !discovered_out.iter().any(|k| k == key) {
-                    discovered_out.push(key.to_owned());
+                let trimmed = entry.trim();
+                let (key, expr) = if let Some((k, v)) = trimmed.split_once(':') {
+                    (k.trim(), v.trim())
+                } else {
+                    (trimmed, trimmed)
+                };
+                if is_valid_field_name(key) && !discovered_out.iter().any(|(k, _)| k == key) {
+                    let inferred = infer_expr_flow_type(expr, &var_types, key);
+                    discovered_out.push((key.to_owned(), inferred));
                 }
             }
         }
     }
 
-    let mut added_in = 0usize;
+    let mut synced_in = 0usize;
     for (name, ft) in discovered_in {
-        if !existing_in.contains_key(&name) {
-            set_code_node_port(node, false, &name, ft);
-            added_in += 1;
+        match existing_in.get(&name) {
+            None => {
+                set_code_node_port(node, false, &name, ft);
+                synced_in += 1;
+            }
+            Some(prev) => {
+                let new_tag = port_tag_for_flow_type(&ft);
+                let prev_tag = port_tag_for_flow_type(prev);
+                if new_tag != "unknown" && new_tag != prev_tag {
+                    set_code_node_port(node, false, &name, ft);
+                    synced_in += 1;
+                }
+            }
         }
     }
-    let mut added_out = 0usize;
-    for name in discovered_out {
-        if !existing_out.contains_key(&name) {
-            let inferred = match name.as_str() {
-                "schematic" | "build" | "island" | "statue" => FlowType::Schematic { default: None },
-                "field" => FlowType::Native {
-                    class_name: "Field".to_owned(),
-                },
-                "image" => FlowType::Image { default: None },
-                _ => FlowType::Unknown,
-            };
-            set_code_node_port(node, true, &name, inferred);
-            added_out += 1;
+    let mut synced_out = 0usize;
+    for (name, ft) in discovered_out {
+        match existing_out.get(&name) {
+            None => {
+                set_code_node_port(node, true, &name, ft);
+                synced_out += 1;
+            }
+            Some(prev) => {
+                let new_tag = port_tag_for_flow_type(&ft);
+                let prev_tag = port_tag_for_flow_type(prev);
+                if new_tag != "unknown" && new_tag != prev_tag {
+                    set_code_node_port(node, true, &name, ft);
+                    synced_out += 1;
+                }
+            }
         }
     }
-    (added_in, added_out)
+    (synced_in, synced_out)
 }
 
 /// Add a named field key to a `bundle` or `unbundle` node.
@@ -2405,6 +2580,23 @@ mod tests {
         assert!(ports.inputs.iter().any(|p| p.id == "radius" && matches!(p.flow_type, FlowType::Number { .. })));
         assert!(ports.inputs.iter().any(|p| p.id == "shape" && matches!(p.flow_type, FlowType::Native { ref class_name } if class_name == "Field")));
         assert!(ports.outputs.iter().any(|p| p.id == "schematic" && matches!(p.flow_type, FlowType::Schematic { .. })));
+        assert!(ports.outputs.iter().any(|p| p.id == "summary" && matches!(p.flow_type, FlowType::Object { .. })));
+
+        // Re-syncing updates existing port types when code changes
+        set_code_node_port(
+            doc.find_node_mut("c1").unwrap(),
+            true,
+            "summary",
+            flow_type_from_port_tag("field"),
+        );
+        doc.find_node_mut("c1").unwrap().data["code"] = serde_json::json!(
+            "const r = input.string('radius');\nconst f = input.field('shape');\nreturn { schematic, summary: { blocks: 10 } };"
+        );
+        let (upd_in, upd_out) = sync_code_node_ports_from_source(doc.find_node_mut("c1").unwrap());
+        assert_eq!((upd_in, upd_out), (1, 1));
+        let ports_after = extract_node_ports(doc.find_node("c1").unwrap());
+        assert!(ports_after.inputs.iter().any(|p| p.id == "radius" && matches!(p.flow_type, FlowType::String { .. })));
+        assert!(ports_after.outputs.iter().any(|p| p.id == "summary" && matches!(p.flow_type, FlowType::Object { .. })));
 
         // Manual edit + remove prunes edges
         set_code_node_port(doc.find_node_mut("c1").unwrap(), false, "extra", flow_type_from_port_tag("block"));
