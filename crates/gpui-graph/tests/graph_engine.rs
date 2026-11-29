@@ -197,6 +197,9 @@ fn frames_reroutes_and_collapsible_section_cards() {
         },
         inputs: Vec::new(),
         outputs: Vec::new(),
+        status: gpui_graph::NodeStatus::Ok,
+        status_ms: Some(1.5),
+        dimmed: false,
     };
     let expanded_h = section.computed_height();
     let (_, row1_pos) = section
@@ -284,4 +287,40 @@ fn copy_paste_remaps_ids_and_internal_edges() {
     for id in &pasted {
         assert!(g.selection.nodes.contains(id));
     }
+}
+
+#[test]
+fn interactive_body_isolation_and_resizable_node_undo() {
+    let mut g = GraphState::new();
+    let mut stack = CommandStack::default();
+
+    let mut node = GraphNode::standard("preview", "Preview", Vec2::new(100.0, 100.0));
+    node.kind = NodeKind::Standard {
+        subtitle: None,
+        badge: Some("preview".to_owned()),
+        accent_rgba: None,
+        body_height: 160.0,
+        body_interactive: true,
+        resizable: true,
+    };
+    assert!(node.interactive_body_rect().is_some());
+    assert!(node.resize_handle_rect().is_some());
+    let body_r = node.interactive_body_rect().unwrap();
+    assert!(body_r.contains_point(Vec2::new(150.0, 180.0)));
+    assert!(!body_r.contains_point(Vec2::new(150.0, 110.0))); // header is outside interactive body
+
+    g.add_node(node);
+    stack.execute(
+        GraphCommand::ResizeNode {
+            node_id: NodeId::new("preview"),
+            old_width: 240.0,
+            old_body_height: 160.0,
+            new_width: 360.0,
+            new_body_height: 240.0,
+        },
+        &mut g,
+    );
+    assert_eq!(g.nodes[&NodeId::new("preview")].width, 360.0);
+    assert!(stack.undo(&mut g));
+    assert_eq!(g.nodes[&NodeId::new("preview")].width, 240.0);
 }

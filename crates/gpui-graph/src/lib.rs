@@ -15,8 +15,8 @@ pub use hooks::{
 pub use ids::{EdgeId, FrameId, NodeId, PortId};
 pub use model::{
     FRAME_HEADER_HEIGHT, FrameNode, GraphClipboard, GraphEdge, GraphNode, GraphState,
-    NODE_HEADER_HEIGHT, NODE_PADDING_BOTTOM, NodeKind, PORT_DOT_RADIUS, PORT_ROW_HEIGHT,
-    PortDirection, PortEndpoint, PortSpec, REROUTE_RADIUS, SECTION_ROW_HEIGHT, SectionRow,
-    Selection,
+    NODE_HEADER_HEIGHT, NODE_PADDING_BOTTOM, NodeKind, NodeStatus, PORT_DOT_RADIUS,
+    PORT_ROW_HEIGHT, PortDirection, PortEndpoint, PortSpec, REROUTE_RADIUS, SECTION_ROW_HEIGHT,
+    SectionRow, Selection,
 };
 pub use theme::GraphTheme;

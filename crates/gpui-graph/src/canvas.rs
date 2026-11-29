@@ -14,7 +14,7 @@ use crate::hooks::{GraphHooks, NodeBodyRenderer};
 use crate::ids::{EdgeId, FrameId, NodeId};
 use crate::model::{
     FRAME_HEADER_HEIGHT, GraphEdge, GraphNode, GraphState, NODE_HEADER_HEIGHT, NodeKind,
-    PORT_DOT_RADIUS, PORT_ROW_HEIGHT, PortDirection, PortEndpoint, REROUTE_RADIUS,
+    NodeStatus, PORT_DOT_RADIUS, PORT_ROW_HEIGHT, PortDirection, PortEndpoint, REROUTE_RADIUS,
     SECTION_ROW_HEIGHT,
 };
 use crate::theme::GraphTheme;
@@ -27,6 +27,8 @@ pub enum GraphCanvasEvent {
     GraphChanged,
     NodeDoubleClicked(NodeId),
     SectionCollapseToggled { node_id: NodeId, collapsed: bool },
+    CanvasContextMenu { screen_pos: Vec2, world_pos: Vec2 },
+    NodeContextMenu { node_id: NodeId, screen_pos: Vec2, world_pos: Vec2 },
     StatusMessage(String),
 }
 
@@ -36,10 +38,19 @@ enum Interaction {
     Panning {
         start_screen: Vec2,
         start_pan: Vec2,
+        from_right_click: bool,
+        moved: bool,
     },
     DraggingNodes {
         start_world: Vec2,
         origins: Vec<(NodeId, Vec2)>,
+        moved: bool,
+    },
+    ResizingNode {
+        node_id: NodeId,
+        start_world: Vec2,
+        origin_width: f32,
+        origin_body_height: f32,
         moved: bool,
     },
     DraggingFrame {
@@ -386,6 +397,28 @@ impl GraphCanvasView {
         None
     }
 
+    fn hit_test_node_resize(&self, world_pos: Vec2) -> Option<NodeId> {
+        for node in self.graph.nodes.values().rev() {
+            if let Some(r) = node.resize_handle_rect()
+                && r.contains_point(world_pos)
+            {
+                return Some(node.id.clone());
+            }
+        }
+        None
+    }
+
+    fn hit_test_interactive_body(&self, world_pos: Vec2) -> Option<NodeId> {
+        for node in self.graph.nodes.values().rev() {
+            if let Some(r) = node.interactive_body_rect()
+                && r.contains_point(world_pos)
+            {
+                return Some(node.id.clone());
+            }
+        }
+        None
+    }
+
     fn hit_test_section_collapse_toggle(&self, world_pos: Vec2) -> Option<NodeId> {
         for node in self.graph.nodes.values().rev() {
             if matches!(node.kind, NodeKind::Section { .. }) {
@@ -431,7 +464,8 @@ impl GraphCanvasView {
         let local = self.window_to_local(event.position);
         let world = self.viewport.screen_to_world(local);
 
-        // Middle button, Space+Left, or Right button starts pan (Shift+Right starts wire cut)
+        // Middle button, Space+Left, or Right button starts pan (Shift+Right starts wire cut;
+        // quick right-click without dragging emits ContextMenu on mouse-up).
         if event.button == MouseButton::Middle
             || (event.button == MouseButton::Left && self.space_panning)
             || (event.button == MouseButton::Right && !event.modifiers.shift)
@@ -439,6 +473,8 @@ impl GraphCanvasView {
             self.interaction = Interaction::Panning {
                 start_screen: local,
                 start_pan: self.viewport.pan,
+                from_right_click: event.button == MouseButton::Right,
+                moved: false,
             };
             cx.notify();
             return;
@@ -496,6 +532,38 @@ impl GraphCanvasView {
                     collapsed: next_collapsed,
                 });
                 cx.emit(GraphCanvasEvent::GraphChanged);
+                cx.notify();
+            }
+            return;
+        }
+
+        // 2b. Check resizable node corner handle
+        if let Some(node_id) = self.hit_test_node_resize(world) {
+            if let Some(node) = self.graph.nodes.get(&node_id) {
+                let origin_body_height = match &node.kind {
+                    NodeKind::Standard { body_height, .. } => *body_height,
+                    _ => 0.0,
+                };
+                self.graph.selection.select_only_node(node_id.clone());
+                self.interaction = Interaction::ResizingNode {
+                    node_id,
+                    start_world: world,
+                    origin_width: node.width,
+                    origin_body_height,
+                    moved: false,
+                };
+                cx.emit(GraphCanvasEvent::SelectionChanged);
+                cx.notify();
+            }
+            return;
+        }
+
+        // 2c. Event isolation: if click lands inside an interactive node body slot, select the node
+        // without starting a node drag so embedded GPUI controls receive pointer events cleanly.
+        if let Some(node_id) = self.hit_test_interactive_body(world) {
+            if !self.graph.selection.nodes.contains(&node_id) {
+                self.graph.selection.select_only_node(node_id);
+                cx.emit(GraphCanvasEvent::SelectionChanged);
                 cx.notify();
             }
             return;
@@ -648,9 +716,35 @@ impl GraphCanvasView {
             Interaction::Panning {
                 start_screen,
                 start_pan,
+                moved,
+                ..
             } => {
                 let delta = local - *start_screen;
-                self.viewport.pan = *start_pan + delta;
+                if delta.length() > 4.0 {
+                    *moved = true;
+                }
+                if *moved {
+                    self.viewport.pan = *start_pan + delta;
+                    cx.notify();
+                }
+            }
+            Interaction::ResizingNode {
+                node_id,
+                start_world,
+                origin_width,
+                origin_body_height,
+                moved,
+            } => {
+                let delta = world - *start_world;
+                if delta.length() > 1.0 {
+                    *moved = true;
+                }
+                if let Some(node) = self.graph.nodes.get_mut(node_id) {
+                    node.width = (*origin_width + delta.x).clamp(180.0, 900.0);
+                    if let NodeKind::Standard { body_height, .. } = &mut node.kind {
+                        *body_height = (*origin_body_height + delta.y).clamp(24.0, 720.0);
+                    }
+                }
                 cx.notify();
             }
             Interaction::DraggingNodes {
@@ -822,12 +916,56 @@ impl GraphCanvasView {
 
     fn handle_mouse_up(
         &mut self,
-        _event: &MouseUpEvent,
+        event: &MouseUpEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let local = self.window_to_local(event.position);
+        let world = self.viewport.screen_to_world(local);
         let prev = std::mem::replace(&mut self.interaction, Interaction::Idle);
         match prev {
+            Interaction::Panning {
+                from_right_click: true,
+                moved: false,
+                ..
+            } => {
+                if let Some(node_id) = self.hit_test_node(world) {
+                    self.graph.selection.select_only_node(node_id.clone());
+                    cx.emit(GraphCanvasEvent::SelectionChanged);
+                    cx.emit(GraphCanvasEvent::NodeContextMenu {
+                        node_id,
+                        screen_pos: local,
+                        world_pos: world,
+                    });
+                } else {
+                    cx.emit(GraphCanvasEvent::CanvasContextMenu {
+                        screen_pos: local,
+                        world_pos: world,
+                    });
+                }
+            }
+            Interaction::ResizingNode {
+                node_id,
+                origin_width,
+                origin_body_height,
+                moved,
+                ..
+            } => {
+                if moved && let Some(node) = self.graph.nodes.get(&node_id) {
+                    let new_body_height = match &node.kind {
+                        NodeKind::Standard { body_height, .. } => *body_height,
+                        _ => origin_body_height,
+                    };
+                    self.commands.push_applied(GraphCommand::ResizeNode {
+                        node_id,
+                        old_width: origin_width,
+                        old_body_height: origin_body_height,
+                        new_width: node.width,
+                        new_body_height,
+                    });
+                    cx.emit(GraphCanvasEvent::GraphChanged);
+                }
+            }
             Interaction::DraggingNodes { origins, moved, .. } => {
                 if moved {
                     let moves: Vec<(NodeId, Vec2, Vec2)> = origins
@@ -943,6 +1081,11 @@ impl GraphCanvasView {
         cx: &mut Context<Self>,
     ) {
         let local = self.window_to_local(event.position);
+        let world = self.viewport.screen_to_world(local);
+        // Let interactive node bodies (e.g., 3D orbit zoom or scrollable viewers) consume scroll events.
+        if self.hit_test_interactive_body(world).is_some() {
+            return;
+        }
         match event.delta {
             ScrollDelta::Pixels(delta) => {
                 let dx: f32 = delta.x.into();
@@ -1514,6 +1657,8 @@ impl GraphCanvasView {
                 badge,
                 accent_rgba,
                 body_height,
+                resizable,
+                ..
             } => {
                 let accent: Hsla = accent_rgba
                     .map(|c| rgba(c).into())
@@ -1521,7 +1666,11 @@ impl GraphCanvasView {
                 let border_color = if selected {
                     self.theme.node_selected_border
                 } else {
-                    self.theme.node_border
+                    match node.status {
+                        NodeStatus::Error => rgba(0xef4444ff).into(),
+                        NodeStatus::Running => rgba(0xfacc15ff).into(),
+                        _ => self.theme.node_border,
+                    }
                 };
                 let font_title = (12.0 * z).round().clamp(8.0, 22.0);
                 let font_port = (11.0 * z).round().clamp(7.0, 20.0);
@@ -1545,6 +1694,25 @@ impl GraphCanvasView {
                     .flex()
                     .flex_col();
 
+                if node.dimmed {
+                    card = card.opacity(0.45);
+                }
+
+                let status_dot_color: Option<Hsla> = match node.status {
+                    NodeStatus::Idle => None,
+                    NodeStatus::Running => Some(rgba(0xfacc15ff).into()),
+                    NodeStatus::Ok => Some(rgba(0x22c55eff).into()),
+                    NodeStatus::Error => Some(rgba(0xef4444ff).into()),
+                    NodeStatus::Pruned => Some(rgba(0x64748bff).into()),
+                };
+                let timing_text = node.status_ms.map(|ms| {
+                    if ms >= 100.0 {
+                        format!("{:.0}ms", ms)
+                    } else {
+                        format!("{:.1}ms", ms)
+                    }
+                });
+
                 // Header
                 let header = div()
                     .h(px(NODE_HEADER_HEIGHT * z))
@@ -1562,26 +1730,55 @@ impl GraphCanvasView {
                     .overflow_hidden()
                     .child(
                         div()
-                            .text_size(px(font_title))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(self.theme.node_text)
-                            .truncate()
-                            .child(node.title.clone()),
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0 * z))
+                            .overflow_hidden()
+                            .when_some(status_dot_color, |el, dot_c| {
+                                let d = (7.0 * z).clamp(4.0, 10.0);
+                                el.child(div().w(px(d)).h(px(d)).rounded_full().bg(dot_c))
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(font_title))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(self.theme.node_text)
+                                    .truncate()
+                                    .child(node.title.clone()),
+                            ),
                     )
-                    .when_some(badge.as_ref(), |el, b| {
-                        let mut pill_bg = accent;
-                        pill_bg.a = 0.22;
-                        el.child(
-                            div()
-                                .px(px(5.0 * z))
-                                .py(px(1.5 * z))
-                                .rounded(px(4.0 * z))
-                                .bg(pill_bg)
-                                .text_size(px(font_badge))
-                                .text_color(accent)
-                                .child(b.clone()),
-                        )
-                    });
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0 * z))
+                            .when_some(timing_text, |el, tm| {
+                                el.child(
+                                    div()
+                                        .px(px(4.0 * z))
+                                        .py(px(1.0 * z))
+                                        .rounded(px(3.0 * z))
+                                        .bg(rgba(0x0f172acc))
+                                        .text_size(px(font_badge))
+                                        .text_color(rgba(0x94a3b8ff))
+                                        .child(tm),
+                                )
+                            })
+                            .when_some(badge.as_ref(), |el, b| {
+                                let mut pill_bg = accent;
+                                pill_bg.a = 0.22;
+                                el.child(
+                                    div()
+                                        .px(px(5.0 * z))
+                                        .py(px(1.5 * z))
+                                        .rounded(px(4.0 * z))
+                                        .bg(pill_bg)
+                                        .text_size(px(font_badge))
+                                        .text_color(accent)
+                                        .child(b.clone()),
+                                )
+                            }),
+                    );
                 card = card.child(header);
 
                 // Ports section (aligned row-by-row with `node.port_positions()`)
@@ -1681,6 +1878,20 @@ impl GraphCanvasView {
                     );
                 });
                 card = card.children(port_dots);
+
+                if *resizable {
+                    let grip = (8.0 * z).clamp(4.0, 12.0);
+                    card = card.child(
+                        div()
+                            .absolute()
+                            .right(px(3.0 * z))
+                            .bottom(px(3.0 * z))
+                            .w(px(grip))
+                            .h(px(grip))
+                            .rounded(px(2.0))
+                            .bg(rgba(0x475569aa)),
+                    );
+                }
 
                 card.into_any_element()
             }

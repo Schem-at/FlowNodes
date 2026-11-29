@@ -104,6 +104,8 @@ impl FlowStudioView {
                     this.status = msg.clone();
                     cx.notify();
                 }
+                GraphCanvasEvent::CanvasContextMenu { .. }
+                | GraphCanvasEvent::NodeContextMenu { .. } => {}
             },
         )
         .detach();

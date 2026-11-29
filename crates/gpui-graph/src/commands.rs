@@ -37,6 +37,13 @@ pub enum GraphCommand {
         node_id: NodeId,
         collapsed: bool,
     },
+    ResizeNode {
+        node_id: NodeId,
+        old_width: f32,
+        old_body_height: f32,
+        new_width: f32,
+        new_body_height: f32,
+    },
     Batch {
         label: String,
         commands: Vec<GraphCommand>,
@@ -109,6 +116,19 @@ impl GraphCommand {
                     *c = *collapsed;
                 }
             }
+            GraphCommand::ResizeNode {
+                node_id,
+                new_width,
+                new_body_height,
+                ..
+            } => {
+                if let Some(node) = graph.nodes.get_mut(node_id) {
+                    node.width = *new_width;
+                    if let NodeKind::Standard { body_height, .. } = &mut node.kind {
+                        *body_height = *new_body_height;
+                    }
+                }
+            }
             GraphCommand::Batch { commands, .. } => {
                 for cmd in commands {
                     cmd.apply(graph);
@@ -179,6 +199,19 @@ impl GraphCommand {
                     && let NodeKind::Section { collapsed: c, .. } = &mut node.kind
                 {
                     *c = !*collapsed;
+                }
+            }
+            GraphCommand::ResizeNode {
+                node_id,
+                old_width,
+                old_body_height,
+                ..
+            } => {
+                if let Some(node) = graph.nodes.get_mut(node_id) {
+                    node.width = *old_width;
+                    if let NodeKind::Standard { body_height, .. } = &mut node.kind {
+                        *body_height = *old_body_height;
+                    }
                 }
             }
             GraphCommand::Batch { commands, .. } => {

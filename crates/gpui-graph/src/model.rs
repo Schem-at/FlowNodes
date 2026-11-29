@@ -95,6 +95,17 @@ pub struct SectionRow {
     pub output_port: Option<PortSpec>,
 }
 
+/// Optional runtime execution status displayed as a header indicator on a node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NodeStatus {
+    #[default]
+    Idle,
+    Running,
+    Ok,
+    Error,
+    Pruned,
+}
+
 /// Node visual/structural variant.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum NodeKind {
@@ -108,6 +119,13 @@ pub enum NodeKind {
         /// Extra vertical space reserved for the custom `AnyElement` body slot (world px).
         #[serde(default)]
         body_height: f32,
+        /// When true, pointer events inside the body slot pass directly to embedded GPUI widgets
+        /// instead of initiating node dragging.
+        #[serde(default)]
+        body_interactive: bool,
+        /// When true, renders a bottom-right corner handle allowing interactive width/body resize.
+        #[serde(default)]
+        resizable: bool,
     },
     /// Compact circular pass-through junction dot.
     Reroute {
@@ -137,6 +155,8 @@ impl Default for NodeKind {
             badge: None,
             accent_rgba: None,
             body_height: 0.0,
+            body_interactive: false,
+            resizable: false,
         }
     }
 }
@@ -153,6 +173,12 @@ pub struct GraphNode {
     pub inputs: Vec<PortSpec>,
     #[serde(default)]
     pub outputs: Vec<PortSpec>,
+    #[serde(default)]
+    pub status: NodeStatus,
+    #[serde(default)]
+    pub status_ms: Option<f64>,
+    #[serde(default)]
+    pub dimmed: bool,
 }
 
 /// Layout metrics in world coordinates (unscaled by viewport zoom).
@@ -174,6 +200,9 @@ impl GraphNode {
             kind: NodeKind::default(),
             inputs: Vec::new(),
             outputs: Vec::new(),
+            status: NodeStatus::Idle,
+            status_ms: None,
+            dimmed: false,
         }
     }
 
@@ -190,6 +219,51 @@ impl GraphNode {
             kind: NodeKind::Reroute { color_rgba },
             inputs: vec![inp],
             outputs: vec![out],
+            status: NodeStatus::Idle,
+            status_ms: None,
+            dimmed: false,
+        }
+    }
+
+    /// World-space rectangle of the interactive body slot (when `body_interactive` is true and `body_height > 0`).
+    pub fn interactive_body_rect(&self) -> Option<Rect> {
+        if let NodeKind::Standard {
+            body_height,
+            body_interactive: true,
+            ..
+        } = &self.kind
+            && *body_height > 0.0
+        {
+            let port_rows = self.inputs.len().max(self.outputs.len());
+            let ports_h = if port_rows > 0 {
+                port_rows as f32 * PORT_ROW_HEIGHT + 6.0
+            } else {
+                0.0
+            };
+            return Some(Rect::new(
+                self.position.x + 8.0,
+                self.position.y + NODE_HEADER_HEIGHT + ports_h,
+                (self.width - 16.0).max(16.0),
+                *body_height,
+            ));
+        }
+        None
+    }
+
+    /// World-space resize handle rectangle at the bottom-right corner for resizable Standard nodes.
+    pub fn resize_handle_rect(&self) -> Option<Rect> {
+        if matches!(
+            self.kind,
+            NodeKind::Standard {
+                resizable: true,
+                ..
+            }
+        ) {
+            let b = self.bounds();
+            let s = 14.0;
+            Some(Rect::new(b.x + b.w - s, b.y + b.h - s, s, s))
+        } else {
+            None
         }
     }
 

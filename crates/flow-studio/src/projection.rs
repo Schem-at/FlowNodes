@@ -157,6 +157,9 @@ pub fn project_flow_to_graph(flow: &FlowDocument) -> (GraphState, FlowProjection
                 },
                 inputs: Vec::new(),
                 outputs: Vec::new(),
+                status: Default::default(),
+                status_ms: None,
+                dimmed: false,
             });
         }
     }
@@ -228,6 +231,9 @@ pub fn project_flow_to_graph(flow: &FlowDocument) -> (GraphState, FlowProjection
                 },
                 inputs: Vec::new(),
                 outputs: Vec::new(),
+                status: Default::default(),
+                status_ms: None,
+                dimmed: false,
             });
         }
     }
@@ -325,9 +331,14 @@ pub fn project_flow_to_graph(flow: &FlowDocument) -> (GraphState, FlowProjection
                 badge: Some(node.node_type.clone()),
                 accent_rgba: Some(node_accent_rgba(&node.node_type)),
                 body_height,
+                body_interactive: false,
+                resizable: matches!(node.node_type.as_str(), "output" | "preview" | "export"),
             },
             inputs,
             outputs,
+            status: Default::default(),
+            status_ms: None,
+            dimmed: false,
         });
     }
 
