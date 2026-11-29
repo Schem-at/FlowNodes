@@ -8,6 +8,7 @@ use anyhow::Result;
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use serde_json::Value;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -22,7 +23,7 @@ pub fn rgba_to_render_image(width: u32, height: u32, mut rgba: Vec<u8>) -> Optio
     if width == 0 || height == 0 || rgba.len() != (width as usize * height as usize * 4) {
         return None;
     }
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         px.swap(0, 2); // RGBA -> BGRA
     }
     let img = RgbaImage::from_raw(width, height, rgba)?;
@@ -123,6 +124,7 @@ impl ViewerData {
 }
 
 /// Decode an artifact file from disk into a typed `ViewerData` (intended to run off the UI thread).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn decode_artifact_file(path: &Path, format_hint: Option<&str>) -> Result<ViewerData> {
     let bytes = std::fs::read(path)?;
     let filename = path

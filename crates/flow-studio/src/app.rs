@@ -1,17 +1,23 @@
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::PathPromptOptions;
 use gpui::{
-    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, PathPromptOptions,
-    Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgba,
+    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgba,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_graph::{GraphCanvasEvent, GraphCanvasView, GraphHooks, NodeId, Vec2};
 use serde_json::Value;
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::bundle::{load_flow_bytes, pack_flow_bundle};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::bundle::load_flow_bytes;
+#[cfg(target_arch = "wasm32")]
+use crate::bundle::pack_flow_bundle;
 use crate::catalog::{PALETTE_PRESETS, PaletteChoice, canonical_block_id, catalog};
 use crate::flow_doc::{
     FlowDocument, FlowField, FlowType, InterfaceItem, InterfaceKind, NodeTemplate,
@@ -19,17 +25,24 @@ use crate::flow_doc::{
     normalize_interface, rename_section, reorder_interface_item, reorder_section_member,
     toggle_output_section_bundle, unmerge_section, validate_field_name,
 };
+use crate::host::{InitialContext, SampleEntry, is_web};
+#[cfg(target_arch = "wasm32")]
+use crate::host::{FileInputPayload, PickedFile};
 use crate::projection::{
     FlowProjectionMap, InlineActionCallback, InlineNodeAction, build_flow_body_renderer,
     build_flow_can_connect_hook, build_flow_section_row_renderer, project_flow_to_graph_with_run,
     sync_graph_to_flow,
 };
-use crate::runner::{FlowRunResult, run_flow_sync};
+use crate::runner::FlowRunResult;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::runner::run_flow_sync;
 use crate::theme::*;
+use crate::viewers::ViewerData;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::viewers::decode_artifact_file;
+#[cfg(target_arch = "wasm32")]
+use crate::viewers::decode_artifact_bytes;
 use crate::viewers::panel::ViewerPanelView;
-use crate::viewers::{ViewerData, decode_artifact_file};
-
-const SAMPLE_FLOWS_DIR: &str = "/Users/harrison/Documents/code/schemati/flow/flows";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RightTab {
@@ -46,12 +59,18 @@ struct AddNodeMenuState {
 
 pub struct FlowStudioView {
     flow: FlowDocument,
-    source_path: PathBuf,
+    active_sample_id: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    source_path: Option<PathBuf>,
+    flow_id: Option<String>,
+    #[allow(dead_code)]
+    can_edit: Option<bool>,
+    samples: Vec<SampleEntry>,
     projection: Arc<FlowProjectionMap>,
     canvas: Entity<GraphCanvasView>,
     viewer_panel: Entity<ViewerPanelView>,
     // Editor & Inspector inputs
-    code_input: Entity<InputState>,
+    code_input: Entity<EditorState>,
     value_input: Entity<InputState>,
     block_search_input: Entity<InputState>,
     field_name_input: Entity<InputState>,
@@ -70,22 +89,52 @@ pub struct FlowStudioView {
     auto_run: bool,
     run_generation: u64,
     is_running: bool,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    is_saving: bool,
+    dirty: bool,
     last_run: Option<FlowRunResult>,
     input_file_previews: HashMap<String, ViewerData>,
+    #[cfg(target_arch = "wasm32")]
+    uploaded_files: HashMap<String, PickedFile>,
     status: String,
-    sample_files: Vec<(String, PathBuf)>,
 }
 
 impl FlowStudioView {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(initial_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let sample_files = discover_sample_flows();
-        let bytes = std::fs::read(&initial_path).unwrap_or_else(|e| {
-            panic!("Failed to read flow file {}: {e}", initial_path.display());
-        });
-        let flow = load_flow_bytes(&bytes).unwrap_or_else(|e| {
-            panic!("Failed to parse flow {}: {e}", initial_path.display());
-        });
+        let initial = crate::host::load_native_initial_context(initial_path);
+        Self::new_from_context(initial, window, cx)
+    }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn new_web(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let placeholder = InitialContext {
+            flow: crate::host::builtin_starter_flow(),
+            active_sample_id: None,
+            flow_id: None,
+            can_edit: Some(true),
+            samples: Vec::new(),
+            status: Some(if crate::host::has_bridge() {
+                "Loading flow from Flow Studio host...".to_owned()
+            } else {
+                "Loaded starter flow (standalone mode)".to_owned()
+            }),
+        };
+        let studio = Self::new_from_context(placeholder, window, cx);
+        if crate::host::has_bridge() {
+            cx.spawn_in(window, async move |this, cx| {
+                let ctx = crate::host::web_get_initial_context().await;
+                let _ = this.update_in(cx, |studio, window, cx| {
+                    studio.apply_initial_context(ctx, window, cx);
+                });
+            })
+            .detach();
+        }
+        studio
+    }
+
+    fn new_from_context(initial: InitialContext, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let flow = initial.flow;
         let (graph, map) = project_flow_to_graph_with_run(&flow, None);
         let projection = Arc::new(map);
         let hooks = GraphHooks {
@@ -108,8 +157,8 @@ impl FlowStudioView {
         let viewer_panel = cx.new(ViewerPanelView::new);
 
         let code_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .code_editor("typescript")
+            EditorState::new(window, cx)
+                .language("typescript")
                 .line_number(true)
                 .placeholder("Select a code node to edit TypeScript / Psychoscript...")
         });
@@ -130,6 +179,7 @@ impl FlowStudioView {
                 GraphCanvasEvent::GraphChanged => {
                     sync_graph_to_flow(&canvas.read(cx).graph, &this.projection, &mut this.flow);
                     this.add_menu = None;
+                    this.mark_dirty();
                     cx.notify();
                 }
                 GraphCanvasEvent::SelectionChanged => {
@@ -187,6 +237,7 @@ impl FlowStudioView {
                 }
                 if let Some(node) = this.flow.find_node_mut(&node_id) {
                     node.set_code(updated);
+                    this.mark_dirty();
                     this.refresh_code_preview(&node_id, cx);
                 }
             }
@@ -296,17 +347,24 @@ impl FlowStudioView {
         })
         .detach();
 
-        let status = format!(
-            "Loaded {} ({} nodes, {} edges) • {} vanilla blocks ready",
-            flow.name,
-            flow.nodes.len(),
-            flow.edges.len(),
-            catalog().len()
-        );
+        let status = initial.status.unwrap_or_else(|| {
+            format!(
+                "Loaded {} ({} nodes, {} edges) • {} vanilla blocks ready",
+                flow.name,
+                flow.nodes.len(),
+                flow.edges.len(),
+                catalog().len()
+            )
+        });
 
         let mut studio = Self {
             flow,
-            source_path: initial_path,
+            active_sample_id: initial.active_sample_id,
+            #[cfg(not(target_arch = "wasm32"))]
+            source_path: initial.source_path,
+            flow_id: initial.flow_id,
+            can_edit: initial.can_edit,
+            samples: initial.samples,
             projection,
             canvas,
             viewer_panel,
@@ -328,13 +386,42 @@ impl FlowStudioView {
             auto_run: false,
             run_generation: 0,
             is_running: false,
+            is_saving: false,
+            dirty: false,
             last_run: None,
             input_file_previews: HashMap::new(),
+            #[cfg(target_arch = "wasm32")]
+            uploaded_files: HashMap::new(),
             status,
-            sample_files,
         };
         studio.sync_inspector_from_selection(window, cx);
         studio
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn apply_initial_context(
+        &mut self,
+        ctx: InitialContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.flow_id = ctx.flow_id;
+        self.can_edit = ctx.can_edit;
+        self.samples = ctx.samples;
+        let custom_status = ctx.status;
+        self.apply_loaded_flow(ctx.flow, ctx.active_sample_id, window, cx);
+        if let Some(st) = custom_status {
+            self.status = st;
+            cx.notify();
+        }
+    }
+
+    fn mark_dirty(&mut self) {
+        if !self.dirty {
+            self.dirty = true;
+            #[cfg(target_arch = "wasm32")]
+            crate::host::notify_flow_meta_changed(&self.flow.name, true);
+        }
     }
 
     fn make_inline_action_callback(cx: &Context<Self>) -> InlineActionCallback {
@@ -427,36 +514,88 @@ impl FlowStudioView {
         });
     }
 
-    fn load_flow_from_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        match std::fs::read(&path).and_then(|b| {
-            load_flow_bytes(&b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-        }) {
-            Ok(doc) => {
-                self.status = format!(
-                    "Loaded {} ({} nodes, {} edges)",
-                    doc.name,
-                    doc.nodes.len(),
-                    doc.edges.len()
-                );
-                self.flow = doc;
-                self.source_path = path;
-                self.last_run = None;
-                self.selected_output_key = None;
-                self.editing_code_node = None;
-                self.editing_value_node = None;
-                self.editing_section_id = None;
-                self.add_menu = None;
-                self.viewer_panel.update(cx, |vp, cx| {
-                    vp.set_data(String::new(), None, cx);
+    fn apply_loaded_flow(
+        &mut self,
+        doc: FlowDocument,
+        sample_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.status = format!(
+            "Loaded {} ({} nodes, {} edges)",
+            doc.name,
+            doc.nodes.len(),
+            doc.edges.len()
+        );
+        self.flow = doc;
+        self.active_sample_id = sample_id;
+        self.dirty = false;
+        self.last_run = None;
+        self.selected_output_key = None;
+        self.editing_code_node = None;
+        self.editing_value_node = None;
+        self.editing_section_id = None;
+        self.add_menu = None;
+        self.input_file_previews.clear();
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.uploaded_files.clear();
+            crate::host::notify_flow_meta_changed(&self.flow.name, false);
+        }
+        self.viewer_panel.update(cx, |vp, cx| {
+            vp.set_data(String::new(), None, cx);
+        });
+        self.reproject_canvas(true, cx);
+        self.sync_inspector_from_selection(window, cx);
+        cx.notify();
+    }
+
+    fn load_sample_entry(
+        &mut self,
+        entry: SampleEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(path) = entry.path else {
+                self.status = format!("Sample \"{}\" has no local path", entry.id);
+                cx.notify();
+                return;
+            };
+            match std::fs::read(&path).and_then(|b| {
+                load_flow_bytes(&b)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            }) {
+                Ok(doc) => {
+                    self.source_path = Some(path);
+                    self.apply_loaded_flow(doc, Some(entry.id), window, cx);
+                }
+                Err(err) => {
+                    self.status = format!("Load failed: {err}");
+                    cx.notify();
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let sample_id = entry.id.clone();
+            self.status = format!("Loading example \"{}\"...", entry.name);
+            cx.notify();
+            cx.spawn_in(window, async move |this, cx| {
+                let res = crate::host::web_load_sample(&sample_id).await;
+                let _ = this.update_in(cx, |studio, window, cx| match res {
+                    Ok(doc) => {
+                        studio.flow_id = None;
+                        studio.apply_loaded_flow(doc, Some(sample_id), window, cx);
+                    }
+                    Err(err) => {
+                        studio.status = format!("Load failed: {err}");
+                        cx.notify();
+                    }
                 });
-                self.reproject_canvas(true, cx);
-                self.sync_inspector_from_selection(window, cx);
-                cx.notify();
-            }
-            Err(err) => {
-                self.status = format!("Load failed: {err}");
-                cx.notify();
-            }
+            })
+            .detach();
         }
     }
 
@@ -600,6 +739,7 @@ impl FlowStudioView {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn prompt_input_file(&mut self, node_id: String, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -624,6 +764,7 @@ impl FlowStudioView {
                         studio.input_file_previews.insert(node_id.clone(), v);
                     }
                     studio.status = format!("Attached file: {path_str}");
+                    studio.mark_dirty();
                     studio.reproject_canvas(false, cx);
                     studio.schedule_auto_run_if_enabled(cx);
                     cx.notify();
@@ -633,11 +774,70 @@ impl FlowStudioView {
         .detach();
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn prompt_input_file(&mut self, node_id: String, cx: &mut Context<Self>) {
+        let accept = self
+            .flow
+            .find_node(&node_id)
+            .and_then(|n| n.field())
+            .map(|f| match f.field_type {
+                FlowType::Schematic { .. } => {
+                    ".schem,.litematic,.mcstructure,.nbt,.schematic,.snapshot".to_owned()
+                }
+                FlowType::Image { .. } => ".png,.jpg,.jpeg,.webp,.gif".to_owned(),
+                FlowType::File { accept, .. } => accept
+                    .map(|a| a.join(","))
+                    .unwrap_or_else(|| "*/*".to_owned()),
+                _ => "*/*".to_owned(),
+            })
+            .unwrap_or_else(|| "*/*".to_owned());
+
+        cx.spawn(async move |this, cx| {
+            match crate::host::web_pick_file(&accept).await {
+                Ok(Some(picked)) => {
+                    let ext = picked
+                        .name
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or("")
+                        .to_lowercase();
+                    let preview = decode_artifact_bytes(&picked.bytes, &picked.name, &ext).ok();
+                    let _ = this.update(cx, |studio, cx| {
+                        let name = picked.name.clone();
+                        if let Some(node) = studio.flow.find_node_mut(&node_id) {
+                            node.set_input_file_path(Some(name.clone()));
+                        }
+                        studio.uploaded_files.insert(node_id.clone(), picked);
+                        if let Some(v) = preview {
+                            studio.input_file_previews.insert(node_id.clone(), v);
+                        }
+                        studio.status = format!("Attached file: {name}");
+                        studio.mark_dirty();
+                        studio.reproject_canvas(false, cx);
+                        studio.schedule_auto_run_if_enabled(cx);
+                        cx.notify();
+                    });
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let _ = this.update(cx, |studio, cx| {
+                        studio.status = format!("File picker error: {err}");
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
     fn clear_input_file(&mut self, node_id: &str, cx: &mut Context<Self>) {
         if let Some(node) = self.flow.find_node_mut(node_id) {
             node.set_input_file_path(None);
             self.input_file_previews.remove(node_id);
+            #[cfg(target_arch = "wasm32")]
+            self.uploaded_files.remove(node_id);
             self.status = format!("Cleared file on \"{node_id}\"");
+            self.mark_dirty();
             self.reproject_canvas(false, cx);
             self.schedule_auto_run_if_enabled(cx);
             cx.notify();
@@ -739,44 +939,73 @@ impl FlowStudioView {
     fn save_export(&mut self, as_bundle: bool, cx: &mut Context<Self>) {
         sync_graph_to_flow(&self.canvas.read(cx).graph, &self.projection, &mut self.flow);
 
-        let exports_dir = PathBuf::from("/Users/harrison/RustroverProjects/FlowNodes/exports");
-        let _ = std::fs::create_dir_all(&exports_dir);
-        let stem = if self.flow.id.is_empty() {
-            "flow"
-        } else {
-            &self.flow.id
-        };
-        let dest = if as_bundle {
-            exports_dir.join(format!("{stem}.flow"))
-        } else {
-            exports_dir.join(format!("{stem}.json"))
-        };
-
-        let res = if as_bundle {
-            pack_flow_bundle(&self.flow).and_then(|bytes| {
-                std::fs::write(&dest, &bytes)?;
-                Ok(bytes.len())
-            })
-        } else {
-            self.flow.to_json_pretty().and_then(|text| {
-                std::fs::write(&dest, text.as_bytes())?;
-                Ok(text.len())
-            })
-        };
-
-        match res {
-            Ok(bytes) => {
-                self.status = format!(
-                    "Saved {} ({:.1} KiB)",
-                    dest.display(),
-                    bytes as f64 / 1024.0
-                );
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match crate::host::save_native_export(&self.flow, as_bundle) {
+                Ok(msg) => self.status = msg,
+                Err(err) => self.status = format!("Save failed: {err}"),
             }
-            Err(err) => {
-                self.status = format!("Save failed: {err}");
-            }
+            cx.notify();
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let stem = if self.flow.id.is_empty() {
+                "flow"
+            } else {
+                &self.flow.id
+            };
+            let res = if as_bundle {
+                pack_flow_bundle(&self.flow).map(|b| (format!("{stem}.flow"), b))
+            } else {
+                self.flow
+                    .to_json_pretty()
+                    .map(|t| (format!("{stem}.json"), t.into_bytes()))
+            };
+            match res {
+                Ok((filename, bytes)) => {
+                    let kib = bytes.len() as f64 / 1024.0;
+                    crate::host::download_file(&filename, &bytes);
+                    self.status = format!("Downloaded {filename} ({kib:.1} KiB)");
+                }
+                Err(err) => {
+                    self.status = format!("Export failed: {err}");
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn save_web_flow(&mut self, cx: &mut Context<Self>) {
+        sync_graph_to_flow(&self.canvas.read(cx).graph, &self.projection, &mut self.flow);
+        let json = match self.flow.to_json_pretty() {
+            Ok(s) => s,
+            Err(err) => {
+                self.status = format!("Serialize failed: {err}");
+                cx.notify();
+                return;
+            }
+        };
+        self.is_saving = true;
+        self.status = "Saving flow...".to_owned();
         cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = crate::host::web_save_flow(&json).await;
+            let _ = this.update(cx, |studio, cx| {
+                studio.is_saving = false;
+                if outcome.ok {
+                    if let Some(id) = outcome.flow_id {
+                        studio.flow_id = Some(id);
+                    }
+                    studio.dirty = false;
+                    crate::host::notify_flow_meta_changed(&studio.flow.name, false);
+                }
+                studio.status = outcome.message;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn schedule_auto_run_if_enabled(&mut self, cx: &mut Context<Self>) {
@@ -804,6 +1033,60 @@ impl FlowStudioView {
         self.run_current_flow_with_gen(run_gen, true, cx);
     }
 
+    fn apply_run_result(&mut self, result: FlowRunResult, cx: &mut Context<Self>) {
+        // Ignore stale results if a newer auto-run superseded this generation
+        if result.generation != self.run_generation {
+            return;
+        }
+        self.is_running = false;
+        if result.success {
+            if let Some(stats) = &result.stats {
+                self.status = format!(
+                    "Ran {} nodes in {:.1}ms (compile {:.1}ms, run {:.1}ms) • {} viewer(s)",
+                    stats.node_count,
+                    stats.total_ms,
+                    stats.compile_ms,
+                    stats.run_ms,
+                    result.output_viewers.len()
+                );
+            } else {
+                self.status = "Flow run completed".to_owned();
+            }
+
+            // Pick best default viewer (prefer Schematic, else Image/Grid, else first)
+            let preferred_key = self
+                .selected_output_key
+                .as_ref()
+                .filter(|k| result.output_viewers.contains_key(k.as_str()))
+                .cloned()
+                .or_else(|| {
+                    result
+                        .output_viewers
+                        .iter()
+                        .find(|(_, v)| matches!(v, ViewerData::Schematic(_)))
+                        .map(|(k, _)| k.clone())
+                })
+                .or_else(|| result.output_viewers.keys().next().cloned());
+
+            self.selected_output_key = preferred_key.clone();
+            if let Some(key) = preferred_key
+                && let Some(data) = result.output_viewers.get(&key).cloned()
+            {
+                self.viewer_panel.update(cx, |vp, cx| {
+                    vp.set_data_with_options(key, Some(data), true, cx);
+                });
+            }
+        } else {
+            self.status = format!(
+                "Flow run failed: {}",
+                result.error.as_deref().unwrap_or("unknown error")
+            );
+        }
+        self.last_run = Some(result);
+        self.reproject_canvas(false, cx);
+        cx.notify();
+    }
+
     fn run_current_flow_with_gen(
         &mut self,
         run_gen: u64,
@@ -820,67 +1103,47 @@ impl FlowStudioView {
         self.status = format!("Running {}...", flow_snapshot.name);
         cx.notify();
 
-        let task = cx
-            .background_executor()
-            .spawn(async move { run_flow_sync(&flow_snapshot, run_gen) });
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let task = cx
+                .background_executor()
+                .spawn(async move { run_flow_sync(&flow_snapshot, run_gen) });
 
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |studio, cx| {
-                // Ignore stale results if a newer auto-run superseded this generation
-                if result.generation != studio.run_generation {
-                    return;
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |studio, cx| {
+                    studio.apply_run_result(result, cx);
+                });
+            })
+            .detach();
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let inputs_json = crate::host::collect_inputs_json(&flow_snapshot);
+            let mut file_inputs = Vec::new();
+            for node in &flow_snapshot.nodes {
+                if node.is_field_node()
+                    && let Some(field) = node.field()
+                    && let Some(picked) = self.uploaded_files.get(&node.id)
+                {
+                    file_inputs.push(FileInputPayload {
+                        field_name: field.name,
+                        name: picked.name.clone(),
+                        bytes: picked.bytes.clone(),
+                    });
                 }
-                studio.is_running = false;
-                if result.success {
-                    if let Some(stats) = &result.stats {
-                        studio.status = format!(
-                            "Ran {} nodes in {:.1}ms (compile {:.1}ms, run {:.1}ms) • {} viewer(s)",
-                            stats.node_count,
-                            stats.total_ms,
-                            stats.compile_ms,
-                            stats.run_ms,
-                            result.output_viewers.len()
-                        );
-                    } else {
-                        studio.status = "Flow run completed".to_owned();
-                    }
-
-                    // Pick best default viewer (prefer Schematic, else Image/Grid, else first)
-                    let preferred_key = studio
-                        .selected_output_key
-                        .as_ref()
-                        .filter(|k| result.output_viewers.contains_key(k.as_str()))
-                        .cloned()
-                        .or_else(|| {
-                            result
-                                .output_viewers
-                                .iter()
-                                .find(|(_, v)| matches!(v, ViewerData::Schematic(_)))
-                                .map(|(k, _)| k.clone())
-                        })
-                        .or_else(|| result.output_viewers.keys().next().cloned());
-
-                    studio.selected_output_key = preferred_key.clone();
-                    if let Some(key) = preferred_key
-                        && let Some(data) = result.output_viewers.get(&key).cloned()
-                    {
-                        studio.viewer_panel.update(cx, |vp, cx| {
-                            vp.set_data_with_options(key, Some(data), true, cx);
-                        });
-                    }
-                } else {
-                    studio.status = format!(
-                        "Flow run failed: {}",
-                        result.error.as_deref().unwrap_or("unknown error")
-                    );
-                }
-                studio.last_run = Some(result);
-                studio.reproject_canvas(false, cx);
-                cx.notify();
-            });
-        })
-        .detach();
+            }
+            cx.spawn(async move |this, cx| {
+                let result =
+                    crate::host::web_run_flow(&flow_snapshot, &inputs_json, &file_inputs, run_gen)
+                        .await;
+                let _ = this.update(cx, |studio, cx| {
+                    studio.apply_run_result(result, cx);
+                });
+            })
+            .detach();
+        }
     }
 
     /// Render a typed interactive input widget for any format-3 field (`number`, `boolean`,
@@ -1759,15 +2022,14 @@ impl FlowStudioView {
         };
 
         let sample_pills: Vec<_> = self
-            .sample_files
+            .samples
             .iter()
             .take(5)
-            .map(|(name, path)| {
-                let is_active = self.source_path == *path;
-                let path_clone = path.clone();
-                let short = name.trim_end_matches(".json").to_owned();
+            .map(|entry| {
+                let is_active = self.active_sample_id.as_deref() == Some(entry.id.as_str());
+                let entry_clone = entry.clone();
                 div()
-                    .id(SharedString::from(format!("sample-{short}")))
+                    .id(SharedString::from(format!("sample-{}", entry.id)))
                     .px_2()
                     .py_1()
                     .rounded(px(4.0))
@@ -1791,11 +2053,14 @@ impl FlowStudioView {
                         rgba(TEXT_SECONDARY)
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.load_flow_from_path(path_clone.clone(), window, cx);
+                        this.load_sample_entry(entry_clone.clone(), window, cx);
                     }))
-                    .child(short)
+                    .child(entry.name.clone())
             })
             .collect();
+
+        let web_mode = is_web();
+        let run_tool_id = self.flow_id.clone();
 
         div()
             .h(px(44.0))
@@ -1812,14 +2077,34 @@ impl FlowStudioView {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .children(web_mode.then(|| {
+                        toolbar_btn(
+                            "btn-web-back",
+                            "← Tools",
+                            true,
+                            false,
+                            cx.listener(|_, _, _, _| {
+                                #[cfg(target_arch = "wasm32")]
+                                crate::host::navigate("/");
+                            }),
+                        )
+                    }))
                     .child(
                         div()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_sm()
                             .text_color(rgba(TEXT_PRIMARY))
-                            .child("Flow Studio"),
+                            .child(if self.dirty && web_mode {
+                                format!("{} •", self.flow.name)
+                            } else if web_mode && !self.flow.name.is_empty() {
+                                self.flow.name.clone()
+                            } else {
+                                "Flow Studio".to_owned()
+                            }),
                     )
-                    .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(BORDER_SUBTLE)))
+                    .children((!sample_pills.is_empty()).then(|| {
+                        div().w(px(1.0)).h(px(16.0)).bg(rgba(BORDER_SUBTLE))
+                    }))
                     .children(sample_pills),
             )
             .child(
@@ -1926,20 +2211,59 @@ impl FlowStudioView {
                         )
                     })
                     .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(BORDER_SUBTLE)))
-                    .child(toolbar_btn(
-                        "btn-save-json",
-                        "Save .json",
-                        true,
-                        false,
-                        cx.listener(|this, _, _, cx| this.save_export(false, cx)),
-                    ))
+                    .children(web_mode.then(|| {
+                        toolbar_btn(
+                            "btn-web-save",
+                            if self.is_saving { "Saving..." } else { "Save" },
+                            !self.is_saving,
+                            self.dirty,
+                            cx.listener(|_this, _, _, _cx| {
+                                #[cfg(target_arch = "wasm32")]
+                                _this.save_web_flow(_cx);
+                            }),
+                        )
+                    }))
+                    .children((!web_mode).then(|| {
+                        toolbar_btn(
+                            "btn-save-json",
+                            "Save .json",
+                            true,
+                            false,
+                            cx.listener(|this, _, _, cx| this.save_export(false, cx)),
+                        )
+                    }))
                     .child(toolbar_btn(
                         "btn-save-flow",
-                        "Save .flow",
+                        if web_mode { ".flow" } else { "Save .flow" },
                         true,
                         false,
                         cx.listener(|this, _, _, cx| this.save_export(true, cx)),
                     ))
+                    .children(run_tool_id.filter(|_| web_mode).map(|id| {
+                        toolbar_btn(
+                            "btn-web-run-tool",
+                            "Run Tool",
+                            true,
+                            false,
+                            cx.listener(move |_, _, _, _| {
+                                let _ = &id;
+                                #[cfg(target_arch = "wasm32")]
+                                crate::host::navigate(&format!("/run/{id}"));
+                            }),
+                        )
+                    }))
+                    .children(web_mode.then(|| {
+                        toolbar_btn(
+                            "btn-web-docs",
+                            "Docs",
+                            true,
+                            false,
+                            cx.listener(|_, _, _, _| {
+                                #[cfg(target_arch = "wasm32")]
+                                crate::host::open_docs();
+                            }),
+                        )
+                    }))
                     .child(
                         div()
                             .id("btn-autorun")
@@ -2477,7 +2801,7 @@ impl FlowStudioView {
                     div()
                         .flex_1()
                         .min_h(px(360.0))
-                        .child(Input::new(&self.code_input).h_full()),
+                        .child(Editor::new(&self.code_input).h_full()),
                 );
         } else if matches!(node.node_type.as_str(), "output" | "preview" | "export") {
             let has_viewer = self
@@ -3453,23 +3777,4 @@ fn toolbar_btn(
     } else {
         el
     }
-}
-
-fn discover_sample_flows() -> Vec<(String, PathBuf)> {
-    let preferred = [
-        "sdf-playground.json",
-        "island-cabin-builder.json",
-        "build-animation.json",
-        "circuit-lab.json",
-        "skin-statue.json",
-    ];
-    let dir = PathBuf::from(SAMPLE_FLOWS_DIR);
-    let mut out = Vec::new();
-    for name in preferred {
-        let p = dir.join(name);
-        if p.exists() {
-            out.push((name.to_owned(), p));
-        }
-    }
-    out
 }

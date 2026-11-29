@@ -66,6 +66,12 @@ pub const PIGMENT_LIST: u32 = 0x7b84b8ff;
 pub const PIGMENT_OBJECT: u32 = 0xb8a45cff;
 pub const PIGMENT_UNKNOWN: u32 = 0x7a7a84ff;
 
-// --- 3D Schematic Studio Viewport Backdrop (linear RGB for WGPU clear color) ---
+// --- 3D Schematic Studio Viewport Backdrop ---
+#[cfg(not(target_arch = "wasm32"))]
 pub const VIEWPORT_3D_BG_LINEAR: [f32; 4] = [0.0056, 0.0056, 0.0065, 1.0]; // ~#111113 in sRGB
+#[cfg(not(target_arch = "wasm32"))]
 pub const VIEWPORT_3D_GRID_LINEAR: [f32; 4] = [0.22, 0.22, 0.25, 0.42];
+#[cfg(target_arch = "wasm32")]
+pub const VIEWPORT_3D_BG_SRGB: [u8; 3] = [17, 17, 19]; // #111113
+#[cfg(target_arch = "wasm32")]
+pub const VIEWPORT_3D_GRID_SRGB: [u8; 3] = [42, 42, 48]; // #2a2a30

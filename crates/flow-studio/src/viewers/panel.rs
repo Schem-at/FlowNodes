@@ -1,8 +1,8 @@
 use gpui::{
     Bounds, ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta,
-    ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, img,
-    px, rgba, RenderImage,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent,
+    SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, img, px, rgba,
+    RenderImage,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -148,7 +148,7 @@ impl ViewerPanelView {
 
     fn handle_orbit_scroll(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         _w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -164,6 +164,7 @@ impl ViewerPanelView {
         cx.notify();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn prompt_save_bytes(&mut self, suggested_name: String, bytes: Vec<u8>, cx: &mut Context<Self>) {
         let dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let receiver = cx.prompt_for_new_path(&dir, Some(&suggested_name));
@@ -188,6 +189,14 @@ impl ViewerPanelView {
             }
         })
         .detach();
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn prompt_save_bytes(&mut self, suggested_name: String, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        let kib = bytes.len() as f64 / 1024.0;
+        crate::host::download_file(&suggested_name, &bytes);
+        self.note = Some(format!("Downloaded {suggested_name} ({kib:.1} KiB)"));
+        cx.notify();
     }
 }
 
@@ -326,7 +335,7 @@ impl Render for ViewerPanelView {
                             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_orbit_down))
                             .on_mouse_move(cx.listener(Self::handle_orbit_move))
                             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_orbit_up))
-                            .on_scroll_wheel(cx.listener(Self::handle_orbit_scroll))
+                            .on_scroll(cx.listener(Self::handle_orbit_scroll))
                             .child(
                                 canvas(
                                     move |bounds, _, _| {

@@ -11,8 +11,9 @@ license = "Apache-2.0 OR MIT"
 authors = ["Harrison"]
 
 [workspace.dependencies]
-gpui = "0.2.2"
-gpui-component = { version = "0.5.1", features = ["tree-sitter-languages"] }
+gpui = { package = "gpui-pre", version = "=0.3.14", default-features = false }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false, features = ["font-kit", "wayland", "runtime_shaders"] }
+gpui-component = { version = "0.11.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"

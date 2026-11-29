@@ -1,20 +1,29 @@
+#[cfg(not(target_arch = "wasm32"))]
 use anyhow::Context;
 use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::Command;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::flow_doc::FlowDocument;
-use crate::viewers::{ViewerData, data::viewer_from_json, decode_artifact_file};
+use crate::viewers::{ViewerData, data::viewer_from_json};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::viewers::decode_artifact_file;
 
+#[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_FLOW_CLI: &str =
     "/Users/harrison/Documents/code/schemati/flow/packages/runtime/dist/flow-cli.mjs";
+#[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_NUCLEATION_BUNDLE: &str =
     "/Users/harrison/Documents/code/schemati/flow/packages/runtime/dist/nucleation/index.bundle.mjs";
 
+#[cfg(not(target_arch = "wasm32"))]
 static RUN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -39,6 +48,7 @@ pub struct RunLogEntry {
     pub message: String,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, Deserialize)]
 pub struct WrittenArtifact {
     pub key: String,
@@ -79,10 +89,40 @@ pub struct FlowRunResult {
     pub node_viewers: HashMap<String, ViewerData>,
     /// Per-node execution traces (`ms`, `status`, `value`).
     pub trace: HashMap<String, NodeTraceEntry>,
-    /// Temp directory containing this run's exported artifacts (for Save As / inspection).
+    /// Temp directory containing this run's exported artifacts (native only).
+    #[cfg(not(target_arch = "wasm32"))]
     pub out_dir: Option<PathBuf>,
 }
 
+/// Map decoded output viewers onto matching output / preview / export canvas node IDs,
+/// and populate traced JSON values for non-output nodes.
+pub fn map_viewers_to_nodes(flow: &FlowDocument, res: &mut FlowRunResult) {
+    if !res.success {
+        return;
+    }
+    for node in &flow.nodes {
+        if matches!(node.node_type.as_str(), "output" | "preview" | "export") {
+            let label = node.label();
+            let stripped = node.id.strip_prefix("out-").unwrap_or(&node.id);
+            if let Some(viewer) = res
+                .output_viewers
+                .get(&label)
+                .or_else(|| res.output_viewers.get(stripped))
+                .or_else(|| res.output_viewers.get(&node.id))
+            {
+                res.node_viewers.insert(node.id.clone(), viewer.clone());
+            }
+        }
+    }
+    for (node_id, entry) in &res.trace {
+        if !res.node_viewers.contains_key(node_id) && !entry.value.is_null() {
+            res.node_viewers
+                .insert(node_id.clone(), viewer_from_json(&entry.value));
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Deserialize)]
 struct CliJsonPayload {
     #[serde(default)]
@@ -97,6 +137,7 @@ struct CliJsonPayload {
     trace: HashMap<String, NodeTraceEntry>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn find_flow_cli() -> Option<(PathBuf, Option<PathBuf>)> {
     if let Ok(custom) = std::env::var("FLOW_CLI_PATH") {
         let p = PathBuf::from(custom);
@@ -116,6 +157,7 @@ fn find_flow_cli() -> Option<(PathBuf, Option<PathBuf>)> {
     None
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn value_to_cli_arg(val: &Value) -> String {
     match val {
         Value::String(s) => s.clone(),
@@ -126,6 +168,7 @@ fn value_to_cli_arg(val: &Value) -> String {
 /// Execute `flow` synchronously off the UI thread with `--out-dir`, `--trace`, and `--json`,
 /// then decode every produced binary/JSON artifact into ready-to-display `ViewerData` (including
 /// 3D `SchematicModel` + pre-rendered thumbnail `Arc<RenderImage>`).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run_flow_sync(flow: &FlowDocument, generation: u64) -> FlowRunResult {
     let run_seq = RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
     let stem = if flow.id.is_empty() { "graph" } else { &flow.id };
@@ -186,35 +229,11 @@ pub fn run_flow_sync(flow: &FlowDocument, generation: u64) -> FlowRunResult {
     }
 
     let mut res = run_flow_file_sync(&flow_path, &out_dir, &input_args, generation);
-
-    // Map decoded output viewers to matching output / preview node IDs on the canvas.
-    if res.success {
-        for node in &flow.nodes {
-            if matches!(node.node_type.as_str(), "output" | "preview" | "export") {
-                let label = node.label();
-                let stripped = node.id.strip_prefix("out-").unwrap_or(&node.id);
-                if let Some(viewer) = res
-                    .output_viewers
-                    .get(&label)
-                    .or_else(|| res.output_viewers.get(stripped))
-                    .or_else(|| res.output_viewers.get(&node.id))
-                {
-                    res.node_viewers.insert(node.id.clone(), viewer.clone());
-                }
-            }
-        }
-        // Also populate traced values for non-output nodes that don't have a richer binary viewer yet.
-        for (node_id, entry) in &res.trace {
-            if !res.node_viewers.contains_key(node_id) && !entry.value.is_null() {
-                res.node_viewers
-                    .insert(node_id.clone(), viewer_from_json(&entry.value));
-            }
-        }
-    }
-
+    map_viewers_to_nodes(flow, &mut res);
     res
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run_flow_file_sync(
     path: &Path,
     out_dir: &Path,
@@ -253,6 +272,7 @@ pub fn run_flow_file_sync(
     result
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn execute_command(mut cmd: Command, label: &str, generation: u64) -> FlowRunResult {
     let output = match cmd.output().with_context(|| format!("failed to spawn {label}")) {
         Ok(o) => o,
@@ -282,7 +302,6 @@ fn execute_command(mut cmd: Command, label: &str, generation: u64) -> FlowRunRes
         }
 
         let mut output_viewers = IndexMap::new();
-        // Decode every written binary/JSON artifact off-thread right here!
         for art in &payload.written {
             let p = Path::new(&art.path);
             let hint = if art.format.is_empty() {
@@ -299,7 +318,6 @@ fn execute_command(mut cmd: Command, label: &str, generation: u64) -> FlowRunRes
                 }
             }
         }
-        // Any scalar/JSON outputs not written as separate files still get structured viewers.
         if let Some(obj) = payload.outputs.as_object() {
             for (k, v) in obj {
                 if !output_viewers.contains_key(k) {
@@ -353,7 +371,7 @@ fn execute_command(mut cmd: Command, label: &str, generation: u64) -> FlowRunRes
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::bundle::load_flow_bytes;
@@ -374,7 +392,6 @@ mod tests {
         assert_eq!(stats.node_count, 6);
         assert!(!res.trace.is_empty(), "expected per-node trace timings");
 
-        // Verify the produced .schem file was decoded into a renderable 3D SchematicModel!
         match res.output_viewers.get("schematic") {
             Some(ViewerData::Schematic(model)) => {
                 assert!(model.voxel_count > 1000);

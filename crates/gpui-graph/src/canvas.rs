@@ -2,7 +2,7 @@ use gpui::{
     AnyElement, Bounds, Context, ElementId, EventEmitter, FocusHandle, Focusable, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, ScrollDelta,
-    ScrollWheelEvent, SharedString, Styled, Window, canvas, div, fill, point, px, quad, rgba, size,
+    ScrollEvent, SharedString, Styled, Window, canvas, div, fill, point, px, quad, rgba, size,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -491,7 +491,7 @@ impl GraphCanvasView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         let local = self.window_to_local(event.position);
         let world = self.viewport.screen_to_world(local);
 
@@ -1107,7 +1107,7 @@ impl GraphCanvasView {
 
     fn handle_scroll_wheel(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2078,7 +2078,7 @@ impl Render for GraphCanvasView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::handle_mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_mouse_up))
-            .on_scroll_wheel(cx.listener(Self::handle_scroll_wheel))
+            .on_scroll(cx.listener(Self::handle_scroll_wheel))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_key_up(cx.listener(Self::handle_key_up))
             .child(bg_canvas)
