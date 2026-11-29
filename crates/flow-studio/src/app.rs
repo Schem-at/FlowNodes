@@ -160,6 +160,8 @@ impl FlowStudioView {
 
         let canvas = cx.new(|cx| {
             let mut view = GraphCanvasView::new(graph, cx);
+            view.theme.font_family = Some(FONT_SANS.into());
+            view.theme.mono_font_family = Some(FONT_MONO.into());
             view.set_hooks(hooks);
             view.set_body_renderer(body_renderer);
             view.set_section_row_renderer(section_row_renderer);
@@ -1351,6 +1353,7 @@ impl FlowStudioView {
                                 .border_color(rgba(BORDER_CONTROL))
                                 .flex()
                                 .justify_center()
+                                .font_family(FONT_MONO)
                                 .text_xs()
                                 .text_color(rgba(TEXT_PRIMARY))
                                 .child(if is_int {
@@ -1570,11 +1573,17 @@ impl FlowStudioView {
                                     next.iter().cloned().map(Value::String).collect();
                                 this.set_node_value(&nid_s, Value::Array(arr), cx);
                             }))
-                            .child(if active {
-                                format!("✓ {label}")
-                            } else {
-                                label
-                            })
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .children(active.then(|| {
+                                div()
+                                    .w(px(5.5))
+                                    .h(px(5.5))
+                                    .rounded_full()
+                                    .bg(rgba(SEMANTIC_OK))
+                            }))
+                            .child(label)
                     })
                     .collect();
                 div().flex().flex_wrap().gap_1().children(chips).into_any_element()
@@ -1626,6 +1635,7 @@ impl FlowStudioView {
                             )
                             .child(
                                 div()
+                                    .font_family(FONT_MONO)
                                     .text_color(rgba(TEXT_PRIMARY))
                                     .child(format!("{}:{:.0}", axes[axis], cur[axis])),
                             )
@@ -3061,7 +3071,17 @@ impl FlowStudioView {
                                                 cx.notify();
                                             }
                                         }))
-                                        .child(if req_on { "✓ Required" } else { "Required" }),
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .children(req_on.then(|| {
+                                            div()
+                                                .w(px(5.5))
+                                                .h(px(5.5))
+                                                .rounded_full()
+                                                .bg(rgba(SEMANTIC_OK))
+                                        }))
+                                        .child("Required"),
                                 )
                                 .child(
                                     div()
@@ -3085,7 +3105,17 @@ impl FlowStudioView {
                                                 cx.notify();
                                             }
                                         }))
-                                        .child(if adv_on { "✓ Advanced" } else { "Advanced" }),
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .children(adv_on.then(|| {
+                                            div()
+                                                .w(px(5.5))
+                                                .h(px(5.5))
+                                                .rounded_full()
+                                                .bg(rgba(SEMANTIC_OK))
+                                        }))
+                                        .child("Advanced"),
                                 ),
                         )
                         .children(field.when.as_ref().map(|w| {
@@ -3110,6 +3140,7 @@ impl FlowStudioView {
                     .bg(rgba(BG_INSET))
                     .border_1()
                     .border_color(rgba(BORDER_SUBTLE))
+                    .font_family(FONT_MONO)
                     .text_xs()
                     .text_color(rgba(TEXT_SECONDARY))
                     .overflow_hidden()
@@ -3695,8 +3726,10 @@ impl FlowStudioView {
                     )
                     .children(is_active.then(|| {
                         div()
-                            .text_color(rgba(SEMANTIC_OK))
-                            .child("✓")
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(rgba(SEMANTIC_OK))
                     }))
             })
             .collect();
@@ -3842,6 +3875,7 @@ impl Render for FlowStudioView {
             .relative()
             .flex()
             .flex_col()
+            .font_family(FONT_SANS)
             .bg(rgba(BG_APP))
             .text_color(rgba(TEXT_PRIMARY))
             .child(self.render_toolbar(cx))

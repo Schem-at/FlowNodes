@@ -8,10 +8,60 @@ pub mod runner;
 pub mod theme;
 pub mod viewers;
 
+fn register_studio_fonts(cx: &mut gpui::App) {
+    let fonts: Vec<std::borrow::Cow<'static, [u8]>> = vec![
+        std::borrow::Cow::Borrowed(
+            include_bytes!("../assets/fonts/geist/Geist-Regular.ttf").as_slice(),
+        ),
+        std::borrow::Cow::Borrowed(
+            include_bytes!("../assets/fonts/geist/Geist-Medium.ttf").as_slice(),
+        ),
+        std::borrow::Cow::Borrowed(
+            include_bytes!("../assets/fonts/geist/Geist-SemiBold.ttf").as_slice(),
+        ),
+        std::borrow::Cow::Borrowed(
+            include_bytes!("../assets/fonts/geist/Geist-Bold.ttf").as_slice(),
+        ),
+        std::borrow::Cow::Borrowed(
+            include_bytes!("../assets/fonts/geist/GeistMono-Regular.ttf").as_slice(),
+        ),
+        std::borrow::Cow::Borrowed(
+            include_bytes!("../assets/fonts/geist/GeistMono-Medium.ttf").as_slice(),
+        ),
+        std::borrow::Cow::Borrowed(
+            include_bytes!("../assets/fonts/geist/GeistMono-SemiBold.ttf").as_slice(),
+        ),
+        std::borrow::Cow::Borrowed(
+            include_bytes!("../assets/fonts/geist/GeistMono-Bold.ttf").as_slice(),
+        ),
+        // On wasm32, gpui_web maps `.SystemUIFont` to `"IBM Plex Sans"` during
+        // framework initialization; keep Regular embedded as a fallback safety net.
+        #[cfg(target_arch = "wasm32")]
+        std::borrow::Cow::Borrowed(
+            include_bytes!("../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf").as_slice(),
+        ),
+    ];
+    if let Err(error) = cx.text_system().add_fonts(fonts) {
+        #[cfg(target_arch = "wasm32")]
+        log::error!("failed to load studio fonts: {error:#}");
+        #[cfg(not(target_arch = "wasm32"))]
+        eprintln!("failed to load studio fonts: {error:#}");
+    }
+}
+
+fn configure_studio_theme(cx: &mut gpui::App) {
+    gpui_component::init(cx);
+    gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
+    gpui_component::Theme::update(cx, |theme| {
+        theme.font_family = crate::theme::FONT_SANS.into();
+        theme.mono_font_family = crate::theme::FONT_MONO.into();
+    });
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_native() {
     use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
-    use gpui_component::{Root, Theme, ThemeMode};
+    use gpui_component::Root;
     use std::path::PathBuf;
 
     use crate::app::FlowStudioView;
@@ -25,8 +75,8 @@ pub fn run_native() {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_FLOW_PATH));
 
     gpui_platform::application().run(move |cx: &mut App| {
-        gpui_component::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
+        register_studio_fonts(cx);
+        configure_studio_theme(cx);
 
         let bounds = Bounds::centered(None, size(px(1480.0), px(900.0)), cx);
         let path = initial_path.clone();
@@ -65,20 +115,8 @@ pub fn start_flow_studio() -> Result<(), wasm_bindgen::JsValue> {
 
     let handle = gpui_platform::single_threaded_web().run_embedded(|cx: &mut gpui::App| {
         use gpui::AppContext as _;
-        // The web platform starts with an empty font database; without fonts the
-        // first text layout panics. IBM Plex Sans is the web text system's fallback family.
-        let fonts: Vec<std::borrow::Cow<'static, [u8]>> = vec![
-            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf").as_slice()),
-            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/ibm-plex-sans/IBMPlexSans-Medium.ttf").as_slice()),
-            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf").as_slice()),
-            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/ibm-plex-sans/IBMPlexSans-Bold.ttf").as_slice()),
-            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf").as_slice()),
-        ];
-        if let Err(error) = cx.text_system().add_fonts(fonts) {
-            log::error!("failed to load application fonts: {error:#}");
-        }
-        gpui_component::init(cx);
-        gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
+        register_studio_fonts(cx);
+        configure_studio_theme(cx);
 
         cx.open_window(gpui::WindowOptions::default(), |window, cx| {
             let studio = cx.new(|cx| crate::app::FlowStudioView::new_web(window, cx));

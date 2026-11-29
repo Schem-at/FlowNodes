@@ -1660,6 +1660,10 @@ impl GraphCanvasView {
                                                         .border_1()
                                                         .border_color(rgba(0x232327ff))
                                                         .text_size(px(font_xs))
+                                                        .when_some(
+                                                            self.theme.mono_font_family.clone(),
+                                                            |el, f| el.font_family(f),
+                                                        )
                                                         .text_color(self.theme.node_text)
                                                         .child(val.clone()),
                                                 )
@@ -1813,6 +1817,10 @@ impl GraphCanvasView {
                                 el.child(
                                     div()
                                         .text_size(px(font_badge))
+                                        .when_some(
+                                            self.theme.mono_font_family.clone(),
+                                            |el, f| el.font_family(f),
+                                        )
                                         .text_color(self.theme.node_muted_text)
                                         .child(tm),
                                 )
@@ -2071,6 +2079,7 @@ impl Render for GraphCanvasView {
             .relative()
             .overflow_hidden()
             .bg(self.theme.canvas_bg)
+            .when_some(self.theme.font_family.clone(), |el, f| el.font_family(f))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::handle_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
@@ -2097,6 +2106,9 @@ impl Render for GraphCanvasView {
                     .border_1()
                     .border_color(self.theme.node_border)
                     .text_xs()
+                    .when_some(self.theme.mono_font_family.clone(), |el, f| {
+                        el.font_family(f)
+                    })
                     .text_color(self.theme.node_muted_text)
                     .child(hud_text),
             )

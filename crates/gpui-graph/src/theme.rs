@@ -1,4 +1,4 @@
-use gpui::{Hsla, rgba};
+use gpui::{Hsla, SharedString, rgba};
 
 /// Visual palette and layout tokens for `gpui-graph`.
 #[derive(Clone, Debug)]
@@ -28,6 +28,8 @@ pub struct GraphTheme {
     pub status_error: Hsla,
     pub status_pruned: Hsla,
     pub grid_spacing: f32,
+    pub font_family: Option<SharedString>,
+    pub mono_font_family: Option<SharedString>,
 }
 
 impl Default for GraphTheme {
@@ -65,6 +67,8 @@ impl GraphTheme {
             status_error: rgba(0xd16969ff).into(),
             status_pruned: rgba(0x5c5c64ff).into(),
             grid_spacing: 24.0,
+            font_family: None,
+            mono_font_family: None,
         }
     }
 }

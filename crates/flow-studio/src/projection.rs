@@ -694,6 +694,7 @@ fn render_inline_field_control(
                             })
                             .flex()
                             .justify_center()
+                            .font_family(FONT_MONO)
                             .text_size(px(font_sm))
                             .text_color(rgba(TEXT_PRIMARY))
                             .child(if is_int {
@@ -1098,6 +1099,7 @@ pub fn build_flow_body_renderer(
                 .bg(rgba(BG_INSET))
                 .border_1()
                 .border_color(rgba(BORDER_SUBTLE))
+                .font_family(FONT_MONO)
                 .flex()
                 .flex_col()
                 .justify_center()
@@ -1140,6 +1142,7 @@ pub fn build_flow_body_renderer(
             }
             container = container.child(
                 div()
+                    .font_family(FONT_MONO)
                     .text_size(px(font_sz))
                     .text_color(rgba(TEXT_SECONDARY))
                     .truncate()
@@ -1160,6 +1163,7 @@ pub fn build_flow_body_renderer(
                     .border_color(rgba(BORDER_SUBTLE))
                     .flex()
                     .items_center()
+                    .font_family(FONT_MONO)
                     .text_size(px(font_sz))
                     .text_color(rgba(TEXT_PRIMARY))
                     .truncate()

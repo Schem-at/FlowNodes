@@ -324,6 +324,7 @@ impl Render for ViewerPanelView {
             )
             .child(
                 div()
+                    .font_family(FONT_MONO)
                     .text_xs()
                     .text_color(rgba(TEXT_MUTED))
                     .child(data.short_summary()),
@@ -380,6 +381,7 @@ impl Render for ViewerPanelView {
                             )
                             .child(
                                 div()
+                                    .font_family(FONT_MONO)
                                     .text_color(rgba(TEXT_MUTED))
                                     .child(format!("{} ({:.0}%)", stat.count, pct)),
                             )
@@ -830,6 +832,7 @@ impl Render for ViewerPanelView {
                     )
                     .child(
                         div()
+                            .font_family(FONT_MONO)
                             .text_xs()
                             .text_color(rgba(TEXT_MUTED))
                             .child(format!(
@@ -900,6 +903,7 @@ impl Render for ViewerPanelView {
                             .bg(rgba(BG_INSET))
                             .border_1()
                             .border_color(rgba(BORDER_SUBTLE))
+                            .font_family(FONT_MONO)
                             .text_xs()
                             .overflow_hidden()
                             .child(
@@ -938,6 +942,7 @@ impl Render for ViewerPanelView {
                             .bg(rgba(BG_INSET))
                             .border_1()
                             .border_color(rgba(BORDER_SUBTLE))
+                            .font_family(FONT_MONO)
                             .text_xs()
                             .text_color(rgba(TEXT_PRIMARY))
                             .overflow_hidden()
@@ -1018,6 +1023,7 @@ impl Render for ViewerPanelView {
                             .bg(rgba(BG_INSET))
                             .border_1()
                             .border_color(rgba(BORDER_SUBTLE))
+                            .font_family(FONT_MONO)
                             .flex()
                             .flex_col()
                             .overflow_hidden()
@@ -1076,6 +1082,7 @@ impl Render for ViewerPanelView {
                             .bg(rgba(BG_INSET))
                             .border_1()
                             .border_color(rgba(BORDER_SUBTLE))
+                            .font_family(FONT_MONO)
                             .text_xs()
                             .text_color(rgba(TEXT_PRIMARY))
                             .overflow_hidden()

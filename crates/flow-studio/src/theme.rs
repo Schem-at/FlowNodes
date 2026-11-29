@@ -21,6 +21,9 @@ pub const BORDER_STRONG: u32 = 0x46464eff;
 pub const BORDER_ACTIVE: u32 = 0x52525cff;
 
 // --- Typography ---
+pub const FONT_SANS: &str = "Geist";
+pub const FONT_MONO: &str = "Geist Mono";
+
 pub const TEXT_PRIMARY: u32 = 0xececefff;
 pub const TEXT_SECONDARY: u32 = 0xa1a1aaff;
 pub const TEXT_MUTED: u32 = 0x6e6e77ff;
