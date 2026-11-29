@@ -1,8 +1,9 @@
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::PathPromptOptions;
 use gpui::{
-    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgba,
+    AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled,
+    Window, div, px, rgba,
 };
 use gpui_component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_graph::{GraphCanvasEvent, GraphCanvasView, GraphHooks, NodeId, Vec2};
@@ -11,7 +12,7 @@ use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -19,6 +20,10 @@ use crate::bundle::load_flow_bytes;
 #[cfg(target_arch = "wasm32")]
 use crate::bundle::pack_flow_bundle;
 use crate::catalog::{PALETTE_PRESETS, PaletteChoice, canonical_block_id, catalog};
+use crate::code_editor::{
+    EditorNodeContext, PortHint, ScriptDiagnosticsSummary, active_signature_hint,
+    analyze_flow_script, configure_flow_editor,
+};
 use crate::flow_doc::{
     FlowDocument, FlowField, FlowType, InterfaceItem, InterfaceKind, NodeTemplate,
     create_node_from_template, extract_node_ports, is_field_visible, merge_fields,
@@ -71,6 +76,9 @@ pub struct FlowStudioView {
     viewer_panel: Entity<ViewerPanelView>,
     // Editor & Inspector inputs
     code_input: Entity<EditorState>,
+    editor_node_ctx: Arc<RwLock<EditorNodeContext>>,
+    editor_diag_summary: ScriptDiagnosticsSummary,
+    editor_soft_wrap: bool,
     value_input: Entity<InputState>,
     block_search_input: Entity<InputState>,
     field_name_input: Entity<InputState>,
@@ -84,6 +92,8 @@ pub struct FlowStudioView {
     suppress_editor_sync: bool,
     // Studio UI state
     active_tab: RightTab,
+    sidebar_width: f32,
+    sidebar_resizing: Option<(Pixels, f32)>,
     selected_output_key: Option<String>,
     add_menu: Option<AddNodeMenuState>,
     examples_menu_open: bool,
@@ -170,11 +180,20 @@ impl FlowStudioView {
 
         let viewer_panel = cx.new(ViewerPanelView::new);
 
+        let editor_node_ctx = Arc::new(RwLock::new(EditorNodeContext::default()));
+        let editor_ctx_for_state = editor_node_ctx.clone();
         let code_input = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut state = EditorState::new(window, cx)
                 .language("typescript")
                 .line_number(true)
-                .placeholder("Select a code node to edit TypeScript / Psychoscript...")
+                .searchable(true)
+                .soft_wrap(true)
+                .folding(true)
+                .auto_close(true)
+                .smart_indent(true)
+                .placeholder("Select a code node to edit TypeScript / Psychoscript...");
+            configure_flow_editor(&mut state, editor_ctx_for_state, cx);
+            state
         });
         let value_input = cx.new(|cx| InputState::new(window, cx).placeholder("Field value..."));
         let block_search_input =
@@ -258,6 +277,7 @@ impl FlowStudioView {
                     node.set_code(updated);
                     this.mark_dirty();
                     this.refresh_code_preview(&node_id, cx);
+                    this.refresh_code_diagnostics(cx);
                 }
             }
         })
@@ -388,6 +408,9 @@ impl FlowStudioView {
             canvas,
             viewer_panel,
             code_input,
+            editor_node_ctx,
+            editor_diag_summary: ScriptDiagnosticsSummary::default(),
+            editor_soft_wrap: true,
             value_input,
             block_search_input,
             field_name_input,
@@ -400,6 +423,8 @@ impl FlowStudioView {
             block_search_query: String::new(),
             suppress_editor_sync: false,
             active_tab: RightTab::ToolForm,
+            sidebar_width: 460.0,
+            sidebar_resizing: None,
             selected_output_key: None,
             add_menu: None,
             examples_menu_open: false,
@@ -499,6 +524,68 @@ impl FlowStudioView {
                 canvas.replace_graph_silent(graph, cx);
             }
         });
+    }
+
+    fn refresh_code_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let node_ctx = self
+            .editor_node_ctx
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let (diags, summary) = {
+            let state = self.code_input.read(cx);
+            analyze_flow_script(state.text(), &node_ctx)
+        };
+        self.editor_diag_summary = summary;
+        self.code_input.update(cx, |editor, cx| {
+            let rope = editor.text().clone();
+            if let Some(set) = editor.diagnostics_mut() {
+                set.reset(&rope);
+                set.extend(diags);
+            }
+            cx.notify();
+        });
+    }
+
+    fn handle_sidebar_resize_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((start_x, start_w)) = self.sidebar_resizing else {
+            return;
+        };
+        let dx: f32 = (start_x - event.position.x).into();
+        let win_w: f32 = window.viewport_size().width.into();
+        let max_w = (win_w - 260.0).clamp(480.0, 1120.0);
+        let next_w = (start_w + dx).clamp(320.0, max_w);
+        if (next_w - self.sidebar_width).abs() >= 0.5 {
+            self.sidebar_width = next_w;
+            cx.notify();
+        }
+    }
+
+    fn handle_sidebar_resize_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar_resizing.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn toggle_sidebar_width(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let win_w: f32 = window.viewport_size().width.into();
+        let wide_target = (win_w * 0.54).clamp(640.0, 860.0);
+        if self.sidebar_width >= 580.0 {
+            self.sidebar_width = 460.0;
+        } else {
+            self.sidebar_width = wide_target;
+        }
+        cx.notify();
     }
 
     fn refresh_code_preview(&mut self, node_id: &str, cx: &mut Context<Self>) {
@@ -685,6 +772,31 @@ impl FlowStudioView {
         if let Some(node) = self.flow.find_node(&id).cloned() {
             if node.node_type == "code" {
                 let code = node.code().unwrap_or("").to_owned();
+                let ports = extract_node_ports(&node);
+                if let Ok(mut guard) = self.editor_node_ctx.write() {
+                    *guard = EditorNodeContext {
+                        node_id: id.clone(),
+                        node_title: node.label(),
+                        inputs: ports
+                            .inputs
+                            .into_iter()
+                            .map(|p| PortHint {
+                                id: p.id,
+                                label: p.label,
+                                type_name: p.flow_type.display_name(),
+                            })
+                            .collect(),
+                        outputs: ports
+                            .outputs
+                            .into_iter()
+                            .map(|p| PortHint {
+                                id: p.id,
+                                label: p.label,
+                                type_name: p.flow_type.display_name(),
+                            })
+                            .collect(),
+                    };
+                }
                 self.editing_code_node = Some(id);
                 if self.code_input.read(cx).value().as_ref() != code.as_str() {
                     self.suppress_editor_sync = true;
@@ -693,6 +805,7 @@ impl FlowStudioView {
                     });
                     self.suppress_editor_sync = false;
                 }
+                self.refresh_code_diagnostics(cx);
                 return;
             }
             if node.is_field_node() {
@@ -2850,18 +2963,195 @@ impl FlowStudioView {
             );
 
         if node.node_type == "code" {
+            let diag = self.editor_diag_summary;
+            let (diag_label, diag_color) = if diag.errors > 0 {
+                (
+                    format!(
+                        "{} err{}",
+                        diag.errors,
+                        if diag.warnings > 0 {
+                            format!(", {} warn", diag.warnings)
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    SEMANTIC_ERR,
+                )
+            } else if diag.warnings > 0 {
+                (format!("{} warn", diag.warnings), SEMANTIC_WARN)
+            } else {
+                ("OK".to_owned(), SEMANTIC_OK)
+            };
+
+            let sig_hint = {
+                let st = self.code_input.read(cx);
+                let src = st.value();
+                active_signature_hint(src.as_ref(), st.cursor())
+            };
+            let wrap_on = self.editor_soft_wrap;
+            let is_wide = self.sidebar_width >= 580.0;
+
             panel = panel
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(rgba(TEXT_MUTED))
-                        .child("Code Editor (TypeScript / Psychoscript — live synced):"),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgba(TEXT_MUTED))
+                                        .child("TypeScript / Psychoscript"),
+                                )
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(3.0))
+                                        .bg(rgba(BG_SURFACE))
+                                        .border_1()
+                                        .border_color(rgba(BORDER_SUBTLE))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_xs()
+                                        .font_family(FONT_MONO)
+                                        .text_color(rgba(diag_color))
+                                        .child(
+                                            div()
+                                                .w(px(5.0))
+                                                .h(px(5.0))
+                                                .rounded_full()
+                                                .bg(rgba(diag_color)),
+                                        )
+                                        .child(diag_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id("code-btn-suggest")
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(3.0))
+                                        .cursor_pointer()
+                                        .bg(rgba(BG_SURFACE))
+                                        .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                        .border_1()
+                                        .border_color(rgba(BORDER_CONTROL))
+                                        .text_xs()
+                                        .text_color(rgba(TEXT_SECONDARY))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.code_input.update(cx, |editor, cx| {
+                                                editor.focus(window, cx);
+                                                editor.show_completions(window, cx);
+                                            });
+                                        }))
+                                        .child("Suggest"),
+                                )
+                                .child(
+                                    div()
+                                        .id("code-btn-wrap")
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(3.0))
+                                        .cursor_pointer()
+                                        .bg(if wrap_on {
+                                            rgba(BG_SURFACE_ACTIVE)
+                                        } else {
+                                            rgba(BG_SURFACE)
+                                        })
+                                        .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                        .border_1()
+                                        .border_color(if wrap_on {
+                                            rgba(BORDER_ACTIVE)
+                                        } else {
+                                            rgba(BORDER_CONTROL)
+                                        })
+                                        .text_xs()
+                                        .text_color(if wrap_on {
+                                            rgba(TEXT_PRIMARY)
+                                        } else {
+                                            rgba(TEXT_SECONDARY)
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.editor_soft_wrap = !this.editor_soft_wrap;
+                                            let next = this.editor_soft_wrap;
+                                            this.code_input.update(cx, |editor, cx| {
+                                                editor.set_soft_wrap(next, window, cx);
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .child("Wrap"),
+                                )
+                                .child(
+                                    div()
+                                        .id("code-btn-wide")
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(3.0))
+                                        .cursor_pointer()
+                                        .bg(if is_wide {
+                                            rgba(BG_SURFACE_ACTIVE)
+                                        } else {
+                                            rgba(BG_SURFACE)
+                                        })
+                                        .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                        .border_1()
+                                        .border_color(if is_wide {
+                                            rgba(BORDER_ACTIVE)
+                                        } else {
+                                            rgba(BORDER_CONTROL)
+                                        })
+                                        .text_xs()
+                                        .text_color(if is_wide {
+                                            rgba(TEXT_PRIMARY)
+                                        } else {
+                                            rgba(TEXT_SECONDARY)
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_sidebar_width(window, cx);
+                                        }))
+                                        .child(if is_wide { "Narrow →" } else { "← Wide" }),
+                                ),
+                        ),
                 )
                 .child(
                     div()
                         .flex_1()
                         .min_h(px(360.0))
                         .child(Editor::new(&self.code_input).h_full()),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.0))
+                        .bg(rgba(BG_INSET))
+                        .border_1()
+                        .border_color(rgba(BORDER_SUBTLE))
+                        .text_xs()
+                        .when(sig_hint.is_some(), |el| el.font_family(FONT_MONO))
+                        .text_color(if sig_hint.is_some() {
+                            rgba(TEXT_PRIMARY)
+                        } else {
+                            rgba(TEXT_MUTED)
+                        })
+                        .truncate()
+                        .child(sig_hint.unwrap_or_else(|| {
+                            "Ctrl+Space: autocomplete • Tab: accept ghost hint • Hover: docs • Cmd/Ctrl+F: find"
+                                .to_owned()
+                        })),
                 );
         } else if matches!(node.node_type.as_str(), "output" | "preview" | "export") {
             let has_viewer = self
@@ -3870,6 +4160,10 @@ impl Render for FlowStudioView {
             });
         }
 
+        let sidebar_w = self.sidebar_width;
+        let is_resizing_sidebar = self.sidebar_resizing.is_some();
+        let sidebar_wide = sidebar_w >= 580.0;
+
         div()
             .size_full()
             .relative()
@@ -3878,6 +4172,8 @@ impl Render for FlowStudioView {
             .font_family(FONT_SANS)
             .bg(rgba(BG_APP))
             .text_color(rgba(TEXT_PRIMARY))
+            .on_mouse_move(cx.listener(Self::handle_sidebar_resize_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_sidebar_resize_up))
             .child(self.render_toolbar(cx))
             .child(
                 div()
@@ -3886,20 +4182,78 @@ impl Render for FlowStudioView {
                     .flex()
                     .flex_row()
                     .overflow_hidden()
-                    .child(div().flex_1().h_full().child(self.canvas.clone()))
+                    .child(div().flex_1().min_w(px(240.0)).h_full().child(self.canvas.clone()))
+                    .child(
+                        // Draggable vertical split handle (double-click toggles wide/compact)
+                        div()
+                            .id("sidebar-resize-handle")
+                            .w(px(6.0))
+                            .flex_shrink_0()
+                            .h_full()
+                            .cursor_col_resize()
+                            .flex()
+                            .justify_center()
+                            .bg(rgba(BG_APP))
+                            .hover(|s| s.bg(rgba(BG_SURFACE)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                                    if event.click_count >= 2 {
+                                        this.toggle_sidebar_width(window, cx);
+                                    } else {
+                                        this.sidebar_resizing =
+                                            Some((event.position.x, this.sidebar_width));
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(if is_resizing_sidebar { 2.0 } else { 1.0 }))
+                                    .h_full()
+                                    .bg(if is_resizing_sidebar {
+                                        rgba(TAB_ACTIVE_INDICATOR)
+                                    } else {
+                                        rgba(BORDER_SUBTLE)
+                                    }),
+                            ),
+                    )
                     .child(
                         div()
-                            .w(px(440.0))
+                            .w(px(sidebar_w))
+                            .flex_shrink_0()
                             .h_full()
                             .bg(rgba(BG_PANEL))
-                            .border_l_1()
-                            .border_color(rgba(BORDER_SUBTLE))
                             .flex()
                             .flex_col()
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
+                                    .items_stretch()
+                                    .child(
+                                        div()
+                                            .id("sidebar-toggle-width")
+                                            .px_2()
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(rgba(BG_PANEL))
+                                            .hover(|s| {
+                                                s.bg(rgba(BG_SURFACE))
+                                                    .text_color(rgba(TEXT_PRIMARY))
+                                            })
+                                            .border_b_2()
+                                            .border_r_1()
+                                            .border_color(rgba(BORDER_SUBTLE))
+                                            .text_xs()
+                                            .text_color(rgba(TEXT_MUTED))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.toggle_sidebar_width(window, cx);
+                                            }))
+                                            .child(if sidebar_wide { "→" } else { "←" }),
+                                    )
                                     .child(tab_btn(
                                         "tab-toolform",
                                         "Tool Form",

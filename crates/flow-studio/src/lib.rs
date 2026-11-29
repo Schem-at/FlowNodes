@@ -1,6 +1,7 @@
 pub mod app;
 pub mod bundle;
 pub mod catalog;
+pub mod code_editor;
 pub mod flow_doc;
 pub mod host;
 pub mod projection;

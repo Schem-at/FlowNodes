@@ -1728,6 +1728,7 @@ dependencies = [
  "indexmap",
  "js-sys",
  "log",
+ "lsp-types",
  "nucleation",
  "pollster",
  "serde",
