@@ -412,8 +412,10 @@ fn build_gpu_renderer(
 fn mesh_schematic_wasm(schematic: &UniversalSchematic) -> (u64, Vec<MeshOutput>) {
     let (ver, pack) = current_resource_pack();
     let cfg = MeshConfig::default();
+    // 128-wide chunks halve single-threaded WASM meshing time and reduce WebGL2 draw calls
+    // and GPU texture atlases by 4x on large terrains (~334x334+) compared to 64-wide chunks.
     let meshes: Vec<MeshOutput> = schematic
-        .mesh_chunks(&pack, &cfg, 64)
+        .mesh_chunks(&pack, &cfg, 128)
         .filter_map(|res| res.ok())
         .collect();
     (ver, meshes)
@@ -459,6 +461,8 @@ impl SchematicModel {
     pub fn from_schematic(schematic: UniversalSchematic) -> Self {
         let id = MODEL_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
         let cat = catalog();
+        // Count by integer palette index per region (L1-cache array increment, zero hashing/allocs
+        // in the inner loop) instead of hashing block name strings millions of times.
         let mut counts: HashMap<String, usize> = HashMap::new();
         let mut min_x = i32::MAX;
         let mut min_y = i32::MAX;
@@ -468,20 +472,34 @@ impl SchematicModel {
         let mut max_z = i32::MIN;
         let mut voxel_count = 0usize;
 
-        for (pos, state) in schematic.iter_blocks() {
-            let name = state.name.as_str();
-            if BlockCatalog::is_air(name) {
-                continue;
+        for (region_name, region) in schematic.get_all_regions() {
+            let palette = schematic
+                .get_palette_from_region(&region_name)
+                .unwrap_or_default();
+            let is_air_pal: Vec<bool> = palette
+                .iter()
+                .map(|st| BlockCatalog::is_air(st.name.as_str()))
+                .collect();
+            let mut idx_counts = vec![0usize; palette.len()];
+            for ((x, y, z), idx) in region.content_cells() {
+                let i = idx as usize;
+                if i < is_air_pal.len() && !is_air_pal[i] {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    min_z = min_z.min(z);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                    max_z = max_z.max(z);
+                    idx_counts[i] += 1;
+                    voxel_count += 1;
+                }
             }
-            min_x = min_x.min(pos.x);
-            min_y = min_y.min(pos.y);
-            min_z = min_z.min(pos.z);
-            max_x = max_x.max(pos.x);
-            max_y = max_y.max(pos.y);
-            max_z = max_z.max(pos.z);
-            voxel_count += 1;
-            let cid = canonical_block_id(name);
-            *counts.entry(cid).or_insert(0) += 1;
+            for (i, count) in idx_counts.into_iter().enumerate() {
+                if count > 0 {
+                    let cid = canonical_block_id(palette[i].name.as_str());
+                    *counts.entry(cid).or_insert(0) += count;
+                }
+            }
         }
 
         let (dims, origin_y, center) = if voxel_count == 0 {
@@ -798,5 +816,58 @@ mod tests {
 
         cam.exit_first_person();
         assert!(!cam.first_person);
+    }
+
+    #[test]
+    #[ignore = "manual benchmark for large terrain schematics (/tmp/terrain_334.schem)"]
+    fn bench_large_terrain_decode_and_mesh() {
+        let bytes = std::fs::read("/tmp/terrain_334.schem").expect("run JS bench first");
+        let t0 = std::time::Instant::now();
+        let mgr = get_manager();
+        let schem = mgr.lock().unwrap().read(&bytes).unwrap();
+        let decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        let mut voxels = 0usize;
+        let mut unique = 0usize;
+        for (region_name, region) in schem.get_all_regions() {
+            let palette = schem
+                .get_palette_from_region(&region_name)
+                .unwrap_or_default();
+            let is_air_pal: Vec<bool> = palette
+                .iter()
+                .map(|st| BlockCatalog::is_air(st.name.as_str()))
+                .collect();
+            let mut idx_counts = vec![0usize; palette.len()];
+            for (_, idx) in region.content_cells() {
+                let i = idx as usize;
+                if i < is_air_pal.len() && !is_air_pal[i] {
+                    idx_counts[i] += 1;
+                    voxels += 1;
+                }
+            }
+            unique += idx_counts.iter().filter(|&&c| c > 0).count();
+        }
+        let scan_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let (_, pack) = current_resource_pack();
+        for chunk_size in [64i32, 128i32] {
+            let tm = std::time::Instant::now();
+            let meshes: Vec<_> = schem
+                .mesh_chunks(&pack, &MeshConfig::default(), chunk_size)
+                .filter_map(|r| r.ok())
+                .collect();
+            let mesh_ms = tm.elapsed().as_secs_f64() * 1000.0;
+            let total_tris: usize = meshes
+                .iter()
+                .map(|m| (m.opaque.indices.len() + m.cutout.indices.len() + m.transparent.indices.len()) / 3)
+                .sum();
+            let atlas_bytes: usize = meshes.iter().map(|m| m.atlas.pixels.len()).sum();
+            eprintln!(
+                "terrain_334: voxels={voxels} unique={unique} decode={decode_ms:.1}ms scan={scan_ms:.1}ms chunk={chunk_size} chunks={} mesh={mesh_ms:.1}ms tris={total_tris} atlas_kib={}",
+                meshes.len(),
+                atlas_bytes / 1024
+            );
+        }
     }
 }

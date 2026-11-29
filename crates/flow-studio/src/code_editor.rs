@@ -1301,6 +1301,20 @@ const GRID_INSTANCE_MEMBERS: &[ApiEntry] = &[
         doc: "Writes a scalar value at `(x, z)`.",
     },
     ApiEntry {
+        name: "toArray",
+        kind: CompletionItemKind::METHOD,
+        signature: "toArray(): number[]",
+        insert: "toArray()",
+        doc: "Copies the entire grid into a flat row-major JS array in one fast native call (`z * width + x`).",
+    },
+    ApiEntry {
+        name: "fromArray",
+        kind: CompletionItemKind::METHOD,
+        signature: "Grid.fromArray(width: number, height: number, values: number[]): Grid",
+        insert: "fromArray(",
+        doc: "Builds a native `Grid` from a flat row-major array in one bulk call.",
+    },
+    ApiEntry {
         name: "toBiomes",
         kind: CompletionItemKind::METHOD,
         signature: "toBiomes(moisture: Grid, opts: { amplitude: number; waterY?: number; biomes: BiomeRule[] }): Schematic",
