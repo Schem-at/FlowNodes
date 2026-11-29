@@ -1,0 +1,1783 @@
+use gpui::{
+    AnyElement, Bounds, Context, ElementId, EventEmitter, FocusHandle, Focusable, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent,
+    SharedString, Styled, Window, canvas, div, point, px, quad, rgba,
+    size,
+};
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use crate::commands::{CommandStack, GraphCommand};
+use crate::geometry::{CubicBezier, Rect, Vec2, Viewport};
+use crate::hooks::{GraphHooks, NodeBodyRenderer};
+use crate::ids::{EdgeId, FrameId, NodeId};
+use crate::model::{
+    FRAME_HEADER_HEIGHT, GraphEdge, GraphNode, GraphState, NODE_HEADER_HEIGHT, NodeKind,
+    PORT_DOT_RADIUS, PORT_ROW_HEIGHT, PortDirection, PortEndpoint, REROUTE_RADIUS,
+    SECTION_ROW_HEIGHT,
+};
+use crate::theme::GraphTheme;
+
+/// Events emitted by `GraphCanvasView` so host applications can synchronize
+/// domain documents, open inspectors, or trigger side-effects.
+#[derive(Clone, Debug)]
+pub enum GraphCanvasEvent {
+    SelectionChanged,
+    GraphChanged,
+    NodeDoubleClicked(NodeId),
+    SectionCollapseToggled { node_id: NodeId, collapsed: bool },
+    StatusMessage(String),
+}
+
+#[derive(Clone, Debug)]
+enum Interaction {
+    Idle,
+    Panning {
+        start_screen: Vec2,
+        start_pan: Vec2,
+    },
+    DraggingNodes {
+        start_world: Vec2,
+        origins: Vec<(NodeId, Vec2)>,
+        moved: bool,
+    },
+    DraggingFrame {
+        frame_id: FrameId,
+        start_world: Vec2,
+        origin_rect: Rect,
+        node_origins: Vec<(NodeId, Vec2)>,
+        moved: bool,
+    },
+    ResizingFrame {
+        frame_id: FrameId,
+        start_world: Vec2,
+        origin_rect: Rect,
+        moved: bool,
+    },
+    Marquee {
+        start_world: Vec2,
+        current_world: Vec2,
+        additive: bool,
+    },
+    Connecting {
+        from: PortEndpoint,
+        from_direction: PortDirection,
+        from_world: Vec2,
+        from_color: Hsla,
+        cursor_world: Vec2,
+        snapped: Option<SnappedTarget>,
+        reject_reason: Option<String>,
+    },
+    CuttingWires {
+        points_world: Vec<Vec2>,
+        hit_edges: HashSet<EdgeId>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct SnappedTarget {
+    endpoint: PortEndpoint,
+    world_pos: Vec2,
+    valid: bool,
+}
+
+/// Interactive GPUI node-graph canvas view.
+pub struct GraphCanvasView {
+    pub graph: GraphState,
+    pub viewport: Viewport,
+    pub commands: CommandStack,
+    pub theme: GraphTheme,
+    pub hooks: GraphHooks,
+    pub body_renderer: Option<NodeBodyRenderer>,
+    pub focus_handle: FocusHandle,
+    interaction: Interaction,
+    hovered_edge: Option<EdgeId>,
+    hovered_port: Option<(PortEndpoint, PortDirection)>,
+    canvas_bounds: Rc<RefCell<Bounds<Pixels>>>,
+    clipboard_fallback: Option<String>,
+    needs_initial_fit: bool,
+}
+
+impl EventEmitter<GraphCanvasEvent> for GraphCanvasView {}
+
+impl Focusable for GraphCanvasView {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl GraphCanvasView {
+    pub fn new(graph: GraphState, cx: &mut Context<Self>) -> Self {
+        Self {
+            graph,
+            viewport: Viewport::default(),
+            commands: CommandStack::default(),
+            theme: GraphTheme::dark(),
+            hooks: GraphHooks::default(),
+            body_renderer: None,
+            focus_handle: cx.focus_handle(),
+            interaction: Interaction::Idle,
+            hovered_edge: None,
+            hovered_port: None,
+            canvas_bounds: Rc::new(RefCell::new(Bounds::default())),
+            clipboard_fallback: None,
+            needs_initial_fit: true,
+        }
+    }
+
+    pub fn set_hooks(&mut self, hooks: GraphHooks) {
+        self.hooks = hooks;
+    }
+
+    pub fn set_body_renderer(&mut self, renderer: NodeBodyRenderer) {
+        self.body_renderer = Some(renderer);
+    }
+
+    pub fn set_graph(&mut self, graph: GraphState, fit_view: bool, cx: &mut Context<Self>) {
+        self.graph = graph;
+        self.commands.clear();
+        self.interaction = Interaction::Idle;
+        self.hovered_edge = None;
+        self.hovered_port = None;
+        if fit_view {
+            self.needs_initial_fit = true;
+            self.fit_to_content();
+        }
+        cx.emit(GraphCanvasEvent::SelectionChanged);
+        cx.notify();
+    }
+
+    pub fn execute_command(&mut self, cmd: GraphCommand, cx: &mut Context<Self>) {
+        self.commands.execute(cmd, &mut self.graph);
+        cx.emit(GraphCanvasEvent::GraphChanged);
+        cx.notify();
+    }
+
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        if self.commands.undo(&mut self.graph) {
+            cx.emit(GraphCanvasEvent::GraphChanged);
+            cx.emit(GraphCanvasEvent::SelectionChanged);
+            cx.notify();
+        }
+    }
+
+    pub fn redo(&mut self, cx: &mut Context<Self>) {
+        if self.commands.redo(&mut self.graph) {
+            cx.emit(GraphCanvasEvent::GraphChanged);
+            cx.emit(GraphCanvasEvent::SelectionChanged);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_snap_to_grid(&mut self, cx: &mut Context<Self>) {
+        self.graph.snap_to_grid = !self.graph.snap_to_grid;
+        let msg = if self.graph.snap_to_grid {
+            format!("Snap to grid: ON ({}px)", self.graph.grid_size as i32)
+        } else {
+            "Snap to grid: OFF".to_owned()
+        };
+        cx.emit(GraphCanvasEvent::StatusMessage(msg));
+        cx.notify();
+    }
+
+    pub fn fit_to_content(&mut self) {
+        let bounds = *self.canvas_bounds.borrow();
+        let w: f32 = bounds.size.width.into();
+        let h: f32 = bounds.size.height.into();
+        if w > 32.0 && h > 32.0 {
+            if let Some(content) = self.graph.content_bounds() {
+                self.viewport.fit_rect(content, w, h, 72.0);
+                self.needs_initial_fit = false;
+            }
+        }
+    }
+
+    pub fn zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
+        let bounds = *self.canvas_bounds.borrow();
+        let w: f32 = bounds.size.width.into();
+        let h: f32 = bounds.size.height.into();
+        let center = Vec2::new((w * 0.5).max(1.0), (h * 0.5).max(1.0));
+        self.viewport.zoom_at(center, factor);
+        cx.notify();
+    }
+
+    pub fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        self.viewport.zoom = 1.0;
+        cx.notify();
+    }
+
+    pub fn delete_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = CommandStack::build_delete_selection(&self.graph) {
+            self.commands.execute(cmd, &mut self.graph);
+            cx.emit(GraphCanvasEvent::GraphChanged);
+            cx.emit(GraphCanvasEvent::SelectionChanged);
+            cx.notify();
+        }
+    }
+
+    pub fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        let payload = if let Some(hook) = &self.hooks.copy_paste {
+            hook.serialize_selection(&self.graph)
+        } else {
+            self.graph.serialize_selection_default()
+        };
+        if let Some(text) = payload {
+            let count = self.graph.selection.nodes.len();
+            self.clipboard_fallback = Some(text.clone());
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            cx.emit(GraphCanvasEvent::StatusMessage(format!(
+                "Copied {count} node(s)"
+            )));
+        }
+    }
+
+    pub fn paste_selection(&mut self, cx: &mut Context<Self>) {
+        let payload = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .or_else(|| self.clipboard_fallback.clone());
+        let Some(text) = payload else {
+            return;
+        };
+        let result = if let Some(hook) = &self.hooks.copy_paste {
+            hook.deserialize_into(&text, &mut self.graph)
+        } else {
+            self.graph.paste_default(&text, Vec2::new(40.0, 40.0))
+        };
+        match result {
+            Ok(created) if !created.is_empty() => {
+                cx.emit(GraphCanvasEvent::GraphChanged);
+                cx.emit(GraphCanvasEvent::SelectionChanged);
+                cx.emit(GraphCanvasEvent::StatusMessage(format!(
+                    "Pasted {} node(s)",
+                    created.len()
+                )));
+                cx.notify();
+            }
+            Ok(_) => {}
+            Err(err) => {
+                cx.emit(GraphCanvasEvent::StatusMessage(err));
+            }
+        }
+    }
+
+    /// Add a new Frame backdrop around the current node selection (or at viewport center).
+    pub fn add_frame_around_selection(&mut self, title: impl Into<String>, cx: &mut Context<Self>) {
+        let rect = if !self.graph.selection.nodes.is_empty() {
+            let mut acc: Option<Rect> = None;
+            for id in &self.graph.selection.nodes {
+                if let Some(n) = self.graph.nodes.get(id) {
+                    let b = n.bounds();
+                    acc = Some(match acc {
+                        Some(r) => r.union(b),
+                        None => b,
+                    });
+                }
+            }
+            let r = acc.unwrap_or(Rect::new(0.0, 0.0, 320.0, 220.0));
+            Rect::new(
+                r.x - 28.0,
+                r.y - FRAME_HEADER_HEIGHT - 20.0,
+                r.w + 56.0,
+                r.h + FRAME_HEADER_HEIGHT + 48.0,
+            )
+        } else {
+            let bounds = *self.canvas_bounds.borrow();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let center = self.viewport.screen_to_world(Vec2::new(w * 0.5, h * 0.5));
+            Rect::new(center.x - 180.0, center.y - 120.0, 360.0, 240.0)
+        };
+        let id = self.graph.next_frame_id("frame");
+        let frame = crate::model::FrameNode::new(id.clone(), title, rect);
+        self.commands
+            .execute(GraphCommand::AddFrame { frame }, &mut self.graph);
+        self.graph.selection.select_only_frame(id);
+        cx.emit(GraphCanvasEvent::GraphChanged);
+        cx.emit(GraphCanvasEvent::SelectionChanged);
+        cx.notify();
+    }
+
+    /// Add a Reroute dot at the viewport center.
+    pub fn add_reroute_at_center(&mut self, cx: &mut Context<Self>) {
+        let bounds = *self.canvas_bounds.borrow();
+        let w: f32 = bounds.size.width.into();
+        let h: f32 = bounds.size.height.into();
+        let center = self.viewport.screen_to_world(Vec2::new(w * 0.5, h * 0.5));
+        let pos = if self.graph.snap_to_grid {
+            center.snap(self.graph.grid_size)
+        } else {
+            center
+        };
+        let id = self.graph.next_node_id("reroute");
+        let node = GraphNode::reroute(id.clone(), pos, Some(0x60a5faff));
+        self.commands
+            .execute(GraphCommand::AddNode { node }, &mut self.graph);
+        self.graph.selection.select_only_node(id);
+        cx.emit(GraphCanvasEvent::GraphChanged);
+        cx.emit(GraphCanvasEvent::SelectionChanged);
+        cx.notify();
+    }
+
+    fn window_to_local(&self, pos: Point<Pixels>) -> Vec2 {
+        let bounds = *self.canvas_bounds.borrow();
+        let px_x: f32 = pos.x.into();
+        let px_y: f32 = pos.y.into();
+        let ox: f32 = bounds.origin.x.into();
+        let oy: f32 = bounds.origin.y.into();
+        Vec2::new(px_x - ox, px_y - oy)
+    }
+
+    fn hit_test_edge(&self, world_pos: Vec2, tolerance_screen_px: f32) -> Option<EdgeId> {
+        let world_tol = tolerance_screen_px / self.viewport.zoom;
+        let mut best: Option<(f32, EdgeId)> = None;
+        for edge in self.graph.edges.values() {
+            let Some((p0, p3)) = self.graph.edge_endpoints(edge) else {
+                continue;
+            };
+            let curve = CubicBezier::wire(p0, p3);
+            if !curve.control_bounds().expand(world_tol).contains_point(world_pos) {
+                continue;
+            }
+            let d = curve.distance_to_point(world_pos, 24);
+            if d <= world_tol && best.as_ref().is_none_or(|b| d < b.0) {
+                best = Some((d, edge.id.clone()));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    fn hit_test_node(&self, world_pos: Vec2) -> Option<NodeId> {
+        // Iterate in reverse insertion order so topmost node wins.
+        for node in self.graph.nodes.values().rev() {
+            if node.bounds().contains_point(world_pos) {
+                return Some(node.id.clone());
+            }
+        }
+        None
+    }
+
+    fn hit_test_section_collapse_toggle(&self, world_pos: Vec2) -> Option<NodeId> {
+        for node in self.graph.nodes.values().rev() {
+            if matches!(node.kind, NodeKind::Section { .. }) {
+                let toggle_rect = Rect::new(
+                    node.position.x + 6.0,
+                    node.position.y + 4.0,
+                    26.0,
+                    NODE_HEADER_HEIGHT - 8.0,
+                );
+                if toggle_rect.contains_point(world_pos) {
+                    return Some(node.id.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn hit_test_frame_resize(&self, world_pos: Vec2) -> Option<FrameId> {
+        for frame in self.graph.frames.values().rev() {
+            if frame.resize_handle_rect().contains_point(world_pos) {
+                return Some(frame.id.clone());
+            }
+        }
+        None
+    }
+
+    fn hit_test_frame_header(&self, world_pos: Vec2) -> Option<FrameId> {
+        for frame in self.graph.frames.values().rev() {
+            if frame.header_rect().contains_point(world_pos) {
+                return Some(frame.id.clone());
+            }
+        }
+        None
+    }
+
+    fn handle_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle);
+        let local = self.window_to_local(event.position);
+        let world = self.viewport.screen_to_world(local);
+
+        // Middle button or Right button starts pan (Shift+Right starts wire cut)
+        if event.button == MouseButton::Middle
+            || (event.button == MouseButton::Right && !event.modifiers.shift)
+        {
+            self.interaction = Interaction::Panning {
+                start_screen: local,
+                start_pan: self.viewport.pan,
+            };
+            cx.notify();
+            return;
+        }
+
+        // Wire-cut gesture: Alt+Left-drag or Shift+Right-drag
+        if (event.button == MouseButton::Left && event.modifiers.alt)
+            || (event.button == MouseButton::Right && event.modifiers.shift)
+        {
+            self.interaction = Interaction::CuttingWires {
+                points_world: vec![world],
+                hit_edges: HashSet::new(),
+            };
+            cx.notify();
+            return;
+        }
+
+        if event.button != MouseButton::Left {
+            return;
+        }
+
+        // 1. Check port hit first (higher priority than node body so ports right on edges grab cleanly)
+        let port_grab_world = (PORT_DOT_RADIUS + 8.0) / self.viewport.zoom.max(0.25);
+        if let Some((endpoint, spec, port_world)) =
+            self.graph
+                .find_nearest_port(world, port_grab_world, None, None)
+        {
+            let color = spec.color(self.theme.wire_default);
+            self.interaction = Interaction::Connecting {
+                from: endpoint,
+                from_direction: spec.direction,
+                from_world: port_world,
+                from_color: color,
+                cursor_world: world,
+                snapped: None,
+                reject_reason: None,
+            };
+            cx.notify();
+            return;
+        }
+
+        // 2. Check section collapse toggle chevron
+        if let Some(section_id) = self.hit_test_section_collapse_toggle(world) {
+            if let Some(node) = self.graph.nodes.get(&section_id) {
+                let next_collapsed = !node.is_collapsed_section();
+                self.commands.execute(
+                    GraphCommand::ToggleSectionCollapsed {
+                        node_id: section_id.clone(),
+                        collapsed: next_collapsed,
+                    },
+                    &mut self.graph,
+                );
+                cx.emit(GraphCanvasEvent::SectionCollapseToggled {
+                    node_id: section_id,
+                    collapsed: next_collapsed,
+                });
+                cx.emit(GraphCanvasEvent::GraphChanged);
+                cx.notify();
+            }
+            return;
+        }
+
+        // 3. Check node hit
+        if let Some(node_id) = self.hit_test_node(world) {
+            if event.click_count >= 2 {
+                self.graph.selection.select_only_node(node_id.clone());
+                cx.emit(GraphCanvasEvent::SelectionChanged);
+                cx.emit(GraphCanvasEvent::NodeDoubleClicked(node_id));
+                cx.notify();
+                return;
+            }
+            if event.modifiers.shift {
+                if self.graph.selection.nodes.contains(&node_id) {
+                    self.graph.selection.nodes.remove(&node_id);
+                } else {
+                    self.graph.selection.nodes.insert(node_id.clone());
+                }
+            } else if !self.graph.selection.nodes.contains(&node_id) {
+                self.graph.selection.select_only_node(node_id.clone());
+            }
+            let origins: Vec<(NodeId, Vec2)> = self
+                .graph
+                .selection
+                .nodes
+                .iter()
+                .filter_map(|id| self.graph.nodes.get(id).map(|n| (id.clone(), n.position)))
+                .collect();
+            self.interaction = Interaction::DraggingNodes {
+                start_world: world,
+                origins,
+                moved: false,
+            };
+            cx.emit(GraphCanvasEvent::SelectionChanged);
+            cx.notify();
+            return;
+        }
+
+        // 4. Check edge hit
+        if let Some(edge_id) = self.hit_test_edge(world, 9.0) {
+            if event.modifiers.shift {
+                if self.graph.selection.edges.contains(&edge_id) {
+                    self.graph.selection.edges.remove(&edge_id);
+                } else {
+                    self.graph.selection.edges.insert(edge_id);
+                }
+            } else {
+                self.graph.selection.select_only_edge(edge_id);
+            }
+            cx.emit(GraphCanvasEvent::SelectionChanged);
+            cx.notify();
+            return;
+        }
+
+        // 5. Check frame resize corner or header drag
+        if let Some(frame_id) = self.hit_test_frame_resize(world) {
+            if let Some(frame) = self.graph.frames.get(&frame_id) {
+                self.graph.selection.select_only_frame(frame_id.clone());
+                self.interaction = Interaction::ResizingFrame {
+                    frame_id,
+                    start_world: world,
+                    origin_rect: frame.rect,
+                    moved: false,
+                };
+                cx.emit(GraphCanvasEvent::SelectionChanged);
+                cx.notify();
+            }
+            return;
+        }
+
+        if let Some(frame_id) = self.hit_test_frame_header(world) {
+            if let Some(frame) = self.graph.frames.get(&frame_id) {
+                let origin_rect = frame.rect;
+                let inside = self.graph.nodes_inside_frame(&frame_id);
+                let node_origins: Vec<(NodeId, Vec2)> = inside
+                    .into_iter()
+                    .filter_map(|id| self.graph.nodes.get(&id).map(|n| (id, n.position)))
+                    .collect();
+                self.graph.selection.select_only_frame(frame_id.clone());
+                self.interaction = Interaction::DraggingFrame {
+                    frame_id,
+                    start_world: world,
+                    origin_rect,
+                    node_origins,
+                    moved: false,
+                };
+                cx.emit(GraphCanvasEvent::SelectionChanged);
+                cx.notify();
+            }
+            return;
+        }
+
+        // 6. Empty canvas: start marquee box selection
+        if !event.modifiers.shift {
+            self.graph.selection.clear();
+            cx.emit(GraphCanvasEvent::SelectionChanged);
+        }
+        self.interaction = Interaction::Marquee {
+            start_world: world,
+            current_world: world,
+            additive: event.modifiers.shift,
+        };
+        cx.notify();
+    }
+
+    fn handle_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let local = self.window_to_local(event.position);
+        let world = self.viewport.screen_to_world(local);
+
+        match &mut self.interaction {
+            Interaction::Idle => {
+                let port_tol = (PORT_DOT_RADIUS + 8.0) / self.viewport.zoom.max(0.25);
+                let next_port = self
+                    .graph
+                    .find_nearest_port(world, port_tol, None, None)
+                    .map(|(ep, spec, _)| (ep, spec.direction));
+                let next_edge = if next_port.is_none() && self.hit_test_node(world).is_none() {
+                    self.hit_test_edge(world, 9.0)
+                } else {
+                    None
+                };
+                if next_port != self.hovered_port || next_edge != self.hovered_edge {
+                    self.hovered_port = next_port;
+                    self.hovered_edge = next_edge;
+                    cx.notify();
+                }
+            }
+            Interaction::Panning {
+                start_screen,
+                start_pan,
+            } => {
+                let delta = local - *start_screen;
+                self.viewport.pan = *start_pan + delta;
+                cx.notify();
+            }
+            Interaction::DraggingNodes {
+                start_world,
+                origins,
+                moved,
+            } => {
+                let delta = world - *start_world;
+                if delta.length() > 1.0 {
+                    *moved = true;
+                }
+                for (id, origin) in origins.iter() {
+                    if let Some(node) = self.graph.nodes.get_mut(id) {
+                        let raw = *origin + delta;
+                        node.position = if self.graph.snap_to_grid {
+                            raw.snap(self.graph.grid_size)
+                        } else {
+                            raw
+                        };
+                    }
+                }
+                cx.notify();
+            }
+            Interaction::DraggingFrame {
+                frame_id,
+                start_world,
+                origin_rect,
+                node_origins,
+                moved,
+            } => {
+                let delta = world - *start_world;
+                if delta.length() > 1.0 {
+                    *moved = true;
+                }
+                let snapped_pos = if self.graph.snap_to_grid {
+                    (origin_rect.min() + delta).snap(self.graph.grid_size)
+                } else {
+                    origin_rect.min() + delta
+                };
+                let applied_delta = snapped_pos - origin_rect.min();
+                if let Some(frame) = self.graph.frames.get_mut(frame_id) {
+                    frame.rect = Rect::new(
+                        snapped_pos.x,
+                        snapped_pos.y,
+                        origin_rect.w,
+                        origin_rect.h,
+                    );
+                }
+                for (nid, origin) in node_origins.iter() {
+                    if let Some(node) = self.graph.nodes.get_mut(nid) {
+                        node.position = *origin + applied_delta;
+                    }
+                }
+                cx.notify();
+            }
+            Interaction::ResizingFrame {
+                frame_id,
+                start_world,
+                origin_rect,
+                moved,
+            } => {
+                let delta = world - *start_world;
+                if delta.length() > 1.0 {
+                    *moved = true;
+                }
+                if let Some(frame) = self.graph.frames.get_mut(frame_id) {
+                    let mut w = (origin_rect.w + delta.x).max(160.0);
+                    let mut h = (origin_rect.h + delta.y).max(100.0);
+                    if self.graph.snap_to_grid && self.graph.grid_size > 0.0 {
+                        w = (w / self.graph.grid_size).round() * self.graph.grid_size;
+                        h = (h / self.graph.grid_size).round() * self.graph.grid_size;
+                    }
+                    frame.rect = Rect::new(origin_rect.x, origin_rect.y, w.max(160.0), h.max(100.0));
+                }
+                cx.notify();
+            }
+            Interaction::Marquee {
+                start_world,
+                current_world,
+                additive,
+            } => {
+                *current_world = world;
+                let marquee_rect = Rect::from_points(*start_world, *current_world);
+                if !*additive {
+                    self.graph.selection.nodes.clear();
+                    self.graph.selection.edges.clear();
+                    self.graph.selection.frames.clear();
+                }
+                for node in self.graph.nodes.values() {
+                    if node.bounds().intersects(marquee_rect) {
+                        self.graph.selection.nodes.insert(node.id.clone());
+                    }
+                }
+                cx.notify();
+            }
+            Interaction::Connecting {
+                from,
+                from_direction,
+                cursor_world,
+                snapped,
+                reject_reason,
+                ..
+            } => {
+                *cursor_world = world;
+                let want_dir = match from_direction {
+                    PortDirection::Output => PortDirection::Input,
+                    PortDirection::Input => PortDirection::Output,
+                };
+                // Magnetic snap radius (~26 screen pixels)
+                let snap_world = 26.0 / self.viewport.zoom.max(0.25);
+                if let Some((cand_ep, _spec, cand_pos)) = self.graph.find_nearest_port(
+                    world,
+                    snap_world,
+                    Some(want_dir),
+                    Some(&from.node),
+                ) {
+                    let (src, dst) = match from_direction {
+                        PortDirection::Output => (from.clone(), cand_ep.clone()),
+                        PortDirection::Input => (cand_ep.clone(), from.clone()),
+                    };
+                    match self.hooks.can_connect(&self.graph, &src, &dst) {
+                        Ok(()) => {
+                            *snapped = Some(SnappedTarget {
+                                endpoint: cand_ep,
+                                world_pos: cand_pos,
+                                valid: true,
+                            });
+                            *reject_reason = None;
+                        }
+                        Err(reason) => {
+                            *snapped = Some(SnappedTarget {
+                                endpoint: cand_ep,
+                                world_pos: cand_pos,
+                                valid: false,
+                            });
+                            *reject_reason = Some(reason);
+                        }
+                    }
+                } else {
+                    *snapped = None;
+                    *reject_reason = None;
+                }
+                cx.notify();
+            }
+            Interaction::CuttingWires {
+                points_world,
+                hit_edges,
+            } => {
+                if let Some(&prev) = points_world.last()
+                    && prev.distance(world) > 3.0 / self.viewport.zoom.max(0.25)
+                {
+                    for edge in self.graph.edges.values() {
+                        if hit_edges.contains(&edge.id) {
+                            continue;
+                        }
+                        if let Some((p0, p3)) = self.graph.edge_endpoints(edge) {
+                            let curve = CubicBezier::wire(p0, p3);
+                            if curve.intersects_segment(prev, world, 24) {
+                                hit_edges.insert(edge.id.clone());
+                            }
+                        }
+                    }
+                    points_world.push(world);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev = std::mem::replace(&mut self.interaction, Interaction::Idle);
+        match prev {
+            Interaction::DraggingNodes { origins, moved, .. } => {
+                if moved {
+                    let moves: Vec<(NodeId, Vec2, Vec2)> = origins
+                        .into_iter()
+                        .filter_map(|(id, old_pos)| {
+                            let new_pos = self.graph.nodes.get(&id)?.position;
+                            if (new_pos - old_pos).length() > 0.01 {
+                                Some((id, old_pos, new_pos))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if !moves.is_empty() {
+                        self.commands.push_applied(GraphCommand::MoveNodes { moves });
+                        cx.emit(GraphCanvasEvent::GraphChanged);
+                    }
+                }
+            }
+            Interaction::DraggingFrame {
+                frame_id,
+                origin_rect,
+                node_origins,
+                moved,
+                ..
+            } => {
+                if moved && let Some(frame) = self.graph.frames.get(&frame_id) {
+                    let new_rect = frame.rect;
+                    let moved_nodes: Vec<(NodeId, Vec2, Vec2)> = node_origins
+                        .into_iter()
+                        .filter_map(|(id, old_pos)| {
+                            let new_pos = self.graph.nodes.get(&id)?.position;
+                            Some((id, old_pos, new_pos))
+                        })
+                        .collect();
+                    self.commands.push_applied(GraphCommand::UpdateFrameRect {
+                        id: frame_id,
+                        old_rect: origin_rect,
+                        new_rect,
+                        moved_nodes,
+                    });
+                    cx.emit(GraphCanvasEvent::GraphChanged);
+                }
+            }
+            Interaction::ResizingFrame {
+                frame_id,
+                origin_rect,
+                moved,
+                ..
+            } => {
+                if moved && let Some(frame) = self.graph.frames.get(&frame_id) {
+                    self.commands.push_applied(GraphCommand::UpdateFrameRect {
+                        id: frame_id,
+                        old_rect: origin_rect,
+                        new_rect: frame.rect,
+                        moved_nodes: Vec::new(),
+                    });
+                    cx.emit(GraphCanvasEvent::GraphChanged);
+                }
+            }
+            Interaction::Marquee { .. } => {
+                cx.emit(GraphCanvasEvent::SelectionChanged);
+            }
+            Interaction::Connecting {
+                from,
+                from_direction,
+                snapped,
+                reject_reason,
+                ..
+            } => {
+                if let Some(target) = snapped {
+                    if target.valid {
+                        let (src, dst) = match from_direction {
+                            PortDirection::Output => (from, target.endpoint),
+                            PortDirection::Input => (target.endpoint, from),
+                        };
+                        if !self.graph.has_duplicate_edge(&src, &dst) {
+                            let edge_id = self.graph.next_edge_id(&src, &dst);
+                            let edge = GraphEdge::new(edge_id, src, dst);
+                            self.commands
+                                .execute(GraphCommand::AddEdge { edge }, &mut self.graph);
+                            cx.emit(GraphCanvasEvent::GraphChanged);
+                        }
+                    } else if let Some(reason) = reject_reason {
+                        cx.emit(GraphCanvasEvent::StatusMessage(format!(
+                            "Connection blocked: {reason}"
+                        )));
+                    }
+                }
+            }
+            Interaction::CuttingWires { hit_edges, .. } => {
+                if !hit_edges.is_empty() {
+                    let ids: Vec<EdgeId> = hit_edges.into_iter().collect();
+                    if let Some(cmd) = CommandStack::build_remove_edges(&self.graph, &ids) {
+                        let count = ids.len();
+                        self.commands.execute(cmd, &mut self.graph);
+                        cx.emit(GraphCanvasEvent::GraphChanged);
+                        cx.emit(GraphCanvasEvent::StatusMessage(format!(
+                            "Cut {count} wire(s)"
+                        )));
+                    }
+                }
+            }
+            Interaction::Idle | Interaction::Panning { .. } => {}
+        }
+        cx.notify();
+    }
+
+    fn handle_scroll_wheel(
+        &mut self,
+        event: &ScrollWheelEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let local = self.window_to_local(event.position);
+        match event.delta {
+            ScrollDelta::Pixels(delta) => {
+                let dx: f32 = delta.x.into();
+                let dy: f32 = delta.y.into();
+                if event.modifiers.platform || event.modifiers.control {
+                    let factor = (1.0 + dy * 0.004).clamp(0.75, 1.35);
+                    self.viewport.zoom_at(local, factor);
+                } else {
+                    self.viewport.pan.x += dx;
+                    self.viewport.pan.y += dy;
+                }
+            }
+            ScrollDelta::Lines(delta) => {
+                let factor = (1.0 + delta.y * 0.12).clamp(0.75, 1.35);
+                self.viewport.zoom_at(local, factor);
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        let cmd = mods.platform || mods.control;
+
+        match key {
+            "z" if cmd && mods.shift => self.redo(cx),
+            "z" if cmd => self.undo(cx),
+            "y" if cmd => self.redo(cx),
+            "c" if cmd => self.copy_selection(cx),
+            "v" if cmd => self.paste_selection(cx),
+            "a" if cmd => {
+                self.graph.selection.clear();
+                for id in self.graph.nodes.keys() {
+                    self.graph.selection.nodes.insert(id.clone());
+                }
+                cx.emit(GraphCanvasEvent::SelectionChanged);
+                cx.notify();
+            }
+            "backspace" | "delete" => self.delete_selection(cx),
+            "f" if !cmd => {
+                self.fit_to_content();
+                cx.notify();
+            }
+            "g" if !cmd => self.toggle_snap_to_grid(cx),
+            "=" | "+" if cmd => self.zoom_by(1.15, cx),
+            "-" if cmd => self.zoom_by(1.0 / 1.15, cx),
+            "0" if cmd => self.reset_zoom(cx),
+            "escape" => {
+                self.interaction = Interaction::Idle;
+                self.graph.selection.clear();
+                cx.emit(GraphCanvasEvent::SelectionChanged);
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn paint_background_layer(&self, bounds: Bounds<Pixels>, window: &mut Window) {
+        let origin = bounds.origin;
+        let canvas_w: f32 = bounds.size.width.into();
+        let canvas_h: f32 = bounds.size.height.into();
+        let vp = self.viewport;
+        let visible_world = vp.visible_world_rect(canvas_w, canvas_h);
+
+        let to_win = |world: Vec2| -> Point<Pixels> {
+            let s = vp.world_to_screen(world);
+            point(origin.x + px(s.x), origin.y + px(s.y))
+        };
+
+        // 1. Adaptive GPU dot grid
+        let mut step = self.theme.grid_spacing;
+        while step * vp.zoom < 14.0 {
+            step *= 2.0;
+        }
+        let start_x = (visible_world.x / step).floor() as i32;
+        let end_x = ((visible_world.x + visible_world.w) / step).ceil() as i32;
+        let start_y = (visible_world.y / step).floor() as i32;
+        let end_y = ((visible_world.y + visible_world.h) / step).ceil() as i32;
+
+        // Guard against absurd grid counts during extreme zoom/window sizes
+        if (end_x - start_x).saturating_mul(end_y - start_y) <= 25_000 {
+            for gx in start_x..=end_x {
+                for gy in start_y..=end_y {
+                    let is_major = gx % 5 == 0 && gy % 5 == 0;
+                    let dot_r = if is_major { 1.6 } else { 1.0 };
+                    let p = to_win(Vec2::new(gx as f32 * step, gy as f32 * step));
+                    let color = if is_major {
+                        self.theme.grid_dot_major
+                    } else {
+                        self.theme.grid_dot
+                    };
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            point(p.x - px(dot_r), p.y - px(dot_r)),
+                            size(px(dot_r * 2.0), px(dot_r * 2.0)),
+                        ),
+                        px(dot_r),
+                        color,
+                        px(0.0),
+                        color,
+                        gpui::BorderStyle::Solid,
+                    ));
+                }
+            }
+        }
+
+        // 2. Frames / backdrops
+        for frame in self.graph.frames.values() {
+            if !frame.rect.intersects(visible_world.expand(32.0)) {
+                continue;
+            }
+            let sr = vp.world_rect_to_screen(frame.rect);
+            let selected = self.graph.selection.frames.contains(&frame.id);
+            let fill = frame
+                .color_rgba
+                .map(|c| {
+                    let mut h: Hsla = rgba(c).into();
+                    h.a = 0.18;
+                    h
+                })
+                .unwrap_or(self.theme.frame_bg);
+            let border = if selected {
+                self.theme.node_selected_border
+            } else {
+                frame
+                    .color_rgba
+                    .map(|c| {
+                        let mut h: Hsla = rgba(c).into();
+                        h.a = 0.55;
+                        h
+                    })
+                    .unwrap_or(self.theme.frame_border)
+            };
+            window.paint_quad(quad(
+                Bounds::new(
+                    point(origin.x + px(sr.x), origin.y + px(sr.y)),
+                    size(px(sr.w), px(sr.h)),
+                ),
+                px(10.0 * vp.zoom),
+                fill,
+                px(if selected { 2.0 } else { 1.2 }),
+                border,
+                gpui::BorderStyle::Solid,
+            ));
+
+            // Resize grip dot at bottom-right
+            let grip = 8.0 * vp.zoom;
+            window.paint_quad(quad(
+                Bounds::new(
+                    point(
+                        origin.x + px(sr.x + sr.w - grip - 4.0 * vp.zoom),
+                        origin.y + px(sr.y + sr.h - grip - 4.0 * vp.zoom),
+                    ),
+                    size(px(grip), px(grip)),
+                ),
+                px(2.0),
+                border,
+                px(0.0),
+                border,
+                gpui::BorderStyle::Solid,
+            ));
+        }
+
+        // 3. GPU cubic bezier wires (with viewport culling)
+        let cut_hits: Option<&HashSet<EdgeId>> = match &self.interaction {
+            Interaction::CuttingWires { hit_edges, .. } => Some(hit_edges),
+            _ => None,
+        };
+
+        for edge in self.graph.edges.values() {
+            let Some((p0_w, p3_w)) = self.graph.edge_endpoints(edge) else {
+                continue;
+            };
+            let curve = CubicBezier::wire(p0_w, p3_w);
+            if !curve.control_bounds().expand(24.0).intersects(visible_world) {
+                continue;
+            }
+
+            let is_selected = self.graph.selection.edges.contains(&edge.id);
+            let is_hovered = self.hovered_edge.as_ref() == Some(&edge.id);
+            let is_cut = cut_hits.is_some_and(|set| set.contains(&edge.id));
+
+            let color = if is_cut {
+                self.theme.wire_cut_line
+            } else if is_selected {
+                self.theme.wire_selected
+            } else {
+                self.graph.edge_color(edge, self.theme.wire_default)
+            };
+
+            let width = (if is_selected || is_hovered || is_cut {
+                3.2
+            } else {
+                2.2
+            } * vp.zoom)
+                .clamp(1.2, 6.0);
+
+            let p0 = to_win(curve.p0);
+            let p1 = to_win(curve.p1);
+            let p2 = to_win(curve.p2);
+            let p3 = to_win(curve.p3);
+
+            // Subtle dark casing for contrast over grid/nodes
+            let mut casing = PathBuilder::stroke(px(width + 2.0));
+            casing.move_to(p0);
+            casing.cubic_bezier_to(p3, p1, p2);
+            if let Ok(path) = casing.build() {
+                window.paint_path(path, rgba(0x090b10aa));
+            }
+
+            let mut stroke = PathBuilder::stroke(px(width));
+            if is_cut {
+                stroke = stroke.dash_array(&[px(6.0), px(4.0)]);
+            }
+            stroke.move_to(p0);
+            stroke.cubic_bezier_to(p3, p1, p2);
+            if let Ok(path) = stroke.build() {
+                window.paint_path(path, color);
+            }
+        }
+
+        // 4. Live drag-to-connect preview wire
+        if let Interaction::Connecting {
+            from_direction,
+            from_world,
+            from_color,
+            cursor_world,
+            snapped,
+            ..
+        } = &self.interaction
+        {
+            let target_world = snapped
+                .as_ref()
+                .map(|s| s.world_pos)
+                .unwrap_or(*cursor_world);
+            let (start, end) = match from_direction {
+                PortDirection::Output => (*from_world, target_world),
+                PortDirection::Input => (target_world, *from_world),
+            };
+            let curve = CubicBezier::wire(start, end);
+            let color = match snapped {
+                Some(s) if !s.valid => self.theme.wire_invalid,
+                _ => *from_color,
+            };
+            let width = (2.8 * vp.zoom).clamp(1.5, 5.0);
+            let mut stroke = PathBuilder::stroke(px(width));
+            if snapped.as_ref().is_some_and(|s| !s.valid) {
+                stroke = stroke.dash_array(&[px(6.0), px(4.0)]);
+            }
+            stroke.move_to(to_win(curve.p0));
+            stroke.cubic_bezier_to(to_win(curve.p3), to_win(curve.p1), to_win(curve.p2));
+            if let Ok(path) = stroke.build() {
+                window.paint_path(path, color);
+            }
+
+            // Magnetic snap halo ring
+            if let Some(s) = snapped {
+                let sp = to_win(s.world_pos);
+                let r = (PORT_DOT_RADIUS + 4.5) * vp.zoom;
+                let ring_color = if s.valid {
+                    *from_color
+                } else {
+                    self.theme.wire_invalid
+                };
+                window.paint_quad(quad(
+                    Bounds::new(
+                        point(sp.x - px(r), sp.y - px(r)),
+                        size(px(r * 2.0), px(r * 2.0)),
+                    ),
+                    px(r),
+                    rgba(0x00000000),
+                    px(2.2),
+                    ring_color,
+                    gpui::BorderStyle::Solid,
+                ));
+            }
+        }
+
+        // 5. Wire-cut gesture trail
+        if let Interaction::CuttingWires { points_world, .. } = &self.interaction
+            && points_world.len() >= 2
+        {
+            let mut cut_path = PathBuilder::stroke(px(2.4)).dash_array(&[px(8.0), px(5.0)]);
+            cut_path.move_to(to_win(points_world[0]));
+            for &pt in &points_world[1..] {
+                cut_path.line_to(to_win(pt));
+            }
+            if let Ok(path) = cut_path.build() {
+                window.paint_path(path, self.theme.wire_cut_line);
+            }
+        }
+
+        // 6. Marquee selection box
+        if let Interaction::Marquee {
+            start_world,
+            current_world,
+            ..
+        } = &self.interaction
+        {
+            let mr = vp.world_rect_to_screen(Rect::from_points(*start_world, *current_world));
+            window.paint_quad(quad(
+                Bounds::new(
+                    point(origin.x + px(mr.x), origin.y + px(mr.y)),
+                    size(px(mr.w), px(mr.h)),
+                ),
+                px(3.0),
+                self.theme.marquee_fill,
+                px(1.5),
+                self.theme.marquee_border,
+                gpui::BorderStyle::Solid,
+            ));
+        }
+    }
+
+    fn render_node(&self, node: &GraphNode, window: &mut Window) -> AnyElement {
+        let vp = self.viewport;
+        let z = vp.zoom;
+        let selected = self.graph.selection.nodes.contains(&node.id);
+        let screen_pos = vp.world_to_screen(node.position);
+        let bounds = node.bounds();
+        let sw = bounds.w * z;
+        let sh = bounds.h * z;
+
+        match &node.kind {
+            NodeKind::Reroute { color_rgba } => {
+                let fill: Hsla = color_rgba
+                    .map(|c| rgba(c).into())
+                    .unwrap_or(self.theme.reroute_fill);
+                let border = if selected {
+                    self.theme.node_selected_border
+                } else {
+                    self.theme.port_ring
+                };
+                div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "node-{}",
+                        node.id
+                    ))))
+                    .absolute()
+                    .left(px(screen_pos.x))
+                    .top(px(screen_pos.y))
+                    .w(px(REROUTE_RADIUS * 2.0 * z))
+                    .h(px(REROUTE_RADIUS * 2.0 * z))
+                    .rounded_full()
+                    .bg(fill)
+                    .border(px(if selected { 2.5 } else { 1.8 }))
+                    .border_color(border)
+                    .into_any_element()
+            }
+            NodeKind::Section {
+                description,
+                collapsed,
+                accent_rgba,
+                header_port,
+                rows,
+            } => {
+                let accent: Hsla = accent_rgba
+                    .map(|c| rgba(c).into())
+                    .unwrap_or(rgba(0x38bdf8ff).into());
+                let border_color = if selected {
+                    self.theme.node_selected_border
+                } else {
+                    self.theme.node_border
+                };
+                let font_sm = (11.5 * z).clamp(7.0, 22.0);
+                let font_xs = (10.0 * z).clamp(6.5, 18.0);
+                let pad_x = (10.0 * z).max(3.0);
+
+                let mut card = div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "node-{}",
+                        node.id
+                    ))))
+                    .absolute()
+                    .left(px(screen_pos.x))
+                    .top(px(screen_pos.y))
+                    .w(px(sw))
+                    .h(px(sh))
+                    .rounded(px((9.0 * z).clamp(3.0, 18.0)))
+                    .bg(self.theme.node_bg)
+                    .border(px(if selected { 2.0 } else { 1.0 }))
+                    .border_color(border_color)
+                    .flex()
+                    .flex_col();
+
+                // Header bar with collapse chevron, title, count pill, and optional emitObject port
+                let chevron = if *collapsed { "▸" } else { "▾" };
+                let mut header = div()
+                    .h(px(NODE_HEADER_HEIGHT * z))
+                    .px(px(pad_x))
+                    .bg(self.theme.node_header_bg)
+                    .border_b_1()
+                    .border_color(self.theme.node_border)
+                    .rounded_t(px((8.0 * z).clamp(2.0, 16.0)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0 * z))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .text_size(px(font_sm))
+                                    .text_color(accent)
+                                    .child(chevron),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(font_sm))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(self.theme.node_text)
+                                    .truncate()
+                                    .child(node.title.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0 * z))
+                            .child(
+                                div()
+                                    .px(px(5.0 * z))
+                                    .py(px(1.0 * z))
+                                    .rounded(px(4.0 * z))
+                                    .bg(rgba(0x33415599))
+                                    .text_size(px(font_xs))
+                                    .text_color(self.theme.node_muted_text)
+                                    .child(format!("{} fields", rows.len())),
+                            )
+                            .when_some(header_port.as_ref(), |el, hp| {
+                                el.child(
+                                    div()
+                                        .px(px(5.0 * z))
+                                        .py(px(1.0 * z))
+                                        .rounded(px(4.0 * z))
+                                        .bg(rgba(0xfacc1533))
+                                        .text_size(px(font_xs))
+                                        .text_color(rgba(0xfacc15ff))
+                                        .child(hp.label.clone()),
+                                )
+                            }),
+                    );
+
+                // Accent left strip on header
+                header = header.border_l(px((3.0 * z).max(1.5))).border_color(accent);
+                card = card.child(header);
+
+                if !*collapsed {
+                    if let Some(desc) = description.as_deref().filter(|d| !d.is_empty()) {
+                        card = card.child(
+                            div()
+                                .h(px(22.0 * z))
+                                .px(px(pad_x))
+                                .flex()
+                                .items_center()
+                                .text_size(px(font_xs))
+                                .text_color(self.theme.node_muted_text)
+                                .truncate()
+                                .child(desc.to_owned()),
+                        );
+                    }
+                    for row in rows {
+                        card = card.child(
+                            div()
+                                .h(px(SECTION_ROW_HEIGHT * z))
+                                .px(px(pad_x))
+                                .border_t_1()
+                                .border_color(rgba(0x28304488))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0 * z))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .text_size(px(font_sm))
+                                        .text_color(self.theme.node_text)
+                                        .truncate()
+                                        .child(row.label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0 * z))
+                                        .when_some(row.value_preview.as_ref(), |el, val| {
+                                            el.child(
+                                                div()
+                                                    .px(px(5.0 * z))
+                                                    .py(px(1.0 * z))
+                                                    .rounded(px(4.0 * z))
+                                                    .bg(rgba(0x0f172acc))
+                                                    .text_size(px(font_xs))
+                                                    .text_color(rgba(0xcbd5e1ff))
+                                                    .child(val.clone()),
+                                            )
+                                        })
+                                        .when_some(row.type_badge.as_ref(), |el, badge| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(font_xs))
+                                                    .text_color(self.theme.node_muted_text)
+                                                    .child(badge.clone()),
+                                            )
+                                        }),
+                                ),
+                        );
+                    }
+                }
+
+                // Render section port dots anchored accurately on the card border
+                for (port, world_pos) in node.port_positions() {
+                    let sp = vp.world_to_screen(world_pos);
+                    let rel_x = sp.x - screen_pos.x;
+                    let rel_y = sp.y - screen_pos.y;
+                    let r = (PORT_DOT_RADIUS * z).clamp(3.0, 12.0);
+                    let is_hovered = self
+                        .hovered_port
+                        .as_ref()
+                        .is_some_and(|(ep, dir)| ep.node == node.id && ep.port == port.id && *dir == port.direction);
+                    let dot_r = if is_hovered { r * 1.25 } else { r };
+                    card = card.child(
+                        div()
+                            .absolute()
+                            .left(px(rel_x - dot_r))
+                            .top(px(rel_y - dot_r))
+                            .w(px(dot_r * 2.0))
+                            .h(px(dot_r * 2.0))
+                            .rounded_full()
+                            .bg(port.color(self.theme.port_default))
+                            .border(px((1.8 * z).clamp(1.0, 3.0)))
+                            .border_color(self.theme.port_ring),
+                    );
+                }
+
+                card.into_any_element()
+            }
+            NodeKind::Standard {
+                subtitle,
+                badge,
+                accent_rgba,
+                body_height,
+            } => {
+                let accent: Hsla = accent_rgba
+                    .map(|c| rgba(c).into())
+                    .unwrap_or(rgba(0x60a5faff).into());
+                let border_color = if selected {
+                    self.theme.node_selected_border
+                } else {
+                    self.theme.node_border
+                };
+                let font_title = (12.0 * z).clamp(7.0, 22.0);
+                let font_port = (11.0 * z).clamp(6.5, 20.0);
+                let font_badge = (9.5 * z).clamp(6.0, 16.0);
+                let pad_x = (10.0 * z).max(3.0);
+
+                let mut card = div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "node-{}",
+                        node.id
+                    ))))
+                    .absolute()
+                    .left(px(screen_pos.x))
+                    .top(px(screen_pos.y))
+                    .w(px(sw))
+                    .h(px(sh))
+                    .rounded(px((8.0 * z).clamp(3.0, 16.0)))
+                    .bg(self.theme.node_bg)
+                    .border(px(if selected { 2.0 } else { 1.0 }))
+                    .border_color(border_color)
+                    .flex()
+                    .flex_col();
+
+                // Header
+                let header = div()
+                    .h(px(NODE_HEADER_HEIGHT * z))
+                    .px(px(pad_x))
+                    .bg(self.theme.node_header_bg)
+                    .border_b_1()
+                    .border_color(self.theme.node_border)
+                    .border_l(px((3.0 * z).max(1.5)))
+                    .border_color(accent)
+                    .rounded_t(px((7.0 * z).clamp(2.0, 14.0)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0 * z))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .text_size(px(font_title))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(self.theme.node_text)
+                            .truncate()
+                            .child(node.title.clone()),
+                    )
+                    .when_some(badge.as_ref(), |el, b| {
+                        let mut pill_bg = accent;
+                        pill_bg.a = 0.22;
+                        el.child(
+                            div()
+                                .px(px(5.0 * z))
+                                .py(px(1.5 * z))
+                                .rounded(px(4.0 * z))
+                                .bg(pill_bg)
+                                .text_size(px(font_badge))
+                                .text_color(accent)
+                                .child(b.clone()),
+                        )
+                    });
+                card = card.child(header);
+
+                // Ports section (aligned row-by-row with `node.port_positions()`)
+                let row_count = node.inputs.len().max(node.outputs.len());
+                if row_count > 0 {
+                    let mut ports_box = div()
+                        .pt(px(3.0 * z))
+                        .pb(px(3.0 * z))
+                        .flex()
+                        .flex_col();
+                    for idx in 0..row_count {
+                        let inp = node.inputs.get(idx);
+                        let out = node.outputs.get(idx);
+                        ports_box = ports_box.child(
+                            div()
+                                .h(px(PORT_ROW_HEIGHT * z))
+                                .px(px(pad_x))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0 * z))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .text_size(px(font_port))
+                                        .text_color(self.theme.node_text)
+                                        .truncate()
+                                        .child(
+                                            inp.map(|p| p.label.clone()).unwrap_or_default(),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(font_port))
+                                        .text_color(self.theme.node_muted_text)
+                                        .truncate()
+                                        .child(
+                                            out.map(|p| p.label.clone()).unwrap_or_default(),
+                                        ),
+                                ),
+                        );
+                    }
+                    card = card.child(ports_box);
+                }
+
+                // Custom `AnyElement` body slot (or subtitle fallback)
+                if *body_height > 0.0 {
+                    let body_content = self
+                        .body_renderer
+                        .as_ref()
+                        .and_then(|render_fn| render_fn(node, &self.graph, z, window));
+                    if let Some(elem) = body_content {
+                        card = card.child(
+                            div()
+                                .h(px(*body_height * z))
+                                .px(px(pad_x))
+                                .overflow_hidden()
+                                .child(elem),
+                        );
+                    } else if let Some(sub) = subtitle {
+                        card = card.child(
+                            div()
+                                .h(px(*body_height * z))
+                                .px(px(pad_x))
+                                .flex()
+                                .items_center()
+                                .text_size(px(font_badge))
+                                .text_color(self.theme.node_muted_text)
+                                .truncate()
+                                .child(sub.clone()),
+                        );
+                    }
+                }
+
+                // Port sockets on the left & right borders
+                for (port, world_pos) in node.port_positions() {
+                    let sp = vp.world_to_screen(world_pos);
+                    let rel_x = sp.x - screen_pos.x;
+                    let rel_y = sp.y - screen_pos.y;
+                    let r = (PORT_DOT_RADIUS * z).clamp(3.0, 12.0);
+                    let is_hovered = self
+                        .hovered_port
+                        .as_ref()
+                        .is_some_and(|(ep, dir)| ep.node == node.id && ep.port == port.id && *dir == port.direction);
+                    let dot_r = if is_hovered { r * 1.25 } else { r };
+                    card = card.child(
+                        div()
+                            .absolute()
+                            .left(px(rel_x - dot_r))
+                            .top(px(rel_y - dot_r))
+                            .w(px(dot_r * 2.0))
+                            .h(px(dot_r * 2.0))
+                            .rounded_full()
+                            .bg(port.color(self.theme.port_default))
+                            .border(px((1.8 * z).clamp(1.0, 3.0)))
+                            .border_color(self.theme.port_ring),
+                    );
+                }
+
+                card.into_any_element()
+            }
+        }
+    }
+}
+
+trait DivExt: Sized {
+    fn when_some<T>(self, opt: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
+        match opt {
+            Some(v) => f(self, v),
+            None => self,
+        }
+    }
+}
+
+impl DivExt for gpui::Div {}
+impl DivExt for gpui::Stateful<gpui::Div> {}
+
+impl Render for GraphCanvasView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bounds_ref = self.canvas_bounds.clone();
+        let canvas_view = cx.entity().clone();
+        let stored_bounds = *self.canvas_bounds.borrow();
+        let canvas_w: f32 = stored_bounds.size.width.into();
+        let canvas_h: f32 = stored_bounds.size.height.into();
+
+        // Trigger one-shot initial fit once layout bounds are known.
+        if self.needs_initial_fit && canvas_w > 32.0 && canvas_h > 32.0 {
+            self.fit_to_content();
+        }
+
+        let visible_world = if canvas_w > 1.0 && canvas_h > 1.0 {
+            self.viewport
+                .visible_world_rect(canvas_w, canvas_h)
+                .expand(96.0)
+        } else {
+            Rect::new(-10_000.0, -10_000.0, 20_000.0, 20_000.0)
+        };
+
+        // Frame titles (culled)
+        let frame_labels: Vec<AnyElement> = self
+            .graph
+            .frames
+            .values()
+            .filter(|f| f.rect.intersects(visible_world))
+            .map(|frame| {
+                let sp = self.viewport.world_to_screen(frame.rect.min());
+                let font_sz = (12.0 * self.viewport.zoom).clamp(8.0, 22.0);
+                div()
+                    .absolute()
+                    .left(px(sp.x + 10.0 * self.viewport.zoom))
+                    .top(px(sp.y + 5.0 * self.viewport.zoom))
+                    .text_size(px(font_sz))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(self.theme.node_muted_text)
+                    .child(frame.title.clone())
+                    .into_any_element()
+            })
+            .collect();
+
+        // Viewport-culled nodes
+        let node_elements: Vec<AnyElement> = self
+            .graph
+            .nodes
+            .values()
+            .filter(|n| n.bounds().intersects(visible_world))
+            .map(|n| self.render_node(n, window))
+            .collect();
+
+        // Connection rejection tooltip if hovering incompatible port
+        let reject_badge: Option<AnyElement> = match &self.interaction {
+            Interaction::Connecting {
+                cursor_world,
+                reject_reason: Some(reason),
+                ..
+            } => {
+                let sp = self.viewport.world_to_screen(*cursor_world);
+                Some(
+                    div()
+                        .absolute()
+                        .left(px(sp.x + 14.0))
+                        .top(px(sp.y - 24.0))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgba(0x7f1d1dee))
+                        .border_1()
+                        .border_color(self.theme.wire_invalid)
+                        .text_xs()
+                        .text_color(rgba(0xfecacaff))
+                        .child(reason.clone())
+                        .into_any_element(),
+                )
+            }
+            _ => None,
+        };
+
+        // HUD zoom + snap indicator in bottom-left
+        let zoom_pct = (self.viewport.zoom * 100.0).round() as i32;
+        let hud_text = format!(
+            "{}%  •  {} nodes  •  {} edges{}",
+            zoom_pct,
+            self.graph.nodes.len(),
+            self.graph.edges.len(),
+            if self.graph.snap_to_grid {
+                "  •  SNAP"
+            } else {
+                ""
+            }
+        );
+
+        let bg_canvas = canvas(
+            move |bounds, _window, _cx| {
+                *bounds_ref.borrow_mut() = bounds;
+            },
+            move |bounds, _, window, cx| {
+                canvas_view.read(cx).paint_background_layer(bounds, window);
+            },
+        )
+        .size_full()
+        .absolute()
+        .top_0()
+        .left_0();
+
+        div()
+            .id("gpui-graph-canvas")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .bg(self.theme.canvas_bg)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::handle_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
+            .on_mouse_move(cx.listener(Self::handle_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_mouse_up))
+            .on_scroll_wheel(cx.listener(Self::handle_scroll_wheel))
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .child(bg_canvas)
+            .children(frame_labels)
+            .children(node_elements)
+            .when_some(reject_badge, |el, badge| el.child(badge))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(12.0))
+                    .bottom(px(10.0))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgba(0x0f1218cc))
+                    .border_1()
+                    .border_color(self.theme.node_border)
+                    .text_xs()
+                    .text_color(self.theme.node_muted_text)
+                    .child(hud_text),
+            )
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "flow-studio"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Flow format-3 visual node-graph editor and runner built on gpui-graph and gpui-component"
+
+[dependencies]
+gpui-graph = { path = "../gpui-graph" }
+gpui.workspace = true
+gpui-component.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+indexmap.workspace = true
+base64.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
