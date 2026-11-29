@@ -499,7 +499,7 @@ pub fn build_flow_body_renderer(map: Arc<FlowProjectionMap>) -> NodeBodyRenderer
         if let Some(lines) = map.code_previews.get(id)
             && !lines.is_empty()
         {
-            let font_sz = (9.5 * zoom).clamp(6.0, 16.0);
+            let font_sz = (9.5 * zoom).round().clamp(7.0, 16.0);
             let mut box_el = div()
                 .w_full()
                 .h_full()
@@ -524,7 +524,7 @@ pub fn build_flow_body_renderer(map: Arc<FlowProjectionMap>) -> NodeBodyRenderer
             return Some(box_el.into_any_element());
         }
         if let Some(val) = map.value_previews.get(id) {
-            let font_sz = (10.5 * zoom).clamp(6.5, 18.0);
+            let font_sz = (10.5 * zoom).round().clamp(7.0, 18.0);
             return Some(
                 div()
                     .w_full()

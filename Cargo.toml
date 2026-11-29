@@ -18,3 +18,11 @@ serde_json = "1"
 anyhow = "1"
 indexmap = { version = "2", features = ["serde"] }
 base64 = "0.22"
+
+# GPUI, Taffy layout, and Lyon Bezier tessellation need optimization even in dev builds
+# to keep pan/zoom/drag smooth at 60-120fps while keeping local crate rebuilds fast.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

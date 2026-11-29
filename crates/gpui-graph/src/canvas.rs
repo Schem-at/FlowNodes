@@ -2,7 +2,7 @@ use gpui::{
     AnyElement, Bounds, Context, ElementId, EventEmitter, FocusHandle, Focusable, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, ScrollDelta,
-    ScrollWheelEvent, SharedString, Styled, Window, canvas, div, point, px, quad, rgba, size,
+    ScrollWheelEvent, SharedString, Styled, Window, canvas, div, fill, point, px, quad, rgba, size,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -1032,9 +1032,11 @@ impl GraphCanvasView {
             point(origin.x + px(s.x), origin.y + px(s.y))
         };
 
-        // 1. Adaptive GPU dot grid
+        // 1. Adaptive GPU dot grid (keeps spacing >= 28px and <= 900 dots on any display size)
         let mut step = self.theme.grid_spacing;
-        while step * vp.zoom < 14.0 {
+        while step * vp.zoom < 28.0
+            || ((canvas_w / (step * vp.zoom)) * (canvas_h / (step * vp.zoom))) > 900.0
+        {
             step *= 2.0;
         }
         let start_x = (visible_world.x / step).floor() as i32;
@@ -1042,28 +1044,25 @@ impl GraphCanvasView {
         let start_y = (visible_world.y / step).floor() as i32;
         let end_y = ((visible_world.y + visible_world.h) / step).ceil() as i32;
 
-        // Guard against absurd grid counts during extreme zoom/window sizes
-        if (end_x - start_x).saturating_mul(end_y - start_y) <= 25_000 {
+        if (end_x - start_x).saturating_mul(end_y - start_y) <= 1_600 {
             for gx in start_x..=end_x {
+                let wx = gx as f32 * step;
+                let sx = origin.x + px(wx * vp.zoom + vp.pan.x);
+                let major_x = gx % 5 == 0;
                 for gy in start_y..=end_y {
-                    let is_major = gx % 5 == 0 && gy % 5 == 0;
-                    let dot_r = if is_major { 1.6 } else { 1.0 };
-                    let p = to_win(Vec2::new(gx as f32 * step, gy as f32 * step));
+                    let wy = gy as f32 * step;
+                    let sy = origin.y + px(wy * vp.zoom + vp.pan.y);
+                    let is_major = major_x && gy % 5 == 0;
+                    let d = if is_major { 2.5 } else { 1.5 };
+                    let half = d * 0.5;
                     let color = if is_major {
                         self.theme.grid_dot_major
                     } else {
                         self.theme.grid_dot
                     };
-                    window.paint_quad(quad(
-                        Bounds::new(
-                            point(p.x - px(dot_r), p.y - px(dot_r)),
-                            size(px(dot_r * 2.0), px(dot_r * 2.0)),
-                        ),
-                        px(dot_r),
+                    window.paint_quad(fill(
+                        Bounds::new(point(sx - px(half), sy - px(half)), size(px(d), px(d))),
                         color,
-                        px(0.0),
-                        color,
-                        gpui::BorderStyle::Solid,
                     ));
                 }
             }
@@ -1165,12 +1164,16 @@ impl GraphCanvasView {
             let p2 = to_win(curve.p2);
             let p3 = to_win(curve.p3);
 
-            // Subtle dark casing for contrast over grid/nodes
-            let mut casing = PathBuilder::stroke(px(width + 2.0));
-            casing.move_to(p0);
-            casing.cubic_bezier_to(p3, p1, p2);
-            if let Ok(path) = casing.build() {
-                window.paint_path(path, rgba(0x090b10aa));
+            // Only tessellate a soft highlight halo for hovered/selected edges (keeps regular edges 1-pass).
+            if is_selected || is_hovered {
+                let mut halo_color = color;
+                halo_color.a = 0.25;
+                let mut halo = PathBuilder::stroke(px(width + 4.0));
+                halo.move_to(p0);
+                halo.cubic_bezier_to(p3, p1, p2);
+                if let Ok(path) = halo.build() {
+                    window.paint_path(path, halo_color);
+                }
             }
 
             let mut stroke = PathBuilder::stroke(px(width));
@@ -1327,8 +1330,8 @@ impl GraphCanvasView {
                 } else {
                     self.theme.node_border
                 };
-                let font_sm = (11.5 * z).clamp(7.0, 22.0);
-                let font_xs = (10.0 * z).clamp(6.5, 18.0);
+                let font_sm = (11.5 * z).round().clamp(8.0, 22.0);
+                let font_xs = (10.0 * z).round().clamp(7.0, 18.0);
                 let pad_x = (10.0 * z).max(3.0);
 
                 let mut card = div()
@@ -1479,17 +1482,17 @@ impl GraphCanvasView {
                 }
 
                 // Render section port dots anchored accurately on the card border
-                for (port, world_pos) in node.port_positions() {
+                let mut port_dots = Vec::new();
+                node.for_each_port_pos(|port, world_pos| {
                     let sp = vp.world_to_screen(world_pos);
                     let rel_x = sp.x - screen_pos.x;
                     let rel_y = sp.y - screen_pos.y;
                     let r = (PORT_DOT_RADIUS * z).clamp(3.0, 12.0);
-                    let is_hovered = self
-                        .hovered_port
-                        .as_ref()
-                        .is_some_and(|(ep, dir)| ep.node == node.id && ep.port == port.id && *dir == port.direction);
+                    let is_hovered = self.hovered_port.as_ref().is_some_and(|(ep, dir)| {
+                        ep.node == node.id && ep.port == port.id && *dir == port.direction
+                    });
                     let dot_r = if is_hovered { r * 1.25 } else { r };
-                    card = card.child(
+                    port_dots.push(
                         div()
                             .absolute()
                             .left(px(rel_x - dot_r))
@@ -1501,7 +1504,8 @@ impl GraphCanvasView {
                             .border(px((1.8 * z).clamp(1.0, 3.0)))
                             .border_color(self.theme.port_ring),
                     );
-                }
+                });
+                card = card.children(port_dots);
 
                 card.into_any_element()
             }
@@ -1519,9 +1523,9 @@ impl GraphCanvasView {
                 } else {
                     self.theme.node_border
                 };
-                let font_title = (12.0 * z).clamp(7.0, 22.0);
-                let font_port = (11.0 * z).clamp(6.5, 20.0);
-                let font_badge = (9.5 * z).clamp(6.0, 16.0);
+                let font_title = (12.0 * z).round().clamp(8.0, 22.0);
+                let font_port = (11.0 * z).round().clamp(7.0, 20.0);
+                let font_badge = (9.5 * z).round().clamp(7.0, 16.0);
                 let pad_x = (10.0 * z).max(3.0);
 
                 let mut card = div()
@@ -1653,17 +1657,17 @@ impl GraphCanvasView {
                 }
 
                 // Port sockets on the left & right borders
-                for (port, world_pos) in node.port_positions() {
+                let mut port_dots = Vec::new();
+                node.for_each_port_pos(|port, world_pos| {
                     let sp = vp.world_to_screen(world_pos);
                     let rel_x = sp.x - screen_pos.x;
                     let rel_y = sp.y - screen_pos.y;
                     let r = (PORT_DOT_RADIUS * z).clamp(3.0, 12.0);
-                    let is_hovered = self
-                        .hovered_port
-                        .as_ref()
-                        .is_some_and(|(ep, dir)| ep.node == node.id && ep.port == port.id && *dir == port.direction);
+                    let is_hovered = self.hovered_port.as_ref().is_some_and(|(ep, dir)| {
+                        ep.node == node.id && ep.port == port.id && *dir == port.direction
+                    });
                     let dot_r = if is_hovered { r * 1.25 } else { r };
-                    card = card.child(
+                    port_dots.push(
                         div()
                             .absolute()
                             .left(px(rel_x - dot_r))
@@ -1675,7 +1679,8 @@ impl GraphCanvasView {
                             .border(px((1.8 * z).clamp(1.0, 3.0)))
                             .border_color(self.theme.port_ring),
                     );
-                }
+                });
+                card = card.children(port_dots);
 
                 card.into_any_element()
             }
@@ -1724,7 +1729,7 @@ impl Render for GraphCanvasView {
             .filter(|f| f.rect.intersects(visible_world))
             .map(|frame| {
                 let sp = self.viewport.world_to_screen(frame.rect.min());
-                let font_sz = (12.0 * self.viewport.zoom).clamp(8.0, 22.0);
+                let font_sz = (12.0 * self.viewport.zoom).round().clamp(8.0, 22.0);
                 div()
                     .absolute()
                     .left(px(sp.x + 10.0 * self.viewport.zoom))

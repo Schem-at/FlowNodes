@@ -246,9 +246,9 @@ impl GraphNode {
         }
     }
 
-    /// Iterate every port on this node together with its exact world-space anchor center.
-    pub fn port_positions(&self) -> Vec<(PortSpec, Vec2)> {
-        let mut out = Vec::new();
+    /// Visit every port on this node together with its exact world-space anchor center
+    /// without allocating.
+    pub fn for_each_port_pos<'a>(&'a self, mut f: impl FnMut(&'a PortSpec, Vec2)) {
         match &self.kind {
             NodeKind::Reroute { .. } => {
                 let c = Vec2::new(
@@ -256,10 +256,10 @@ impl GraphNode {
                     self.position.y + REROUTE_RADIUS,
                 );
                 if let Some(p) = self.inputs.first() {
-                    out.push((p.clone(), Vec2::new(c.x - REROUTE_RADIUS, c.y)));
+                    f(p, Vec2::new(c.x - REROUTE_RADIUS, c.y));
                 }
                 if let Some(p) = self.outputs.first() {
-                    out.push((p.clone(), Vec2::new(c.x + REROUTE_RADIUS, c.y)));
+                    f(p, Vec2::new(c.x + REROUTE_RADIUS, c.y));
                 }
             }
             NodeKind::Standard { .. } => {
@@ -268,14 +268,14 @@ impl GraphNode {
                         + NODE_HEADER_HEIGHT
                         + 3.0
                         + (idx as f32 + 0.5) * PORT_ROW_HEIGHT;
-                    out.push((port.clone(), Vec2::new(self.position.x, y)));
+                    f(port, Vec2::new(self.position.x, y));
                 }
                 for (idx, port) in self.outputs.iter().enumerate() {
                     let y = self.position.y
                         + NODE_HEADER_HEIGHT
                         + 3.0
                         + (idx as f32 + 0.5) * PORT_ROW_HEIGHT;
-                    out.push((port.clone(), Vec2::new(self.position.x + self.width, y)));
+                    f(port, Vec2::new(self.position.x + self.width, y));
                 }
             }
             NodeKind::Section {
@@ -291,7 +291,7 @@ impl GraphNode {
                         PortDirection::Input => self.position.x,
                         PortDirection::Output => self.position.x + self.width,
                     };
-                    out.push((hp.clone(), Vec2::new(x, header_mid_y)));
+                    f(hp, Vec2::new(x, header_mid_y));
                 }
                 let desc_h = if description.as_deref().is_some_and(|d| !d.is_empty()) {
                     22.0
@@ -308,21 +308,37 @@ impl GraphNode {
                             + (idx as f32 + 0.5) * SECTION_ROW_HEIGHT
                     };
                     if let Some(ip) = &row.input_port {
-                        out.push((ip.clone(), Vec2::new(self.position.x, y)));
+                        f(ip, Vec2::new(self.position.x, y));
                     }
                     if let Some(op) = &row.output_port {
-                        out.push((op.clone(), Vec2::new(self.position.x + self.width, y)));
+                        f(op, Vec2::new(self.position.x + self.width, y));
                     }
                 }
             }
         }
+    }
+
+    /// Iterate every port on this node together with its exact world-space anchor center.
+    pub fn port_positions(&self) -> Vec<(PortSpec, Vec2)> {
+        let mut out = Vec::new();
+        self.for_each_port_pos(|p, pos| out.push((p.clone(), pos)));
         out
     }
 
+    /// Allocation-free lookup of a port's world position and spec reference.
+    pub fn find_port_ref(&self, direction: PortDirection, port_id: &PortId) -> Option<(&PortSpec, Vec2)> {
+        let mut found = None;
+        self.for_each_port_pos(|p, pos| {
+            if found.is_none() && p.direction == direction && &p.id == port_id {
+                found = Some((p, pos));
+            }
+        });
+        found
+    }
+
     pub fn find_port(&self, direction: PortDirection, port_id: &PortId) -> Option<(PortSpec, Vec2)> {
-        self.port_positions()
-            .into_iter()
-            .find(|(p, _)| p.direction == direction && &p.id == port_id)
+        self.find_port_ref(direction, port_id)
+            .map(|(p, pos)| (p.clone(), pos))
     }
 
     pub fn is_collapsed_section(&self) -> bool {
@@ -557,12 +573,12 @@ impl GraphState {
         acc
     }
 
-    /// Resolve world-space endpoints `(source_pos, target_pos)` for an edge.
+    /// Resolve world-space endpoints `(source_pos, target_pos)` for an edge (zero allocations).
     pub fn edge_endpoints(&self, edge: &GraphEdge) -> Option<(Vec2, Vec2)> {
         let src_node = self.nodes.get(&edge.source.node)?;
         let dst_node = self.nodes.get(&edge.target.node)?;
-        let (_, src_pos) = src_node.find_port(PortDirection::Output, &edge.source.port)?;
-        let (_, dst_pos) = dst_node.find_port(PortDirection::Input, &edge.target.port)?;
+        let (_, src_pos) = src_node.find_port_ref(PortDirection::Output, &edge.source.port)?;
+        let (_, dst_pos) = dst_node.find_port_ref(PortDirection::Input, &edge.target.port)?;
         Some((src_pos, dst_pos))
     }
 
@@ -572,7 +588,7 @@ impl GraphState {
             return gpui::rgba(rgba).into();
         }
         if let Some(src_node) = self.nodes.get(&edge.source.node)
-            && let Some((port, _)) = src_node.find_port(PortDirection::Output, &edge.source.port)
+            && let Some((port, _)) = src_node.find_port_ref(PortDirection::Output, &edge.source.port)
         {
             return port.color(fallback);
         }
@@ -588,22 +604,33 @@ impl GraphState {
         direction: Option<PortDirection>,
         exclude_node: Option<&NodeId>,
     ) -> Option<(PortEndpoint, PortSpec, Vec2)> {
-        let mut best: Option<(f32, PortEndpoint, PortSpec, Vec2)> = None;
+        let mut best: Option<(f32, &NodeId, &PortSpec, Vec2)> = None;
+        let max_d_sq = max_world_dist * max_world_dist;
         for node in self.nodes.values() {
             if exclude_node.is_some_and(|ex| ex == &node.id) {
                 continue;
             }
-            for (port, pos) in node.port_positions() {
-                if direction.is_some_and(|d| d != port.direction) {
-                    continue;
-                }
-                let d = pos.distance(world_pos);
-                if d <= max_world_dist && best.as_ref().is_none_or(|b| d < b.0) {
-                    best = Some((d, PortEndpoint::new(node.id.clone(), port.id.clone()), port, pos));
-                }
+            // Fast AABB reject before scanning individual ports
+            if !node.bounds().expand(max_world_dist).contains_point(world_pos) {
+                continue;
             }
+            node.for_each_port_pos(|port, pos| {
+                if direction.is_some_and(|d| d != port.direction) {
+                    return;
+                }
+                let d_sq = (pos - world_pos).length_sq();
+                if d_sq <= max_d_sq && best.as_ref().is_none_or(|b| d_sq < b.0) {
+                    best = Some((d_sq, &node.id, port, pos));
+                }
+            });
         }
-        best.map(|(_, ep, spec, pos)| (ep, spec, pos))
+        best.map(|(_, nid, spec, pos)| {
+            (
+                PortEndpoint::new(nid.clone(), spec.id.clone()),
+                spec.clone(),
+                pos,
+            )
+        })
     }
 
     /// Check whether adding an edge `src -> dst` would introduce a directed cycle.

@@ -84,8 +84,7 @@ impl FlowStudioView {
             window,
             |this, canvas, event: &GraphCanvasEvent, window, cx| match event {
                 GraphCanvasEvent::GraphChanged => {
-                    let g = canvas.read(cx).graph.clone();
-                    sync_graph_to_flow(&g, &this.projection, &mut this.flow);
+                    sync_graph_to_flow(&canvas.read(cx).graph, &this.projection, &mut this.flow);
                     cx.notify();
                 }
                 GraphCanvasEvent::SelectionChanged => {
@@ -98,8 +97,7 @@ impl FlowStudioView {
                     cx.notify();
                 }
                 GraphCanvasEvent::SectionCollapseToggled { .. } => {
-                    let g = canvas.read(cx).graph.clone();
-                    sync_graph_to_flow(&g, &this.projection, &mut this.flow);
+                    sync_graph_to_flow(&canvas.read(cx).graph, &this.projection, &mut this.flow);
                     cx.notify();
                 }
                 GraphCanvasEvent::StatusMessage(msg) => {
