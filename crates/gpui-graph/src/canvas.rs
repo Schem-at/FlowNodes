@@ -187,11 +187,12 @@ impl GraphCanvasView {
         let bounds = *self.canvas_bounds.borrow();
         let w: f32 = bounds.size.width.into();
         let h: f32 = bounds.size.height.into();
-        if w > 32.0 && h > 32.0 {
-            if let Some(content) = self.graph.content_bounds() {
-                self.viewport.fit_rect(content, w, h, 72.0);
-                self.needs_initial_fit = false;
-            }
+        if w > 32.0
+            && h > 32.0
+            && let Some(content) = self.graph.content_bounds()
+        {
+            self.viewport.fit_rect(content, w, h, 72.0);
+            self.needs_initial_fit = false;
         }
     }
 

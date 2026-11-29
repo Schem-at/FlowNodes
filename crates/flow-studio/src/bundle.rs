@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use indexmap::IndexMap;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::HashSet;
 
 use crate::flow_doc::FlowDocument;
@@ -230,7 +230,7 @@ pub fn pack_flow_bundle(flow: &FlowDocument) -> Result<Vec<u8>> {
         .metadata
         .take()
         .and_then(|v| v.as_object().cloned())
-        .unwrap_or_else(Map::new);
+        .unwrap_or_default();
     meta.insert("bundleVersion".to_owned(), Value::from(1));
     cloned.metadata = Some(Value::Object(meta));
 

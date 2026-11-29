@@ -111,13 +111,14 @@ impl FlowStudioView {
         .detach();
 
         cx.subscribe(&code_input, |this, input, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) && !this.suppress_editor_sync {
-                if let Some(node_id) = this.editing_code_node.clone() {
-                    let updated = input.read(cx).value().to_string();
-                    if let Some(node) = this.flow.find_node_mut(&node_id) {
-                        node.set_code(updated);
-                        this.refresh_code_preview(&node_id, cx);
-                    }
+            if matches!(event, InputEvent::Change)
+                && !this.suppress_editor_sync
+                && let Some(node_id) = this.editing_code_node.clone()
+            {
+                let updated = input.read(cx).value().to_string();
+                if let Some(node) = this.flow.find_node_mut(&node_id) {
+                    node.set_code(updated);
+                    this.refresh_code_preview(&node_id, cx);
                 }
             }
         })
