@@ -306,17 +306,17 @@ mod web_bridge {
     fn get_bridge() -> Option<Object> {
         let win = web_sys::window()?;
         let key = JsValue::from_str("__FLOW_BRIDGE__");
-        // Prefer window.parent.__FLOW_BRIDGE__ (same-origin iframe host)
-        if let Ok(Some(parent)) = win.parent()
-            && let Ok(val) = Reflect::get(&parent, &key)
+        // Prefer window.__FLOW_BRIDGE__ (realm-localized adapter injected by studio/index.html)
+        if let Ok(val) = Reflect::get(&win, &key)
             && val.is_object()
             && !val.is_null()
             && !val.is_undefined()
         {
             return val.dyn_into::<Object>().ok();
         }
-        // Fallback to window.__FLOW_BRIDGE__ (standalone / top-level)
-        if let Ok(val) = Reflect::get(&win, &key)
+        // Fallback to window.parent.__FLOW_BRIDGE__
+        if let Ok(Some(parent)) = win.parent()
+            && let Ok(val) = Reflect::get(&parent, &key)
             && val.is_object()
             && !val.is_null()
             && !val.is_undefined()
@@ -416,7 +416,7 @@ mod web_bridge {
 
         let active_sample_id = samples
             .iter()
-            .find(|s| s.id == flow.id)
+            .find(|s| (!flow.id.is_empty() && s.id == flow.id) || s.name == flow.name)
             .map(|s| s.id.clone());
 
         InitialContext {

@@ -3927,47 +3927,74 @@ impl FlowStudioView {
 
         Some(
             div()
+                .id("add-node-backdrop")
                 .absolute()
-                .left(px(menu.screen_pos.x.clamp(12.0, 720.0)))
-                .top(px(menu.screen_pos.y.clamp(52.0, 420.0)))
-                .w(px(230.0))
-                .p_2()
-                .rounded(px(6.0))
-                .bg(rgba(BG_OVERLAY))
-                .border_1()
-                .border_color(rgba(BORDER_STRONG))
-                .flex()
-                .flex_col()
-                .gap_0p5()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.add_menu = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.add_menu = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
                 .child(
                     div()
-                        .pb_1()
-                        .mb_1()
-                        .border_b_1()
-                        .border_color(rgba(BORDER_SUBTLE))
+                        .id("add-node-palette")
+                        .absolute()
+                        .left(px(menu.screen_pos.x.clamp(12.0, 720.0)))
+                        .top(px(menu.screen_pos.y.clamp(52.0, 420.0)))
+                        .w(px(230.0))
+                        .p_2()
+                        .rounded(px(6.0))
+                        .bg(rgba(BG_OVERLAY))
+                        .border_1()
+                        .border_color(rgba(BORDER_STRONG))
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
+                        .flex_col()
+                        .gap_0p5()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgba(TEXT_PRIMARY))
-                                .child("Add Flow Node"),
+                                .pb_1()
+                                .mb_1()
+                                .border_b_1()
+                                .border_color(rgba(BORDER_SUBTLE))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgba(TEXT_PRIMARY))
+                                        .child("Add Flow Node"),
+                                )
+                                .child(
+                                    div()
+                                        .id("close-add-menu")
+                                        .cursor_pointer()
+                                        .text_color(rgba(TEXT_MUTED))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.add_menu = None;
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                ),
                         )
-                        .child(
-                            div()
-                                .id("close-add-menu")
-                                .cursor_pointer()
-                                .text_color(rgba(TEXT_MUTED))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.add_menu = None;
-                                    cx.notify();
-                                }))
-                                .child("×"),
-                        ),
+                        .children(items),
                 )
-                .children(items)
                 .into_any_element(),
         )
     }
@@ -4027,50 +4054,76 @@ impl FlowStudioView {
         let left_px = if is_web() { 112.0 } else { 118.0 };
         Some(
             div()
-                .id("examples-dropdown")
+                .id("examples-backdrop")
                 .absolute()
-                .left(px(left_px))
-                .top(px(48.0))
-                .w(px(260.0))
-                .max_h(px(360.0))
-                .p_2()
-                .rounded(px(6.0))
-                .bg(rgba(BG_OVERLAY))
-                .border_1()
-                .border_color(rgba(BORDER_STRONG))
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .overflow_y_scroll()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.examples_menu_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.examples_menu_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
                 .child(
                     div()
-                        .pb_1()
-                        .mb_1()
-                        .border_b_1()
-                        .border_color(rgba(BORDER_SUBTLE))
+                        .id("examples-dropdown")
+                        .absolute()
+                        .left(px(left_px))
+                        .top(px(48.0))
+                        .w(px(260.0))
+                        .max_h(px(360.0))
+                        .p_2()
+                        .rounded(px(6.0))
+                        .bg(rgba(BG_OVERLAY))
+                        .border_1()
+                        .border_color(rgba(BORDER_STRONG))
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
+                        .flex_col()
+                        .gap_0p5()
+                        .overflow_y_scroll()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgba(TEXT_PRIMARY))
-                                .child(format!("Examples ({})", self.samples.len())),
+                                .pb_1()
+                                .mb_1()
+                                .border_b_1()
+                                .border_color(rgba(BORDER_SUBTLE))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgba(TEXT_PRIMARY))
+                                        .child(format!("Examples ({})", self.samples.len())),
+                                )
+                                .child(
+                                    div()
+                                        .id("close-examples-menu")
+                                        .cursor_pointer()
+                                        .text_color(rgba(TEXT_MUTED))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.examples_menu_open = false;
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                ),
                         )
-                        .child(
-                            div()
-                                .id("close-examples-menu")
-                                .cursor_pointer()
-                                .text_color(rgba(TEXT_MUTED))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.examples_menu_open = false;
-                                    cx.notify();
-                                }))
-                                .child("×"),
-                        ),
+                        .children(items),
                 )
-                .children(items)
                 .into_any_element(),
         )
     }
