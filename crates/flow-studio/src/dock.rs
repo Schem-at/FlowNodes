@@ -1,0 +1,684 @@
+//! Dockable workspace engine for Flow Studio built on `gpui_component::dock` (`gpui_base::dock`).
+//!
+//! Provides:
+//! - Dockable panels for `Graph`, `Inspect`, and `Run & Outputs` so any combination can be
+//!   tabbed together, split side-by-side or stacked vertically, zoomed full-screen, resized,
+//!   or closed and reopened at will.
+//! - A bespoke `StudioDockSkin` (`DockAreaRenderer` + `TabGroupRenderer`) styled directly with
+//!   Flow Studio's obsidian/charcoal design tokens and Geist typography, with zero external SVG
+//!   asset dependencies on either native macOS or `wasm32` web.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui::{
+    AnyElement, AnyView, App, AppContext as _, Axis, Context, CursorStyle, Div, Empty, Entity,
+    EventEmitter, FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Render, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Subscription, WeakEntity, Window, div, prelude::FluentBuilder as _, px, rgba, size,
+};
+use gpui_component::Placement;
+use gpui_component::dock::{
+    BasePanel, BasePanelView, DockArea, DockAreaRenderer, DockLayout, DragPanel, DropIndicator,
+    NodeId, PanelEvent, PanelId, TabGroup, TabGroupContext, TabGroupRenderer,
+};
+use gpui_graph::GraphCanvasView;
+
+use crate::app::FlowStudioView;
+use crate::theme::*;
+
+/// Logical panels that can be docked, tabbed, split, maximized, or closed in Flow Studio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StudioPanelKind {
+    Graph,
+    Inspect,
+    Run,
+}
+
+impl StudioPanelKind {
+    pub const fn panel_name(self) -> &'static str {
+        match self {
+            Self::Graph => "flow.graph",
+            Self::Inspect => "flow.inspect",
+            Self::Run => "flow.run",
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Graph => "Graph",
+            Self::Inspect => "Inspect",
+            Self::Run => "Run & Outputs",
+        }
+    }
+
+    pub const fn closable(self) -> bool {
+        match self {
+            Self::Graph => false,
+            Self::Inspect | Self::Run => true,
+        }
+    }
+
+    /// Graph hides its tab bar when it is the sole panel in its pane so the canvas
+    /// remains distraction-free; dropping another panel onto Graph still shows tabs
+    /// or creates a split.
+    pub const fn hide_title_bar_when_alone(self) -> bool {
+        matches!(self, Self::Graph)
+    }
+
+    pub fn from_panel_name(name: &str) -> Option<Self> {
+        match name {
+            "flow.graph" => Some(Self::Graph),
+            "flow.inspect" => Some(Self::Inspect),
+            "flow.run" => Some(Self::Run),
+            _ => None,
+        }
+    }
+}
+
+/// Built-in one-click workspace layout presets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspacePreset {
+    /// Classic: Graph on the left, tabbed `Inspect` / `Run & Outputs` on the right.
+    Default,
+    /// Stacked split: Graph on the left, `Run & Outputs` on top and `Inspect` below on the right.
+    Split,
+    /// Studio: Graph top-left, wide `Inspect` / code editor bottom-left, `Run & Outputs` on the right.
+    Studio,
+}
+
+impl WorkspacePreset {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Tabbed",
+            Self::Split => "Split",
+            Self::Studio => "Studio",
+        }
+    }
+}
+
+/// Shared visibility flags updated by dock panel lifecycle hooks (`set_active` / `on_removed`)
+/// so `FlowStudioView` knows at any instant which panels are mounted on screen.
+#[derive(Clone, Default)]
+pub struct PanelVisibility {
+    pub graph: Rc<Cell<bool>>,
+    pub inspect: Rc<Cell<bool>>,
+    pub run: Rc<Cell<bool>>,
+}
+
+impl PanelVisibility {
+    pub fn flag(&self, kind: StudioPanelKind) -> Rc<Cell<bool>> {
+        match kind {
+            StudioPanelKind::Graph => self.graph.clone(),
+            StudioPanelKind::Inspect => self.inspect.clone(),
+            StudioPanelKind::Run => self.run.clone(),
+        }
+    }
+
+    pub fn is_visible(&self, kind: StudioPanelKind) -> bool {
+        match kind {
+            StudioPanelKind::Graph => self.graph.get(),
+            StudioPanelKind::Inspect => self.inspect.get(),
+            StudioPanelKind::Run => self.run.get(),
+        }
+    }
+}
+
+/// Dockable panel hosting the node-graph canvas.
+pub struct GraphDockPanel {
+    canvas: Entity<GraphCanvasView>,
+    studio: WeakEntity<FlowStudioView>,
+    active_flag: Rc<Cell<bool>>,
+}
+
+impl GraphDockPanel {
+    pub fn new(
+        canvas: Entity<GraphCanvasView>,
+        studio: WeakEntity<FlowStudioView>,
+        active_flag: Rc<Cell<bool>>,
+    ) -> Self {
+        Self {
+            canvas,
+            studio,
+            active_flag,
+        }
+    }
+}
+
+impl EventEmitter<PanelEvent> for GraphDockPanel {}
+
+impl Focusable for GraphDockPanel {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.canvas.focus_handle(cx)
+    }
+}
+
+impl BasePanel for GraphDockPanel {
+    fn panel_name(&self) -> &'static str {
+        StudioPanelKind::Graph.panel_name()
+    }
+
+    fn closable(&self, _: &App) -> bool {
+        StudioPanelKind::Graph.closable()
+    }
+
+    fn zoomable(&self, _: &App) -> bool {
+        true
+    }
+
+    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.active_flag.set(active);
+        let studio = self.studio.clone();
+        cx.defer(move |cx| {
+            let _ = studio.update(cx, |_, cx| cx.notify());
+        });
+    }
+
+    fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.active_flag.set(false);
+        let studio = self.studio.clone();
+        cx.defer(move |cx| {
+            let _ = studio.update(cx, |_, cx| cx.notify());
+        });
+    }
+}
+
+impl Render for GraphDockPanel {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(self.canvas.clone())
+    }
+}
+
+/// Dockable panel delegating its body rendering to `FlowStudioView` (`Inspect` or `Run & Outputs`).
+pub struct StudioContentPanel {
+    kind: StudioPanelKind,
+    studio: WeakEntity<FlowStudioView>,
+    focus: FocusHandle,
+    active_flag: Rc<Cell<bool>>,
+    _studio_obs: Subscription,
+}
+
+impl StudioContentPanel {
+    pub fn new(
+        kind: StudioPanelKind,
+        studio_entity: &Entity<FlowStudioView>,
+        active_flag: Rc<Cell<bool>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let _studio_obs = cx.observe(studio_entity, |_, _, cx| cx.notify());
+        Self {
+            kind,
+            studio: studio_entity.downgrade(),
+            focus: cx.focus_handle(),
+            active_flag,
+            _studio_obs,
+        }
+    }
+}
+
+impl EventEmitter<PanelEvent> for StudioContentPanel {}
+
+impl Focusable for StudioContentPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl BasePanel for StudioContentPanel {
+    fn panel_name(&self) -> &'static str {
+        self.kind.panel_name()
+    }
+
+    fn closable(&self, _: &App) -> bool {
+        self.kind.closable()
+    }
+
+    fn zoomable(&self, _: &App) -> bool {
+        true
+    }
+
+    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.active_flag.set(active);
+        let studio = self.studio.clone();
+        cx.defer(move |cx| {
+            let _ = studio.update(cx, |_, cx| cx.notify());
+        });
+    }
+
+    fn on_added_to(&mut self, _: WeakEntity<TabGroup>, _: &mut Window, cx: &mut Context<Self>) {
+        let studio = self.studio.clone();
+        cx.defer(move |cx| {
+            let _ = studio.update(cx, |_, cx| cx.notify());
+        });
+    }
+
+    fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.active_flag.set(false);
+        let studio = self.studio.clone();
+        cx.defer(move |cx| {
+            let _ = studio.update(cx, |_, cx| cx.notify());
+        });
+    }
+}
+
+impl Render for StudioContentPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(studio) = self.studio.upgrade() else {
+            return div().size_full().bg(rgba(BG_PANEL)).into_any_element();
+        };
+        let kind = self.kind;
+        let body = studio.update(cx, |studio, studio_cx| match kind {
+            StudioPanelKind::Inspect => studio.render_inspector_panel(studio_cx),
+            StudioPanelKind::Run => studio.render_run_panel(studio_cx),
+            StudioPanelKind::Graph => div().size_full().into_any_element(),
+        });
+        div()
+            .size_full()
+            .bg(rgba(BG_PANEL))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(body)
+            .into_any_element()
+    }
+}
+
+/// Build a `DockLayout` for one of the studio workspace presets.
+pub fn build_preset_layout(
+    preset: WorkspacePreset,
+    graph: &Entity<GraphDockPanel>,
+    inspect: &Entity<StudioContentPanel>,
+    run: &Entity<StudioContentPanel>,
+) -> DockLayout {
+    match preset {
+        WorkspacePreset::Default => DockLayout::h_split()
+            .child(DockLayout::tabs().panel(graph.clone()), None)
+            .child(
+                DockLayout::tabs()
+                    .panel(inspect.clone())
+                    .panel(run.clone())
+                    .active_index(1),
+                Some(px(440.0)),
+            ),
+        WorkspacePreset::Split => DockLayout::h_split()
+            .child(DockLayout::tabs().panel(graph.clone()), None)
+            .child(
+                DockLayout::v_split()
+                    .child(DockLayout::tabs().panel(run.clone()), None)
+                    .child(DockLayout::tabs().panel(inspect.clone()), None),
+                Some(px(460.0)),
+            ),
+        WorkspacePreset::Studio => DockLayout::h_split()
+            .child(
+                DockLayout::v_split()
+                    .child(DockLayout::tabs().panel(graph.clone()), None)
+                    .child(DockLayout::tabs().panel(inspect.clone()), Some(px(290.0))),
+                None,
+            )
+            .child(
+                DockLayout::tabs().panel(run.clone()),
+                Some(px(420.0)),
+            ),
+    }
+}
+
+/// Create the studio `DockArea` with our custom `StudioDockSkin`.
+pub fn create_studio_dock_area(window: &mut Window, cx: &mut App) -> Entity<DockArea> {
+    cx.new(|cx| {
+        DockArea::new("flow-studio-dock", Some(1), window, cx).with_renderer(Rc::new(StudioDockSkin))
+    })
+}
+
+/// Custom obsidian/charcoal dock skin over `gpui_base::dock`.
+pub struct StudioDockSkin;
+
+impl DockAreaRenderer for StudioDockSkin {
+    fn frame(&self, _: &mut Window, _: &mut App) -> Stateful<Div> {
+        div().id("flow-dock-area").bg(rgba(BG_APP))
+    }
+
+    fn center_frame(&self, _: &mut Window, _: &mut App) -> Stateful<Div> {
+        div().id("flow-dock-center").bg(rgba(BG_APP))
+    }
+
+    fn split_frame(&self, node: NodeId, _: Axis, _: &mut Window, _: &mut App) -> Stateful<Div> {
+        div()
+            .id(("flow-dock-split", node.as_u64()))
+            .bg(rgba(BG_APP))
+    }
+
+    fn tab_group_renderer(&self) -> Rc<dyn TabGroupRenderer> {
+        Rc::new(StudioTabGroupSkin)
+    }
+}
+
+struct StudioTabGroupSkin;
+
+struct DragTabGhost {
+    title: SharedString,
+}
+
+impl Render for DragTabGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .bg(rgba(BG_SURFACE_ACTIVE))
+            .border_1()
+            .border_color(rgba(BORDER_ACTIVE))
+            .text_xs()
+            .font_family(FONT_SANS)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgba(TEXT_PRIMARY))
+            .shadow_md()
+            .child(self.title.clone())
+    }
+}
+
+fn panel_display_title(panel: &std::sync::Arc<dyn BasePanelView>, cx: &App) -> SharedString {
+    let name = panel.panel_name(cx);
+    StudioPanelKind::from_panel_name(name)
+        .map(|kind| SharedString::from(kind.title()))
+        .unwrap_or_else(|| SharedString::from(name))
+}
+
+fn panel_hides_chrome_alone(panel: &std::sync::Arc<dyn BasePanelView>, cx: &App) -> bool {
+    StudioPanelKind::from_panel_name(panel.panel_name(cx))
+        .is_some_and(StudioPanelKind::hide_title_bar_when_alone)
+}
+
+impl TabGroupRenderer for StudioTabGroupSkin {
+    fn frame(&self, group: &TabGroupContext, _: &mut Window, _: &mut App) -> Stateful<Div> {
+        div()
+            .id(("flow-tab-group", group.node().as_u64()))
+            .bg(rgba(BG_PANEL))
+    }
+
+    fn content_frame(&self, group: &TabGroupContext, _: &mut Window, _: &mut App) -> Stateful<Div> {
+        div()
+            .id(("flow-tab-content-frame", group.node().as_u64()))
+            .relative()
+            .bg(rgba(BG_APP))
+    }
+
+    fn render_tab_bar(
+        &self,
+        group: &TabGroupContext,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let visible_indices: Vec<usize> = group
+            .panels()
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.visible(cx))
+            .map(|(ix, _)| ix)
+            .collect();
+
+        if visible_indices.is_empty() {
+            return Empty.into_any_element();
+        }
+
+        // Keep Graph canvas chrome-free when it's the sole panel in its pane and not zoomed.
+        if visible_indices.len() == 1 && !group.is_zoomed() {
+            let panel = &group.panels()[visible_indices[0]];
+            if panel_hides_chrome_alone(panel, cx) {
+                return Empty.into_any_element();
+            }
+        }
+
+        let node_id = group.node().as_u64();
+        let active_ix = group.active_ix();
+        let draggable = group.is_draggable();
+        let droppable = group.is_droppable();
+        let is_zoomed = group.is_zoomed();
+
+        let mut tabs_row = div()
+            .id(("flow-tab-strip", node_id))
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .overflow_hidden();
+
+        for ix in visible_indices {
+            let panel = &group.panels()[ix];
+            let title = panel_display_title(panel, cx);
+            let panel_id = panel.panel_id(cx);
+            let is_active = ix == active_ix;
+            let closable = group.is_panel_closable(panel_id, cx);
+            let drag = draggable.then(|| group.drag_panel(ix, cx)).flatten();
+
+            let group_for_select = group.clone();
+            let group_for_drop = group.clone();
+            let group_for_close = group.clone();
+
+            let mut tab = div()
+                .id((SharedString::from(format!("dock-tab-{node_id}-{ix}")), ix))
+                .h_full()
+                .px_3()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .border_r_1()
+                .border_b_2()
+                .border_color(rgba(BORDER_SUBTLE))
+                .when(is_active, |s| {
+                    s.bg(rgba(BG_SURFACE))
+                        .border_b_2()
+                        .border_color(rgba(TAB_ACTIVE_INDICATOR))
+                        .text_color(rgba(TEXT_PRIMARY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                })
+                .when(!is_active, |s| {
+                    s.bg(rgba(BG_PANEL))
+                        .text_color(rgba(TEXT_MUTED))
+                        .hover(|h| h.bg(rgba(BG_SURFACE)).text_color(rgba(TEXT_SECONDARY)))
+                })
+                .text_xs()
+                .whitespace_nowrap()
+                .cursor(if draggable {
+                    CursorStyle::OpenHand
+                } else {
+                    CursorStyle::PointingHand
+                })
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    group_for_select.select_tab(ix, window, cx);
+                })
+                .when_some(drag, |this, drag| {
+                    let ghost_title = title.clone();
+                    this.on_drag(drag, move |drag, offset, _, cx| {
+                        cx.stop_propagation();
+                        drag.set_drag_offset(offset);
+                        drag.set_preview_size(size(px(140.0), px(28.0)));
+                        cx.new(|_| DragTabGhost {
+                            title: ghost_title.clone(),
+                        })
+                    })
+                })
+                .when(droppable, |this| {
+                    this.drag_over::<DragPanel>(|style, _, _, _| {
+                        style.bg(rgba(BG_SURFACE_ACTIVE))
+                    })
+                    .on_drop(move |drag: &DragPanel, window, cx| {
+                        group_for_drop.drop_panel(drag.clone(), Some(ix), true, window, cx);
+                    })
+                });
+
+            if draggable {
+                tab = tab.child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgba(TEXT_DISABLED))
+                        .child("⋮⋮"),
+                );
+            }
+
+            tab = tab.child(title);
+
+            if closable {
+                tab = tab.child(
+                    div()
+                        .id((SharedString::from(format!("dock-close-{node_id}-{ix}")), ix))
+                        .px(px(4.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .text_color(rgba(TEXT_MUTED))
+                        .hover(|s| {
+                            s.bg(rgba(BG_SURFACE_HOVER))
+                                .text_color(rgba(TEXT_PRIMARY))
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            group_for_close.close(panel_id, window, cx);
+                        })
+                        .child("×"),
+                );
+            }
+
+            tabs_row = tabs_row.child(tab);
+        }
+
+        // Trailing empty space in the tab bar accepts panel drops to append as a tab.
+        let group_for_trail_drop = group.clone();
+        tabs_row = tabs_row.child(
+            div()
+                .id(("flow-tab-trail", node_id))
+                .flex_1()
+                .h_full()
+                .when(droppable, |this| {
+                    this.drag_over::<DragPanel>(|style, _, _, _| {
+                        style.bg(rgba(BG_SURFACE_HOVER))
+                    })
+                    .on_drop(move |drag: &DragPanel, window, cx| {
+                        group_for_trail_drop.drop_panel(drag.clone(), None, true, window, cx);
+                    })
+                }),
+        );
+
+        let group_for_zoom = group.clone();
+        let zoom_btn = div()
+            .id(("flow-tab-zoom", node_id))
+            .px(px(7.0))
+            .py(px(3.0))
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .text_size(px(11.0))
+            .text_color(if is_zoomed {
+                rgba(TEXT_PRIMARY)
+            } else {
+                rgba(TEXT_MUTED)
+            })
+            .when(is_zoomed, |s| s.bg(rgba(BG_SURFACE_ACTIVE)))
+            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)).text_color(rgba(TEXT_PRIMARY)))
+            .active(|s| s.opacity(0.8))
+            .on_click(move |_, window, cx| {
+                group_for_zoom.toggle_zoom(window, cx);
+            })
+            .child(if is_zoomed { "⤡" } else { "⤢" });
+
+        div()
+            .id(("flow-tab-bar", node_id))
+            .h(px(32.0))
+            .w_full()
+            .flex_shrink_0()
+            .bg(rgba(BG_PANEL))
+            .border_b_1()
+            .border_color(rgba(BORDER_SUBTLE))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(tabs_row)
+            .child(
+                div()
+                    .px(px(6.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(zoom_btn),
+            )
+            .into_any_element()
+    }
+
+    fn render_active_panel(
+        &self,
+        panel: AnyView,
+        group: &TabGroupContext,
+        _: &mut Window,
+        _: &mut App,
+    ) -> AnyElement {
+        if group.is_collapsed() {
+            return Empty.into_any_element();
+        }
+        div()
+            .size_full()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .child(panel)
+            .into_any_element()
+    }
+
+    fn render_drop_indicator(
+        &self,
+        indicator: DropIndicator,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<AnyElement> {
+        let to = indicator.to();
+        let label = match indicator.placement() {
+            Some(Placement::Left) => "Split Left",
+            Some(Placement::Right) => "Split Right",
+            Some(Placement::Top) => "Split Top",
+            Some(Placement::Bottom) => "Split Bottom",
+            None => "Stack as Tab",
+        };
+
+        Some(
+            div()
+                .absolute()
+                .left(to.origin().x + px(4.0))
+                .top(to.origin().y + px(4.0))
+                .w((to.size().width - px(8.0)).max(px(16.0)))
+                .h((to.size().height - px(8.0)).max(px(16.0)))
+                .rounded(px(8.0))
+                .bg(rgba(0x7c86ff28))
+                .border_2()
+                .border_color(rgba(0x9ca5ffcc))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .bg(rgba(BG_OVERLAY))
+                        .border_1()
+                        .border_color(rgba(BORDER_ACTIVE))
+                        .text_xs()
+                        .font_family(FONT_SANS)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgba(TEXT_PRIMARY))
+                        .child(label),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+/// Helper to check whether a given panel entity is currently present anywhere in `DockArea`.
+pub fn is_panel_in_dock<P: BasePanel>(area: &DockArea, panel: &Entity<P>) -> bool {
+    area.panel(PanelId::from(panel.entity_id())).is_some()
+}

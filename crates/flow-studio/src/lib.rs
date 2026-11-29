@@ -2,6 +2,7 @@ pub mod app;
 pub mod bundle;
 pub mod catalog;
 pub mod code_editor;
+pub mod dock;
 pub mod flow_doc;
 pub mod host;
 pub mod projection;
@@ -51,11 +52,16 @@ fn register_studio_fonts(cx: &mut gpui::App) {
 }
 
 fn configure_studio_theme(cx: &mut gpui::App) {
+    // Never auto-hide the mouse cursor on key presses (e.g. holding Space to pan
+    // triggers key_char = Some(" ") key-repeats that otherwise make the hand cursor vanish).
+    cx.set_cursor_hide_mode(gpui::CursorHideMode::Never);
     gpui_component::init(cx);
     gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
     gpui_component::Theme::update(cx, |theme| {
         theme.font_family = crate::theme::FONT_SANS.into();
         theme.mono_font_family = crate::theme::FONT_MONO.into();
+        theme.colors.border = gpui::rgba(crate::theme::BORDER_SUBTLE).into();
+        theme.colors.drag_border = gpui::rgba(crate::theme::TAB_ACTIVE_INDICATOR).into();
     });
 }
 

@@ -1,10 +1,10 @@
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::PathPromptOptions;
 use gpui::{
-    AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled,
-    Window, div, px, rgba,
+    AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgba,
 };
+use gpui_component::dock::{DockArea, DockEvent, DockLayout, DockPlacement, InsertTarget, PanelId};
 use gpui_component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_graph::{GraphCanvasEvent, GraphCanvasView, GraphHooks, NodeId, Vec2};
 use serde_json::Value;
@@ -23,6 +23,10 @@ use crate::catalog::{PALETTE_PRESETS, PaletteChoice, canonical_block_id, catalog
 use crate::code_editor::{
     EditorNodeContext, PortHint, ScriptDiagnosticsSummary, active_signature_hint,
     analyze_flow_script, configure_flow_editor,
+};
+use crate::dock::{
+    GraphDockPanel, PanelVisibility, StudioContentPanel, StudioPanelKind, WorkspacePreset,
+    build_preset_layout, create_studio_dock_area, is_panel_in_dock,
 };
 use crate::flow_doc::{
     FlowDocument, FlowField, FlowType, InterfaceItem, NodeCategory, NodeTemplate, add_bundle_field,
@@ -51,12 +55,6 @@ use crate::viewers::decode_artifact_file;
 use crate::viewers::decode_artifact_bytes;
 use crate::viewers::panel::ViewerPanelView;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RightTab {
-    Inspect,
-    Run,
-}
-
 #[derive(Clone, Debug)]
 struct AddNodeMenuState {
     screen_pos: Vec2,
@@ -75,6 +73,13 @@ pub struct FlowStudioView {
     projection: Arc<FlowProjectionMap>,
     canvas: Entity<GraphCanvasView>,
     viewer_panel: Entity<ViewerPanelView>,
+    // Dockable workspace layout
+    dock_area: Entity<DockArea>,
+    graph_panel: Entity<GraphDockPanel>,
+    inspect_panel: Entity<StudioContentPanel>,
+    run_panel: Entity<StudioContentPanel>,
+    panel_visibility: PanelVisibility,
+    active_preset: Option<WorkspacePreset>,
     // Editor & Inspector inputs
     code_input: Entity<EditorState>,
     editor_node_ctx: Arc<RwLock<EditorNodeContext>>,
@@ -104,10 +109,7 @@ pub struct FlowStudioView {
     block_search_query: String,
     suppress_editor_sync: bool,
     // Studio UI state
-    active_tab: RightTab,
     run_inputs_collapsed: bool,
-    sidebar_width: f32,
-    sidebar_resizing: Option<(Pixels, f32)>,
     selected_output_key: Option<String>,
     add_menu: Option<AddNodeMenuState>,
     examples_menu_open: bool,
@@ -255,7 +257,7 @@ impl FlowStudioView {
                 GraphCanvasEvent::NodeDoubleClicked(_id) => {
                     this.add_menu = None;
                     this.examples_menu_open = false;
-                    this.active_tab = RightTab::Inspect;
+                    this.focus_panel(StudioPanelKind::Inspect, window, cx);
                     this.sync_inspector_from_selection(window, cx);
                     cx.notify();
                 }
@@ -272,7 +274,7 @@ impl FlowStudioView {
                 GraphCanvasEvent::NodeContextMenu { .. } => {
                     this.add_menu = None;
                     this.examples_menu_open = false;
-                    this.active_tab = RightTab::Inspect;
+                    this.focus_panel(StudioPanelKind::Inspect, window, cx);
                     this.sync_inspector_from_selection(window, cx);
                     cx.notify();
                 }
@@ -591,6 +593,45 @@ impl FlowStudioView {
             )
         });
 
+        let studio_entity = cx.entity();
+        let panel_visibility = PanelVisibility::default();
+        let graph_panel = cx.new(|_| {
+            GraphDockPanel::new(
+                canvas.clone(),
+                studio_entity.downgrade(),
+                panel_visibility.flag(StudioPanelKind::Graph),
+            )
+        });
+        let inspect_panel = cx.new(|cx| {
+            StudioContentPanel::new(
+                StudioPanelKind::Inspect,
+                &studio_entity,
+                panel_visibility.flag(StudioPanelKind::Inspect),
+                cx,
+            )
+        });
+        let run_panel = cx.new(|cx| {
+            StudioContentPanel::new(
+                StudioPanelKind::Run,
+                &studio_entity,
+                panel_visibility.flag(StudioPanelKind::Run),
+                cx,
+            )
+        });
+        let dock_area = create_studio_dock_area(window, cx);
+        let initial_layout =
+            build_preset_layout(WorkspacePreset::Default, &graph_panel, &inspect_panel, &run_panel);
+        dock_area.update(cx, |area, cx| {
+            area.set_center(initial_layout, window, cx);
+        });
+        cx.subscribe(&dock_area, |this, _, event: &DockEvent, cx| {
+            if matches!(event, DockEvent::LayoutChanged) {
+                this.active_preset = None;
+            }
+            cx.notify();
+        })
+        .detach();
+
         let mut studio = Self {
             flow,
             active_sample_id: initial.active_sample_id,
@@ -602,6 +643,12 @@ impl FlowStudioView {
             projection,
             canvas,
             viewer_panel,
+            dock_area,
+            graph_panel,
+            inspect_panel,
+            run_panel,
+            panel_visibility,
+            active_preset: Some(WorkspacePreset::Default),
             code_input,
             editor_node_ctx,
             editor_diag_summary: ScriptDiagnosticsSummary::default(),
@@ -629,10 +676,7 @@ impl FlowStudioView {
             field_name_error: None,
             block_search_query: String::new(),
             suppress_editor_sync: false,
-            active_tab: RightTab::Run,
             run_inputs_collapsed: false,
-            sidebar_width: 460.0,
-            sidebar_resizing: None,
             selected_output_key: None,
             add_menu: None,
             examples_menu_open: false,
@@ -741,44 +785,120 @@ impl FlowStudioView {
         });
     }
 
-    fn handle_sidebar_resize_move(
+    fn apply_workspace_preset(
         &mut self,
-        event: &MouseMoveEvent,
+        preset: WorkspacePreset,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((start_x, start_w)) = self.sidebar_resizing else {
-            return;
-        };
-        let dx: f32 = (start_x - event.position.x).into();
-        let win_w: f32 = window.viewport_size().width.into();
-        let max_w = (win_w - 260.0).clamp(480.0, 1120.0);
-        let next_w = (start_w + dx).clamp(320.0, max_w);
-        if (next_w - self.sidebar_width).abs() >= 0.5 {
-            self.sidebar_width = next_w;
-            cx.notify();
+        let layout =
+            build_preset_layout(preset, &self.graph_panel, &self.inspect_panel, &self.run_panel);
+        self.dock_area.update(cx, |area, cx| {
+            area.set_zoomed_out(window, cx);
+            area.set_center(layout, window, cx);
+        });
+        self.active_preset = Some(preset);
+        cx.notify();
+    }
+
+    fn panel_id_for(&self, kind: StudioPanelKind) -> PanelId {
+        match kind {
+            StudioPanelKind::Graph => PanelId::from(self.graph_panel.entity_id()),
+            StudioPanelKind::Inspect => PanelId::from(self.inspect_panel.entity_id()),
+            StudioPanelKind::Run => PanelId::from(self.run_panel.entity_id()),
         }
     }
 
-    fn handle_sidebar_resize_up(
+    fn focus_panel(&mut self, kind: StudioPanelKind, window: &mut Window, cx: &mut Context<Self>) {
+        let target_id = self.panel_id_for(kind);
+        let already_in_dock = self.dock_area.read(cx).panel(target_id).is_some();
+
+        if already_in_dock {
+            let is_zoomed_elsewhere = {
+                let area = self.dock_area.read(cx);
+                area.is_zoomed()
+                    && area
+                        .layout(DockPlacement::Center)
+                        .and_then(|t| t.find_panel_node(target_id))
+                        != area.zoomed_group()
+            };
+            self.dock_area.update(cx, |area, cx| {
+                if is_zoomed_elsewhere {
+                    area.set_zoomed_out(window, cx);
+                }
+                area.select_panel(target_id, window, cx);
+            });
+            cx.notify();
+            return;
+        }
+
+        // Reopen a closed Inspect or Run panel alongside its sibling (or as a right split beside Graph).
+        let (panel_to_add, sibling_id) = match kind {
+            StudioPanelKind::Inspect => (
+                self.inspect_panel.clone(),
+                PanelId::from(self.run_panel.entity_id()),
+            ),
+            StudioPanelKind::Run => (
+                self.run_panel.clone(),
+                PanelId::from(self.inspect_panel.entity_id()),
+            ),
+            StudioPanelKind::Graph => return,
+        };
+
+        let sibling_node = self
+            .dock_area
+            .read(cx)
+            .layout(DockPlacement::Center)
+            .and_then(|tree| tree.find_panel_node(sibling_id));
+
+        if let Some(node) = sibling_node {
+            self.dock_area.update(cx, |area, cx| {
+                area.set_zoomed_out(window, cx);
+                area.add_panel(panel_to_add, DockPlacement::Center, None, window, cx);
+                area.move_panel(
+                    target_id,
+                    InsertTarget::Tabs {
+                        node,
+                        ix: None,
+                        activate: true,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        } else {
+            let layout = DockLayout::h_split()
+                .child(DockLayout::tabs().panel(self.graph_panel.clone()), None)
+                .child(
+                    DockLayout::tabs().panel(panel_to_add),
+                    Some(px(440.0)),
+                );
+            self.dock_area.update(cx, |area, cx| {
+                area.set_zoomed_out(window, cx);
+                area.set_center(layout, window, cx);
+            });
+        }
+        self.active_preset = None;
+        cx.notify();
+    }
+
+    fn toggle_panel_zoom(
         &mut self,
-        _event: &MouseUpEvent,
-        _window: &mut Window,
+        kind: StudioPanelKind,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sidebar_resizing.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    fn toggle_sidebar_width(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let win_w: f32 = window.viewport_size().width.into();
-        let wide_target = (win_w * 0.54).clamp(640.0, 860.0);
-        if self.sidebar_width >= 580.0 {
-            self.sidebar_width = 460.0;
-        } else {
-            self.sidebar_width = wide_target;
-        }
+        let target_id = self.panel_id_for(kind);
+        self.dock_area.update(cx, |area, cx| {
+            if area.is_zoomed() {
+                area.set_zoomed_out(window, cx);
+            } else if let Some(node) = area
+                .layout(DockPlacement::Center)
+                .and_then(|tree| tree.find_panel_node(target_id))
+            {
+                area.set_zoomed_in(node, window, cx);
+            }
+        });
         cx.notify();
     }
 
@@ -1165,7 +1285,7 @@ impl FlowStudioView {
                 .select_only_node(NodeId::new(target_canvas_node));
             cx.notify();
         });
-        self.active_tab = RightTab::Inspect;
+        self.focus_panel(StudioPanelKind::Inspect, window, cx);
         self.sync_inspector_from_selection(window, cx);
         self.load_field_authoring_inputs(node_id, window, cx);
         cx.notify();
@@ -1345,7 +1465,7 @@ impl FlowStudioView {
             c.graph.selection.select_only_node(NodeId::new(new_id));
             cx.notify();
         });
-        self.active_tab = RightTab::Inspect;
+        self.focus_panel(StudioPanelKind::Inspect, window, cx);
         self.sync_inspector_from_selection(window, cx);
         cx.notify();
     }
@@ -1504,17 +1624,18 @@ impl FlowStudioView {
                 .await;
             let _ = this.update(cx, |studio, cx| {
                 if studio.auto_run && studio.run_generation == run_gen {
-                    studio.run_current_flow_with_gen(run_gen, false, cx);
+                    studio.run_current_flow_with_gen(run_gen, cx);
                 }
             });
         })
         .detach();
     }
 
-    fn run_current_flow(&mut self, cx: &mut Context<Self>) {
+    fn run_current_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.run_generation = self.run_generation.wrapping_add(1);
         let run_gen = self.run_generation;
-        self.run_current_flow_with_gen(run_gen, true, cx);
+        self.focus_panel(StudioPanelKind::Run, window, cx);
+        self.run_current_flow_with_gen(run_gen, cx);
     }
 
     fn apply_run_result(&mut self, result: FlowRunResult, cx: &mut Context<Self>) {
@@ -1574,16 +1695,12 @@ impl FlowStudioView {
     fn run_current_flow_with_gen(
         &mut self,
         run_gen: u64,
-        switch_to_viewers: bool,
         cx: &mut Context<Self>,
     ) {
         sync_graph_to_flow(&self.canvas.read(cx).graph, &self.projection, &mut self.flow);
 
         let flow_snapshot = self.flow.clone();
         self.is_running = true;
-        if switch_to_viewers {
-            self.active_tab = RightTab::Run;
-        }
         self.status = format!("Running {}...", flow_snapshot.name);
         cx.notify();
 
@@ -2516,6 +2633,9 @@ impl FlowStudioView {
         let run_tool_id = self.flow_id.clone();
         let has_samples = !self.samples.is_empty();
         let examples_open = self.examples_menu_open;
+        let inspect_in_dock = is_panel_in_dock(self.dock_area.read(cx), &self.inspect_panel);
+        let run_in_dock = is_panel_in_dock(self.dock_area.read(cx), &self.run_panel);
+        let active_preset = self.active_preset;
 
         type ClickCb = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>;
         let seg_btn = |id: &'static str, label: &'static str, active: bool, on_click: ClickCb| {
@@ -2842,6 +2962,84 @@ impl FlowStudioView {
                                     .h(px(16.0))
                                     .bg(rgba(BORDER_SUBTLE)),
                             )
+                            .child(
+                                // Segmented workspace dock layout presets (Tabbed | Split | Studio)
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .p(px(2.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgba(BG_INSET))
+                                    .border_1()
+                                    .border_color(rgba(BORDER_CONTROL))
+                                    .gap(px(2.0))
+                                    .child(seg_btn(
+                                        "btn-layout-default",
+                                        WorkspacePreset::Default.label(),
+                                        active_preset == Some(WorkspacePreset::Default),
+                                        Box::new(cx.listener(|this, _, window, cx| {
+                                            this.apply_workspace_preset(
+                                                WorkspacePreset::Default,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                    ))
+                                    .child(seg_btn(
+                                        "btn-layout-split",
+                                        WorkspacePreset::Split.label(),
+                                        active_preset == Some(WorkspacePreset::Split),
+                                        Box::new(cx.listener(|this, _, window, cx| {
+                                            this.apply_workspace_preset(
+                                                WorkspacePreset::Split,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                    ))
+                                    .child(seg_btn(
+                                        "btn-layout-studio",
+                                        WorkspacePreset::Studio.label(),
+                                        active_preset == Some(WorkspacePreset::Studio),
+                                        Box::new(cx.listener(|this, _, window, cx| {
+                                            this.apply_workspace_preset(
+                                                WorkspacePreset::Studio,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                    )),
+                            )
+                            .children((!inspect_in_dock).then(|| {
+                                toolbar_btn(
+                                    "btn-reopen-inspect",
+                                    "+ Inspect",
+                                    true,
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.focus_panel(StudioPanelKind::Inspect, window, cx);
+                                    }),
+                                )
+                            }))
+                            .children((!run_in_dock).then(|| {
+                                toolbar_btn(
+                                    "btn-reopen-run",
+                                    "+ Run",
+                                    true,
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.focus_panel(StudioPanelKind::Run, window, cx);
+                                    }),
+                                )
+                            }))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(1.0))
+                                    .h(px(16.0))
+                                    .bg(rgba(BORDER_SUBTLE)),
+                            )
                             .children(web_mode.then(|| {
                                 toolbar_btn(
                                     "btn-web-save",
@@ -2944,7 +3142,7 @@ impl FlowStudioView {
                                     } else {
                                         rgba(TEXT_SECONDARY)
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.auto_run = !this.auto_run;
                                         this.status = if this.auto_run {
                                             "Auto-run enabled (debounced 250ms on input changes)"
@@ -2953,7 +3151,7 @@ impl FlowStudioView {
                                             "Auto-run disabled".to_owned()
                                         };
                                         if this.auto_run {
-                                            this.run_current_flow(cx);
+                                            this.run_current_flow(window, cx);
                                         } else {
                                             cx.notify();
                                         }
@@ -3009,7 +3207,9 @@ impl FlowStudioView {
                                     } else {
                                         rgba(SEMANTIC_RUN_TEXT)
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| this.run_current_flow(cx)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run_current_flow(window, cx)
+                                    }))
                                     .child(
                                         div()
                                             .w(px(6.0))
@@ -3567,7 +3767,7 @@ impl FlowStudioView {
             .into_any_element()
     }
 
-    fn render_inspector_tab(&self, cx: &Context<Self>) -> gpui::AnyElement {
+    pub(crate) fn render_inspector_panel(&self, cx: &Context<Self>) -> gpui::AnyElement {
         let selected: Vec<NodeId> = self
             .canvas
             .read(cx)
@@ -4539,7 +4739,7 @@ impl FlowStudioView {
                 active_signature_hint(src.as_ref(), st.cursor())
             };
             let wrap_on = self.editor_soft_wrap;
-            let is_wide = self.sidebar_width >= 580.0;
+            let is_zoomed = self.dock_area.read(cx).is_zoomed();
 
             panel = panel
                 .child(
@@ -4651,28 +4851,32 @@ impl FlowStudioView {
                                         .py_0p5()
                                         .rounded(px(3.0))
                                         .cursor_pointer()
-                                        .bg(if is_wide {
+                                        .bg(if is_zoomed {
                                             rgba(BG_SURFACE_ACTIVE)
                                         } else {
                                             rgba(BG_SURFACE)
                                         })
                                         .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
                                         .border_1()
-                                        .border_color(if is_wide {
+                                        .border_color(if is_zoomed {
                                             rgba(BORDER_ACTIVE)
                                         } else {
                                             rgba(BORDER_CONTROL)
                                         })
                                         .text_xs()
-                                        .text_color(if is_wide {
+                                        .text_color(if is_zoomed {
                                             rgba(TEXT_PRIMARY)
                                         } else {
                                             rgba(TEXT_SECONDARY)
                                         })
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.toggle_sidebar_width(window, cx);
+                                            this.toggle_panel_zoom(
+                                                StudioPanelKind::Inspect,
+                                                window,
+                                                cx,
+                                            );
                                         }))
-                                        .child(if is_wide { "Narrow →" } else { "← Wide" }),
+                                        .child(if is_zoomed { "⤡ Restore" } else { "⤢ Maximize" }),
                                 ),
                         ),
                 )
@@ -4758,8 +4962,34 @@ impl FlowStudioView {
                 .last_run
                 .as_ref()
                 .is_some_and(|r| r.node_viewers.contains_key(&sel_id));
-            if has_viewer {
+            let run_also_visible = self.panel_visibility.is_visible(StudioPanelKind::Run);
+            if has_viewer && !run_also_visible {
                 panel = panel.child(div().flex_1().child(self.viewer_panel.clone()));
+            } else if has_viewer {
+                panel = panel.child(
+                    div()
+                        .p_3()
+                        .rounded(px(6.0))
+                        .bg(rgba(BG_INSET))
+                        .border_1()
+                        .border_color(rgba(BORDER_SUBTLE))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgba(TEXT_PRIMARY))
+                                .child("Live preview active in Run & Outputs"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(TEXT_MUTED))
+                                .child("Both Inspect and Run & Outputs are visible — selecting any output node syncs it straight into the Run & Outputs viewer."),
+                        ),
+                );
             } else {
                 panel = panel.child(
                     div()
@@ -4791,7 +5021,9 @@ impl FlowStudioView {
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(rgba(SEMANTIC_RUN_TEXT))
-                                .on_click(cx.listener(|this, _, _, cx| this.run_current_flow(cx)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.run_current_flow(window, cx)
+                                }))
                                 .child(if self.is_running { "Running..." } else { "Run Flow" }),
                         ),
                 );
@@ -5051,7 +5283,7 @@ impl FlowStudioView {
         panel.into_any_element()
     }
 
-    fn render_run_tab(&self, cx: &Context<Self>) -> gpui::AnyElement {
+    pub(crate) fn render_run_panel(&self, cx: &Context<Self>) -> gpui::AnyElement {
         let iface = self.flow.normalized_interface();
         let eff_vals = self.flow.effective_input_values();
         let inputs_collapsed = self.run_inputs_collapsed;
@@ -5150,7 +5382,11 @@ impl FlowStudioView {
                                                         .select_only_node(NodeId::new(sec_id.clone()));
                                                     cx.notify();
                                                 });
-                                                this.active_tab = RightTab::Inspect;
+                                                this.focus_panel(
+                                                    StudioPanelKind::Inspect,
+                                                    window,
+                                                    cx,
+                                                );
                                                 this.sync_inspector_from_selection(window, cx);
                                                 cx.notify();
                                             }))
@@ -5480,7 +5716,9 @@ impl FlowStudioView {
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgba(SEMANTIC_RUN_TEXT))
-                                    .on_click(cx.listener(|this, _, _, cx| this.run_current_flow(cx)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run_current_flow(window, cx)
+                                    }))
                                     .child(if self.is_running { "Running..." } else { "Run Flow" }),
                             ),
                     ),
@@ -5861,56 +6099,14 @@ impl DivCondExt for gpui::Stateful<gpui::Div> {}
 
 impl Render for FlowStudioView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tab_btn = |id: &'static str,
-                       label: &'static str,
-                       tab: RightTab,
-                       active: RightTab,
-                       cx: &mut Context<Self>| {
-            let is_active = tab == active;
-            div()
-                .id(id)
-                .flex_1()
-                .py_2()
-                .cursor_pointer()
-                .flex()
-                .justify_center()
-                .text_xs()
-                .font_weight(if is_active {
-                    gpui::FontWeight::SEMIBOLD
-                } else {
-                    gpui::FontWeight::NORMAL
-                })
-                .bg(rgba(BG_PANEL))
-                .hover(|s| s.bg(rgba(BG_SURFACE)))
-                .border_b_2()
-                .border_color(if is_active {
-                    rgba(TAB_ACTIVE_INDICATOR)
-                } else {
-                    rgba(BORDER_SUBTLE)
-                })
-                .text_color(if is_active {
-                    rgba(TEXT_PRIMARY)
-                } else {
-                    rgba(TEXT_MUTED)
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.active_tab = tab;
-                    cx.notify();
-                }))
-                .child(label)
-        };
-
-        let right_content = match self.active_tab {
-            RightTab::Inspect => self.render_inspector_tab(cx).into_any_element(),
-            RightTab::Run => self.render_run_tab(cx).into_any_element(),
-        };
-
         let add_palette = self.render_add_node_palette(cx);
         let examples_menu = self.render_examples_menu(cx);
 
         #[cfg(target_arch = "wasm32")]
         {
-            let inspector_shows_viewer = self.active_tab == RightTab::Inspect && {
+            let run_visible = self.panel_visibility.is_visible(StudioPanelKind::Run);
+            let inspect_visible = self.panel_visibility.is_visible(StudioPanelKind::Inspect);
+            let inspector_shows_viewer = inspect_visible && !run_visible && {
                 let sel = &self.canvas.read(cx).graph.selection.nodes;
                 sel.len() == 1
                     && sel.iter().next().is_some_and(|id| {
@@ -5927,17 +6123,15 @@ impl Render for FlowStudioView {
                     })
             };
             let viewer_mounted =
-                (self.active_tab == RightTab::Run && self.last_run.is_some())
-                    || inspector_shows_viewer;
-            let blocked = !viewer_mounted || add_palette.is_some() || examples_menu.is_some();
+                (run_visible && self.last_run.is_some()) || inspector_shows_viewer;
+            let blocked = !viewer_mounted
+                || add_palette.is_some()
+                || examples_menu.is_some()
+                || cx.has_active_drag();
             self.viewer_panel.update(cx, |vp, _| {
                 vp.set_webgl_blocked(blocked);
             });
         }
-
-        let sidebar_w = self.sidebar_width;
-        let is_resizing_sidebar = self.sidebar_resizing.is_some();
-        let sidebar_wide = sidebar_w >= 580.0;
 
         div()
             .size_full()
@@ -5947,105 +6141,14 @@ impl Render for FlowStudioView {
             .font_family(FONT_SANS)
             .bg(rgba(BG_APP))
             .text_color(rgba(TEXT_PRIMARY))
-            .on_mouse_move(cx.listener(Self::handle_sidebar_resize_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_sidebar_resize_up))
             .child(self.render_toolbar(cx))
             .child(
                 div()
                     .flex_1()
+                    .min_h(px(0.0))
                     .w_full()
-                    .flex()
-                    .flex_row()
                     .overflow_hidden()
-                    .child(div().flex_1().min_w(px(240.0)).h_full().child(self.canvas.clone()))
-                    .child(
-                        // Draggable vertical split handle (double-click toggles wide/compact)
-                        div()
-                            .id("sidebar-resize-handle")
-                            .w(px(6.0))
-                            .flex_shrink_0()
-                            .h_full()
-                            .cursor_col_resize()
-                            .flex()
-                            .justify_center()
-                            .bg(rgba(BG_APP))
-                            .hover(|s| s.bg(rgba(BG_SURFACE)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                                    if event.click_count >= 2 {
-                                        this.toggle_sidebar_width(window, cx);
-                                    } else {
-                                        this.sidebar_resizing =
-                                            Some((event.position.x, this.sidebar_width));
-                                        cx.notify();
-                                    }
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .w(px(if is_resizing_sidebar { 2.0 } else { 1.0 }))
-                                    .h_full()
-                                    .bg(if is_resizing_sidebar {
-                                        rgba(TAB_ACTIVE_INDICATOR)
-                                    } else {
-                                        rgba(BORDER_SUBTLE)
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(sidebar_w))
-                            .flex_shrink_0()
-                            .h_full()
-                            .bg(rgba(BG_PANEL))
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_stretch()
-                                    .child(
-                                        div()
-                                            .id("sidebar-toggle-width")
-                                            .px_2()
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .bg(rgba(BG_PANEL))
-                                            .hover(|s| {
-                                                s.bg(rgba(BG_SURFACE))
-                                                    .text_color(rgba(TEXT_PRIMARY))
-                                            })
-                                            .border_b_2()
-                                            .border_r_1()
-                                            .border_color(rgba(BORDER_SUBTLE))
-                                            .text_xs()
-                                            .text_color(rgba(TEXT_MUTED))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.toggle_sidebar_width(window, cx);
-                                            }))
-                                            .child(if sidebar_wide { "→" } else { "←" }),
-                                    )
-                                    .child(tab_btn(
-                                        "tab-inspect",
-                                        "Inspect",
-                                        RightTab::Inspect,
-                                        self.active_tab,
-                                        cx,
-                                    ))
-                                    .child(tab_btn(
-                                        "tab-run",
-                                        "Run & Outputs",
-                                        RightTab::Run,
-                                        self.active_tab,
-                                        cx,
-                                    )),
-                            )
-                            .child(right_content),
-                    ),
+                    .child(self.dock_area.clone()),
             )
             .child(
                 div()
@@ -6060,7 +6163,7 @@ impl Render for FlowStudioView {
                     .text_xs()
                     .text_color(rgba(TEXT_MUTED))
                     .child(SharedString::from(self.status.clone()))
-                    .child("Hand (H) / Space+Drag: pan • Right-click: add node • Drag ports: connect • Alt+Drag: cut wires • Cmd/Ctrl+Scroll: zoom"),
+                    .child("Drag tabs to split/dock • Hand (H) / Space+Drag: pan • Right-click: add node • Alt+Drag: cut wires • Cmd/Ctrl+Scroll: zoom"),
             )
             .children(add_palette)
             .children(examples_menu)

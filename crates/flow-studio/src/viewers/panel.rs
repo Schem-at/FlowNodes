@@ -451,11 +451,11 @@ impl Render for ViewerPanelView {
                     .on_scroll(cx.listener(Self::handle_orbit_scroll))
                     .child(
                         canvas(
-                            move |bounds, _, _| {
+                            move |bounds, _, _app| {
                                 *bounds_ref.borrow_mut() = bounds;
                                 #[cfg(target_arch = "wasm32")]
                                 {
-                                    if gl_blocked {
+                                    if gl_blocked || _app.has_active_drag() {
                                         crate::viewers::webgl_viewport::hide();
                                     } else {
                                         let x: f32 = bounds.origin.x.into();
