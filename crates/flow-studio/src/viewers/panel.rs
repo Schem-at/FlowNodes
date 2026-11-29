@@ -1,3 +1,4 @@
+use gpui::prelude::FluentBuilder;
 use gpui::{
     Bounds, ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent,
@@ -35,6 +36,8 @@ pub struct ViewerPanelView {
     cached_grid_img: Option<Arc<RenderImage>>,
     // Animation state
     anim_frame: usize,
+    // Hex viewer pagination (256 bytes / 16 rows per page)
+    hex_page: usize,
     // Status feedback
     note: Option<String>,
 }
@@ -57,6 +60,7 @@ impl ViewerPanelView {
             grid_cmap: GridColormap::Terrain,
             cached_grid_img: None,
             anim_frame: 0,
+            hex_page: 0,
             note: None,
         }
     }
@@ -94,6 +98,9 @@ impl ViewerPanelView {
 
         self.title = title;
         self.note = None;
+        if !preserve_view {
+            self.hex_page = 0;
+        }
 
         match &data {
             Some(ViewerData::Schematic(model)) => {
@@ -1096,42 +1103,205 @@ impl Render for ViewerPanelView {
                 byte_len,
                 raw_bytes,
             } => {
+                const PAGE_BYTES: usize = 256;
+                const ROW_BYTES: usize = 16;
                 let fname = filename.clone();
                 let bytes = raw_bytes.clone();
+                let bytes_for_hex = raw_bytes.clone();
+                let bytes_for_dump = raw_bytes.clone();
+                let total_pages = byte_len.div_ceil(PAGE_BYTES).max(1);
+                let page = self.hex_page.min(total_pages - 1);
+                let start = page * PAGE_BYTES;
+                let end = (start + PAGE_BYTES).min(raw_bytes.len());
+                let slice = &raw_bytes[start..end];
+
+                let hex_rows: Vec<_> = slice
+                    .chunks(ROW_BYTES)
+                    .enumerate()
+                    .map(|(row_idx, chunk)| {
+                        let addr = start + row_idx * ROW_BYTES;
+                        let mut byte_cells = Vec::with_capacity(ROW_BYTES + 1);
+                        let mut ascii = String::with_capacity(ROW_BYTES);
+                        for i in 0..ROW_BYTES {
+                            if i == 8 {
+                                byte_cells.push(div().w(px(6.0)));
+                            }
+                            if let Some(&b) = chunk.get(i) {
+                                let col = if b == 0 {
+                                    TEXT_MUTED
+                                } else if (0x20..=0x7E).contains(&b) {
+                                    TEXT_PRIMARY
+                                } else {
+                                    0xD4A8_5CFF
+                                };
+                                byte_cells.push(
+                                    div()
+                                        .w(px(17.0))
+                                        .text_color(rgba(col))
+                                        .child(format!("{b:02X}")),
+                                );
+                                ascii.push(if (0x20..=0x7E).contains(&b) {
+                                    b as char
+                                } else {
+                                    '.'
+                                });
+                            } else {
+                                byte_cells.push(div().w(px(17.0)).child("  "));
+                                ascii.push(' ');
+                            }
+                        }
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py(px(1.5))
+                            .when(row_idx % 2 == 1, |el| el.bg(rgba(0xFFFFFF05)))
+                            .child(
+                                div()
+                                    .w(px(58.0))
+                                    .flex_shrink_0()
+                                    .text_color(rgba(TEXT_MUTED))
+                                    .child(format!("{addr:06X}")),
+                            )
+                            .child(div().flex().items_center().gap(px(2.0)).children(byte_cells))
+                            .child(
+                                div()
+                                    .pl_2()
+                                    .border_l_1()
+                                    .border_color(rgba(BORDER_SUBTLE))
+                                    .text_color(rgba(TEXT_SECONDARY))
+                                    .child(ascii),
+                            )
+                    })
+                    .collect();
+
                 div()
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .gap_3()
-                    .pt_3()
+                    .gap_2()
+                    .pt_2()
                     .child(
                         div()
-                            .p_3()
+                            .px_2p5()
+                            .py_2()
                             .rounded(px(6.0))
                             .bg(rgba(BG_SURFACE))
                             .border_1()
                             .border_color(rgba(BORDER_SUBTLE))
                             .flex()
-                            .flex_col()
-                            .gap_1()
+                            .items_center()
+                            .justify_between()
                             .text_xs()
-                            .child(div().text_color(rgba(TEXT_PRIMARY)).child(filename))
                             .child(
                                 div()
-                                    .text_color(rgba(TEXT_MUTED))
-                                    .child(format!(
-                                        "Format: .{format}  •  Size: {:.1} KiB ({byte_len} bytes)",
-                                        byte_len as f64 / 1024.0
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(div().text_color(rgba(TEXT_PRIMARY)).child(filename))
+                                    .child(
+                                        div().text_color(rgba(TEXT_MUTED)).child(format!(
+                                            ".{format}  •  {byte_len} B ({} nibbles)",
+                                            byte_len * 2
+                                        )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(mini_btn(
+                                        "hex-copy-raw",
+                                        "Copy Hex",
+                                        cx.listener(move |this, _, _, cx| {
+                                            let hex: String = bytes_for_hex
+                                                .iter()
+                                                .map(|b| format!("{b:02X}"))
+                                                .collect::<Vec<_>>()
+                                                .join(" ");
+                                            cx.write_to_clipboard(ClipboardItem::new_string(hex));
+                                            this.note =
+                                                Some("Copied hex bytes to clipboard".to_owned());
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(mini_btn(
+                                        "hex-copy-dump",
+                                        "Copy Dump",
+                                        cx.listener(move |this, _, _, cx| {
+                                            let dump = format_hex_dump(&bytes_for_dump);
+                                            cx.write_to_clipboard(ClipboardItem::new_string(dump));
+                                            this.note =
+                                                Some("Copied hex dump to clipboard".to_owned());
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(mini_btn(
+                                        "file-save-as",
+                                        "Save As...",
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.prompt_save_bytes(
+                                                fname.clone(),
+                                                (*bytes).clone(),
+                                                cx,
+                                            );
+                                        }),
                                     )),
                             ),
                     )
-                    .child(mini_btn(
-                        "file-save-as",
-                        "Save As...",
-                        cx.listener(move |this, _, _, cx| {
-                            this.prompt_save_bytes(fname.clone(), (*bytes).clone(), cx);
-                        }),
-                    ))
+                    .when(total_pages > 1, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .child(div().text_color(rgba(TEXT_MUTED)).child(format!(
+                                    "Offset 0x{start:06X}–0x{:06X}  (page {} / {total_pages})",
+                                    end.saturating_sub(1),
+                                    page + 1
+                                )))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_1()
+                                        .child(mini_btn(
+                                            "hex-prev-page",
+                                            "← Prev",
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.hex_page = this.hex_page.saturating_sub(1);
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(mini_btn(
+                                            "hex-next-page",
+                                            "Next →",
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.hex_page =
+                                                    (this.hex_page + 1).min(total_pages - 1);
+                                                cx.notify();
+                                            }),
+                                        )),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .py_1p5()
+                            .rounded(px(6.0))
+                            .bg(rgba(BG_INSET))
+                            .border_1()
+                            .border_color(rgba(BORDER_SUBTLE))
+                            .font_family(FONT_MONO)
+                            .text_xs()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .children(hex_rows),
+                    )
                     .into_any_element()
             }
         };
@@ -1172,4 +1342,32 @@ fn mini_btn(
         .text_color(rgba(TEXT_PRIMARY))
         .on_click(on_click)
         .child(label)
+}
+
+fn format_hex_dump(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for (row_idx, chunk) in bytes.chunks(16).enumerate() {
+        let addr = row_idx * 16;
+        out.push_str(&format!("{addr:06X}  "));
+        for i in 0..16 {
+            if i == 8 {
+                out.push(' ');
+            }
+            if let Some(&b) = chunk.get(i) {
+                out.push_str(&format!("{b:02X} "));
+            } else {
+                out.push_str("   ");
+            }
+        }
+        out.push_str(" |");
+        for &b in chunk {
+            out.push(if (0x20..=0x7E).contains(&b) {
+                b as char
+            } else {
+                '.'
+            });
+        }
+        out.push_str("|\n");
+    }
+    out
 }

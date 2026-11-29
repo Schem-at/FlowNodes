@@ -81,7 +81,13 @@ impl ViewerData {
             ViewerData::Json { .. } => "JSON",
             ViewerData::Text { .. } => "Text",
             ViewerData::Animation { .. } => "Animation",
-            ViewerData::File { .. } => "File",
+            ViewerData::File { format, .. } => {
+                if matches!(format.as_str(), "bin" | "rom" | "hex" | "dat") {
+                    "Binary / Hex"
+                } else {
+                    "File"
+                }
+            }
         }
     }
 
