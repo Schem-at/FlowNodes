@@ -51,24 +51,62 @@ impl ViewerPanelView {
     }
 
     pub fn set_data(&mut self, title: String, data: Option<ViewerData>, cx: &mut Context<Self>) {
+        self.set_data_with_options(title, data, false, cx);
+    }
+
+    /// Update the active viewer payload in-place. When `preserve_view` is true and the
+    /// viewer kind/key matches, preserves the user's 3D orbit camera, zoom, projection,
+    /// grid toggle, and Y-slice so live Auto-run updates morph the output seamlessly.
+    pub fn set_data_with_options(
+        &mut self,
+        title: String,
+        data: Option<ViewerData>,
+        preserve_view: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let same_schematic = preserve_view
+            && self.title == title
+            && matches!(self.data, Some(ViewerData::Schematic(_)))
+            && matches!(data, Some(ViewerData::Schematic(_)));
+        let prev_max_y = match &self.data {
+            Some(ViewerData::Schematic(m)) => m.dims[1].saturating_sub(1).max(0),
+            _ => 0,
+        };
+
         self.title = title;
-        self.orbit_drag = None;
         self.note = None;
-        self.anim_frame = 0;
 
         match &data {
             Some(ViewerData::Schematic(model)) => {
-                let max_y = model.dims[1].saturating_sub(1);
-                self.cam = CameraState::perspective(max_y);
-                // Reuse the already-rendered off-thread GPU thumbnail for instant display!
-                self.cached_schem_img = model.thumbnail.clone().or_else(|| model.render_image(&self.cam));
+                let max_y = model.dims[1].saturating_sub(1).max(0);
+                if same_schematic {
+                    // Keep yaw, pitch, zoom, orthographic, show_grid intact; track full height if un-sliced.
+                    if self.cam.y_slice >= prev_max_y {
+                        self.cam.y_slice = max_y;
+                    } else {
+                        self.cam.y_slice = self.cam.y_slice.clamp(0, max_y);
+                    }
+                    self.cached_schem_img = model
+                        .render_image(&self.cam)
+                        .or_else(|| model.thumbnail.clone());
+                } else {
+                    self.orbit_drag = None;
+                    self.cam = CameraState::perspective(max_y);
+                    self.cached_schem_img = model
+                        .thumbnail
+                        .clone()
+                        .or_else(|| model.render_image(&self.cam));
+                }
                 self.cached_grid_img = None;
             }
             Some(ViewerData::Grid2D(grid)) => {
+                self.orbit_drag = None;
                 self.cached_grid_img = grid.render_image(self.grid_cmap);
                 self.cached_schem_img = None;
             }
             _ => {
+                self.orbit_drag = None;
+                self.anim_frame = 0;
                 self.cached_schem_img = None;
                 self.cached_grid_img = None;
             }

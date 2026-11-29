@@ -217,7 +217,7 @@ pub fn project_flow_to_graph_with_run(
                 id: NodeId::new(section.id.clone()),
                 title: section.label.clone(),
                 position: pos,
-                width: 316.0,
+                width: 332.0,
                 kind: NodeKind::Section {
                     description: section.description.clone(),
                     collapsed: section.collapsed.unwrap_or(false),
@@ -1178,7 +1178,7 @@ pub fn build_flow_section_row_renderer(
             .gap(px((8.0 * zoom).max(3.0)))
             .child(
                 div()
-                    .w(px((112.0 * zoom).max(40.0)))
+                    .w(px((122.0 * zoom).max(44.0)))
                     .text_size(px(font_lbl))
                     .text_color(rgba(0xe5e7ebff))
                     .truncate()

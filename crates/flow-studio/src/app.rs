@@ -865,7 +865,7 @@ impl FlowStudioView {
                         && let Some(data) = result.output_viewers.get(&key).cloned()
                     {
                         studio.viewer_panel.update(cx, |vp, cx| {
-                            vp.set_data(key, Some(data), cx);
+                            vp.set_data_with_options(key, Some(data), true, cx);
                         });
                     }
                 } else {
@@ -2817,23 +2817,21 @@ impl FlowStudioView {
     }
 
     fn render_viewers_tab(&self, cx: &Context<Self>) -> gpui::AnyElement {
-        if self.is_running {
-            return div()
-                .flex_1()
-                .p_3()
-                .text_xs()
-                .text_color(rgba(0xfacc15ff))
-                .child("Executing flow via @flow/runtime (--out-dir --trace --json)...")
-                .into_any_element();
-        }
-
         let Some(res) = &self.last_run else {
             return div()
                 .flex_1()
                 .p_3()
                 .text_xs()
-                .text_color(rgba(0x94a3b8ff))
-                .child("Click \"▶ Run Flow\" (or enable Auto-run) to execute the graph and inspect live 3D schematics, images, heightmaps, tables, and JSON outputs.")
+                .text_color(if self.is_running {
+                    rgba(0xfacc15ff)
+                } else {
+                    rgba(0x94a3b8ff)
+                })
+                .child(if self.is_running {
+                    "Executing flow via @flow/runtime (--out-dir --trace --json)..."
+                } else {
+                    "Click \"▶ Run Flow\" (or enable Auto-run) to execute the graph and inspect live 3D schematics, images, heightmaps, tables, and JSON outputs."
+                })
                 .into_any_element();
         };
 
@@ -2895,14 +2893,30 @@ impl FlowStudioView {
                         rgba(0x7f1d1d66)
                     })
                     .border_1()
-                    .border_color(if res.success {
+                    .border_color(if self.is_running {
+                        rgba(0xfacc15aa)
+                    } else if res.success {
                         rgba(0x22c55eff)
                     } else {
                         rgba(0xef4444ff)
                     })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
                     .text_xs()
                     .text_color(rgba(0xf8fafcff))
-                    .child(stats_banner),
+                    .child(div().truncate().child(stats_banner))
+                    .children(self.is_running.then(|| {
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(rgba(0xca8a04cc))
+                            .text_xs()
+                            .text_color(rgba(0xffffffff))
+                            .child("Updating...")
+                    })),
             )
             .children(res.error.as_ref().map(|err| {
                 div()
