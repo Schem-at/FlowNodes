@@ -606,6 +606,30 @@ impl GraphState {
         best.map(|(_, ep, spec, pos)| (ep, spec, pos))
     }
 
+    /// Check whether adding an edge `src -> dst` would introduce a directed cycle.
+    /// Consumers can invoke this inside their `can_connect` hook for DAG enforcement.
+    pub fn would_create_cycle(&self, src: &NodeId, dst: &NodeId) -> bool {
+        if src == dst {
+            return true;
+        }
+        let mut visited = HashSet::new();
+        let mut stack = vec![dst.clone()];
+        while let Some(cur) = stack.pop() {
+            if &cur == src {
+                return true;
+            }
+            if !visited.insert(cur.clone()) {
+                continue;
+            }
+            for edge in self.edges.values() {
+                if edge.source.node == cur {
+                    stack.push(edge.target.node.clone());
+                }
+            }
+        }
+        false
+    }
+
     /// Find all nodes whose center falls inside a frame's interior rectangle.
     pub fn nodes_inside_frame(&self, frame_id: &FrameId) -> Vec<NodeId> {
         let Some(frame) = self.frames.get(frame_id) else {
@@ -641,22 +665,37 @@ impl GraphState {
         serde_json::to_string(&GraphClipboard { nodes, edges }).ok()
     }
 
-    /// Default JSON paste: clones nodes with fresh IDs offset by `offset`, remaps internal edges,
-    /// and selects the newly inserted nodes.
-    pub fn paste_default(&mut self, payload: &str, offset: Vec2) -> Result<Vec<NodeId>, String> {
+    /// Prepare pasted clones and internal edges (offset by `offset`) without mutating state yet,
+    /// so callers can execute them through `CommandStack` for full undo/redo support.
+    pub fn prepare_paste_default(
+        &self,
+        payload: &str,
+        offset: Vec2,
+    ) -> Result<(Vec<GraphNode>, Vec<GraphEdge>), String> {
         let clip: GraphClipboard =
             serde_json::from_str(payload).map_err(|e| format!("Invalid graph clipboard: {e}"))?;
         let mut id_map = std::collections::HashMap::<NodeId, NodeId>::new();
-        let mut created = Vec::new();
+        let mut taken_nodes: HashSet<NodeId> = self.nodes.keys().cloned().collect();
+        let mut taken_edges: HashSet<EdgeId> = self.edges.keys().cloned().collect();
+        let mut new_nodes = Vec::with_capacity(clip.nodes.len());
+
         for mut node in clip.nodes {
             let old_id = node.id.clone();
-            let new_id = self.next_node_id(old_id.as_str());
+            let mut n = 1usize;
+            let new_id = loop {
+                let cand = NodeId::new(format!("{}_{n}", old_id.as_str()));
+                if taken_nodes.insert(cand.clone()) {
+                    break cand;
+                }
+                n += 1;
+            };
             node.id = new_id.clone();
             node.position += offset;
-            id_map.insert(old_id, new_id.clone());
-            self.nodes.insert(new_id.clone(), node);
-            created.push(new_id);
+            id_map.insert(old_id, new_id);
+            new_nodes.push(node);
         }
+
+        let mut new_edges = Vec::new();
         for mut edge in clip.edges {
             if let (Some(src), Some(dst)) = (
                 id_map.get(&edge.source.node).cloned(),
@@ -664,9 +703,42 @@ impl GraphState {
             ) {
                 edge.source.node = src;
                 edge.target.node = dst;
-                edge.id = self.next_edge_id(&edge.source, &edge.target);
-                self.edges.insert(edge.id.clone(), edge);
+                let base = format!(
+                    "{}:{}-{}:{}",
+                    edge.source.node.as_str(),
+                    edge.source.port.as_str(),
+                    edge.target.node.as_str(),
+                    edge.target.port.as_str()
+                );
+                let mut n = 1usize;
+                let eid = loop {
+                    let cand = if n == 1 {
+                        EdgeId::new(base.clone())
+                    } else {
+                        EdgeId::new(format!("{base}_{n}"))
+                    };
+                    if taken_edges.insert(cand.clone()) {
+                        break cand;
+                    }
+                    n += 1;
+                };
+                edge.id = eid;
+                new_edges.push(edge);
             }
+        }
+        Ok((new_nodes, new_edges))
+    }
+
+    /// Default JSON paste: clones nodes with fresh IDs offset by `offset`, remaps internal edges,
+    /// and selects the newly inserted nodes.
+    pub fn paste_default(&mut self, payload: &str, offset: Vec2) -> Result<Vec<NodeId>, String> {
+        let (nodes, edges) = self.prepare_paste_default(payload, offset)?;
+        let created: Vec<NodeId> = nodes.iter().map(|n| n.id.clone()).collect();
+        for node in nodes {
+            self.nodes.insert(node.id.clone(), node);
+        }
+        for edge in edges {
+            self.edges.insert(edge.id.clone(), edge);
         }
         self.selection.clear();
         for id in &created {

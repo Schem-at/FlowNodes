@@ -321,6 +321,42 @@ impl CommandStack {
         }
     }
 
+    /// Helper: build an undoable command splitting an edge by inserting a Reroute dot at `world_pos`.
+    pub fn build_insert_reroute_on_edge(
+        graph: &GraphState,
+        edge_id: &EdgeId,
+        world_pos: Vec2,
+    ) -> Option<(NodeId, GraphCommand)> {
+        let edge = graph.edges.get(edge_id)?.clone();
+        let reroute_id = graph.next_node_id("reroute");
+        let pos = Vec2::new(
+            world_pos.x - crate::model::REROUTE_RADIUS,
+            world_pos.y - crate::model::REROUTE_RADIUS,
+        );
+        let reroute_node = GraphNode::reroute(reroute_id.clone(), pos, edge.color_rgba);
+
+        let e1_src = edge.source.clone();
+        let e1_dst = crate::model::PortEndpoint::new(reroute_id.clone(), "in");
+        let mut e1 = GraphEdge::new(graph.next_edge_id(&e1_src, &e1_dst), e1_src, e1_dst);
+        e1.color_rgba = edge.color_rgba;
+
+        let e2_src = crate::model::PortEndpoint::new(reroute_id.clone(), "out");
+        let e2_dst = edge.target.clone();
+        let mut e2 = GraphEdge::new(graph.next_edge_id(&e2_src, &e2_dst), e2_src, e2_dst);
+        e2.color_rgba = edge.color_rgba;
+
+        let cmd = GraphCommand::Batch {
+            label: "Insert reroute".to_owned(),
+            commands: vec![
+                GraphCommand::RemoveEdges { edges: vec![edge] },
+                GraphCommand::AddNode { node: reroute_node },
+                GraphCommand::AddEdge { edge: e1 },
+                GraphCommand::AddEdge { edge: e2 },
+            ],
+        };
+        Some((reroute_id, cmd))
+    }
+
     /// Helper: build a command removing specific edges by ID.
     pub fn build_remove_edges(graph: &GraphState, ids: &[EdgeId]) -> Option<GraphCommand> {
         let edges: Vec<GraphEdge> = ids

@@ -10,3 +10,6 @@ gpui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 indexmap.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }

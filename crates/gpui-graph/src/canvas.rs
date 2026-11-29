@@ -1,9 +1,8 @@
 use gpui::{
     AnyElement, Bounds, Context, ElementId, EventEmitter, FocusHandle, Focusable, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent,
-    SharedString, Styled, Window, canvas, div, point, px, quad, rgba,
-    size,
+    InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, ScrollDelta,
+    ScrollWheelEvent, SharedString, Styled, Window, canvas, div, point, px, quad, rgba, size,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -98,6 +97,7 @@ pub struct GraphCanvasView {
     canvas_bounds: Rc<RefCell<Bounds<Pixels>>>,
     clipboard_fallback: Option<String>,
     needs_initial_fit: bool,
+    space_panning: bool,
 }
 
 impl EventEmitter<GraphCanvasEvent> for GraphCanvasView {}
@@ -124,6 +124,7 @@ impl GraphCanvasView {
             canvas_bounds: Rc::new(RefCell::new(Bounds::default())),
             clipboard_fallback: None,
             needs_initial_fit: true,
+            space_panning: false,
         }
     }
 
@@ -244,7 +245,32 @@ impl GraphCanvasView {
         let result = if let Some(hook) = &self.hooks.copy_paste {
             hook.deserialize_into(&text, &mut self.graph)
         } else {
-            self.graph.paste_default(&text, Vec2::new(40.0, 40.0))
+            self.graph
+                .prepare_paste_default(&text, Vec2::new(40.0, 40.0))
+                .map(|(nodes, edges)| {
+                    let created: Vec<NodeId> = nodes.iter().map(|n| n.id.clone()).collect();
+                    let mut cmds = Vec::with_capacity(nodes.len() + edges.len());
+                    for node in nodes {
+                        cmds.push(GraphCommand::AddNode { node });
+                    }
+                    for edge in edges {
+                        cmds.push(GraphCommand::AddEdge { edge });
+                    }
+                    if !cmds.is_empty() {
+                        self.commands.execute(
+                            GraphCommand::Batch {
+                                label: "Paste".to_owned(),
+                                commands: cmds,
+                            },
+                            &mut self.graph,
+                        );
+                        self.graph.selection.clear();
+                        for id in &created {
+                            self.graph.selection.nodes.insert(id.clone());
+                        }
+                    }
+                    created
+                })
         };
         match result {
             Ok(created) if !created.is_empty() => {
@@ -404,8 +430,9 @@ impl GraphCanvasView {
         let local = self.window_to_local(event.position);
         let world = self.viewport.screen_to_world(local);
 
-        // Middle button or Right button starts pan (Shift+Right starts wire cut)
+        // Middle button, Space+Left, or Right button starts pan (Shift+Right starts wire cut)
         if event.button == MouseButton::Middle
+            || (event.button == MouseButton::Left && self.space_panning)
             || (event.button == MouseButton::Right && !event.modifiers.shift)
         {
             self.interaction = Interaction::Panning {
@@ -508,8 +535,23 @@ impl GraphCanvasView {
             return;
         }
 
-        // 4. Check edge hit
+        // 4. Check edge hit (double-click inserts a Reroute dot on the wire)
         if let Some(edge_id) = self.hit_test_edge(world, 9.0) {
+            if event.click_count >= 2 {
+                if let Some((reroute_id, cmd)) =
+                    CommandStack::build_insert_reroute_on_edge(&self.graph, &edge_id, world)
+                {
+                    self.commands.execute(cmd, &mut self.graph);
+                    self.graph.selection.select_only_node(reroute_id);
+                    cx.emit(GraphCanvasEvent::GraphChanged);
+                    cx.emit(GraphCanvasEvent::SelectionChanged);
+                    cx.emit(GraphCanvasEvent::StatusMessage(
+                        "Inserted reroute dot".to_owned(),
+                    ));
+                    cx.notify();
+                }
+                return;
+            }
             if event.modifiers.shift {
                 if self.graph.selection.edges.contains(&edge_id) {
                     self.graph.selection.edges.remove(&edge_id);
@@ -959,7 +1001,21 @@ impl GraphCanvasView {
                 cx.emit(GraphCanvasEvent::SelectionChanged);
                 cx.notify();
             }
+            "space" => {
+                self.space_panning = true;
+            }
             _ => {}
+        }
+    }
+
+    fn handle_key_up(
+        &mut self,
+        event: &KeyUpEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key.as_str() == "space" {
+            self.space_panning = false;
         }
     }
 
@@ -1760,6 +1816,7 @@ impl Render for GraphCanvasView {
             .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_mouse_up))
             .on_scroll_wheel(cx.listener(Self::handle_scroll_wheel))
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_key_up(cx.listener(Self::handle_key_up))
             .child(bg_canvas)
             .children(frame_labels)
             .children(node_elements)
