@@ -1178,3 +1178,118 @@ pub fn extract_node_ports(node: &FlowNode) -> NodePorts {
     }
     ports
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_format_3_documents() {
+        let err = FlowDocument::from_json_str(r#"{"format": 2, "nodes": [], "edges": []}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("2") && err.contains("3"), "unexpected err: {err}");
+
+        let err2 = FlowDocument::from_json_str(r#"{"nodes": [], "edges": []}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("none") && err2.contains("3"), "unexpected err: {err2}");
+    }
+
+    #[test]
+    fn merge_unmerge_and_emit_object_safety() {
+        let json = r#"{
+            "id": "demo",
+            "name": "Demo",
+            "format": 3,
+            "nodes": [
+                { "id": "w", "type": "input", "position": { "x": 0, "y": 0 }, "data": { "field": { "name": "width", "type": { "kind": "number", "default": 8 } } } },
+                { "id": "h", "type": "input", "position": { "x": 0, "y": 100 }, "data": { "field": { "name": "height", "type": { "kind": "number", "default": 4 } } } },
+                { "id": "c", "type": "code", "position": { "x": 300, "y": 0 }, "data": { "label": "Gen", "code": "", "contract": { "inputs": { "dims": { "kind": "object", "fields": { "width": { "kind": "number" } } } }, "outputs": {} } } }
+            ],
+            "edges": []
+        }"#;
+        let mut doc = FlowDocument::from_json_str(json).unwrap();
+
+        // Merge w & h into a section
+        let merged = merge_fields(&doc, &["w".to_owned(), "h".to_owned()], "Dimensions").unwrap();
+        assert_eq!(merged.inputs.len(), 1);
+        let sec_id = match &merged.inputs[0] {
+            InterfaceItem::Section { section } => {
+                assert_eq!(section.label, "Dimensions");
+                assert_eq!(section.items.len(), 2);
+                section.id.clone()
+            }
+            _ => panic!("expected section"),
+        };
+        doc.interface = Some(merged);
+
+        // Compute section_object_type and check compatibility with code node's object input
+        if let InterfaceItem::Section { section } = &doc.normalized_interface().inputs[0] {
+            let obj_ty = section_object_type(&doc, section);
+            let target_ty = FlowType::Object {
+                fields: IndexMap::from([(
+                    "width".to_owned(),
+                    FlowType::Number {
+                        min: None,
+                        max: None,
+                        step: None,
+                        integer: None,
+                        default: None,
+                        widget: None,
+                    },
+                )]),
+            };
+            assert!(is_type_compatible(&obj_ty, &target_ty));
+        }
+
+        // Wiring section's emitObject port blocks unmerge
+        doc.edges.push(FlowEdge {
+            id: "e_obj".to_owned(),
+            source: sec_id.clone(),
+            target: "c".to_owned(),
+            source_handle: Some(SECTION_HANDLE.to_owned()),
+            target_handle: Some("dims".to_owned()),
+            extra: Default::default(),
+        });
+        assert!(unmerge_section(&doc, &sec_id).is_err());
+
+        // Removing the object wire allows clean unmerge
+        doc.edges.clear();
+        let unmerged = unmerge_section(&doc, &sec_id).unwrap();
+        assert_eq!(unmerged.inputs.len(), 2);
+    }
+
+    #[test]
+    fn extracts_ports_for_all_canonical_node_types() {
+        let canonical = [
+            ("input", serde_json::json!({ "field": { "name": "x", "type": { "kind": "number" } } }), 0, 1),
+            ("file_input", serde_json::json!({ "field": { "name": "f", "type": { "kind": "file" } } }), 0, 1),
+            ("code", serde_json::json!({ "contract": { "inputs": { "a": { "kind": "number" } }, "outputs": { "b": { "kind": "string" } } } }), 1, 1),
+            ("output", serde_json::json!({ "label": "out", "dataType": "schematic" }), 1, 0),
+            ("constant", serde_json::json!({ "dataType": "number", "value": 42 }), 0, 1),
+            ("bundle", serde_json::json!({ "fields": ["a", "b"] }), 2, 1),
+            ("unbundle", serde_json::json!({ "fields": ["a", "b"] }), 1, 2),
+            ("group", serde_json::json!({ "inputs": [{"name": "in1"}], "outputs": [{"name": "out1"}] }), 1, 1),
+            ("switch", serde_json::json!({}), 3, 1),
+            ("map", serde_json::json!({}), 1, 1),
+            ("branch", serde_json::json!({}), 2, 1),
+            ("repeat", serde_json::json!({}), 2, 1),
+            ("export", serde_json::json!({ "format": "schem" }), 1, 1),
+            ("asset", serde_json::json!({ "assetKind": "image", "format": "png", "base64": "" }), 0, 1),
+        ];
+
+        for (ty, data, exp_in, exp_out) in canonical {
+            let node = FlowNode {
+                id: format!("n_{ty}"),
+                node_type: ty.to_owned(),
+                position: FlowPosition::default(),
+                data,
+                extra: Default::default(),
+            };
+            let ports = extract_node_ports(&node);
+            assert_eq!(ports.inputs.len(), exp_in, "inputs mismatch for {ty}");
+            assert_eq!(ports.outputs.len(), exp_out, "outputs mismatch for {ty}");
+        }
+    }
+}

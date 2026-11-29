@@ -546,3 +546,54 @@ pub fn build_flow_body_renderer(map: Arc<FlowProjectionMap>) -> NodeBodyRenderer
         None
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bundle::load_flow_bytes;
+
+    #[test]
+    fn projects_all_reference_format_3_flows_with_valid_edge_endpoints() {
+        let dir = std::path::Path::new("/Users/harrison/Documents/code/schemati/flow/flows");
+        if !dir.exists() {
+            return;
+        }
+        let mut checked = 0usize;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let mut flow = load_flow_bytes(&bytes)
+                .unwrap_or_else(|e| panic!("failed to load {}: {e}", path.display()));
+            let original_edge_count = flow.edges.len();
+            let (graph, map) = project_flow_to_graph(&flow);
+
+            assert_eq!(
+                graph.edges.len(),
+                original_edge_count,
+                "edge count mismatch in {}",
+                path.display()
+            );
+            for edge in graph.edges.values() {
+                assert!(
+                    graph.edge_endpoints(edge).is_some(),
+                    "unresolved edge {:?} ({}:{} -> {}:{}) in {}",
+                    edge.id,
+                    edge.source.node,
+                    edge.source.port,
+                    edge.target.node,
+                    edge.target.port,
+                    path.display()
+                );
+            }
+
+            // Round-trip sync back to FlowDocument preserves edge count and handles
+            sync_graph_to_flow(&graph, &map, &mut flow);
+            assert_eq!(flow.edges.len(), original_edge_count);
+            checked += 1;
+        }
+        assert!(checked >= 8, "expected at least 8 sample flows, checked {checked}");
+    }
+}

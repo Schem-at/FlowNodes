@@ -278,3 +278,49 @@ pub fn load_flow_bytes(bytes: &[u8]) -> Result<FlowDocument> {
         FlowDocument::from_json_str(text)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_flow_zip_bundle_with_assets() {
+        let raw_asset = b"hello-minecraft-asset-bytes";
+        let b64 = BASE64.encode(raw_asset);
+        let json = serde_json::json!({
+            "id": "asset-demo",
+            "name": "Asset Demo",
+            "format": 3,
+            "nodes": [
+                {
+                    "id": "img",
+                    "type": "asset",
+                    "position": { "x": 10, "y": 20 },
+                    "data": {
+                        "label": "Logo",
+                        "assetKind": "image",
+                        "format": "png",
+                        "base64": b64
+                    }
+                }
+            ],
+            "edges": []
+        })
+        .to_string();
+
+        let doc = FlowDocument::from_json_str(&json).unwrap();
+        let packed = pack_flow_bundle(&doc).unwrap();
+        assert!(is_zip_bundle(&packed));
+
+        let files = read_zip_archive(&packed).unwrap();
+        assert!(files.contains_key("flow.json"));
+        assert!(files.keys().any(|k| k.starts_with("assets/") && k.ends_with(".png")));
+
+        let unpacked = load_flow_bytes(&packed).unwrap();
+        assert_eq!(unpacked.id, "asset-demo");
+        assert_eq!(
+            unpacked.nodes[0].data.get("base64").and_then(|v| v.as_str()),
+            Some(b64.as_str())
+        );
+    }
+}
