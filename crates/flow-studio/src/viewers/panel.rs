@@ -1,26 +1,43 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Bounds, ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent,
-    SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, img, px, rgba,
-    RenderImage,
+    App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, RenderImage,
+    ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Window, canvas,
+    div, img, px, rgba,
 };
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
+use crate::icons::{StudioIcon, icon};
 use crate::theme::*;
 use crate::viewers::ViewerData;
 use crate::viewers::grid::GridColormap;
 use crate::viewers::schematic::CameraState;
 
-/// Reusable interactive GPUI panel that renders any `ViewerData` (3D orbitable/sliceable
+/// Events emitted by [`ViewerPanelView`] to coordinate immersive first-person mode with the
+/// studio shell (e.g. expanding the viewport alongside a live Flow Inputs drawer).
+#[derive(Clone, Debug)]
+pub enum ViewerPanelEvent {
+    EnterImmersive,
+    ExitImmersive,
+}
+
+/// Reusable interactive GPUI panel that renders any `ViewerData` (3D orbitable/first-person/sliceable
 /// Schematic, Image, NGRD Heightmap, Table, JSON, Text, Animation, or File).
 pub struct ViewerPanelView {
     title: String,
     data: Option<ViewerData>,
     // 3D Schematic state
     cam: CameraState,
+    focus_handle: FocusHandle,
+    held_keys: HashSet<String>,
+    shift_held: bool,
+    fp_loop_active: bool,
+    immersive_mode: bool,
     #[cfg(not(target_arch = "wasm32"))]
     cached_schem_img: Option<Arc<RenderImage>>,
     orbit_drag: Option<(Point<Pixels>, f32, f32)>,
@@ -42,12 +59,25 @@ pub struct ViewerPanelView {
     note: Option<String>,
 }
 
+impl EventEmitter<ViewerPanelEvent> for ViewerPanelView {}
+
+impl Focusable for ViewerPanelView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
 impl ViewerPanelView {
-    pub fn new(_cx: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             title: String::new(),
             data: None,
             cam: CameraState::perspective(16),
+            focus_handle: cx.focus_handle(),
+            held_keys: HashSet::new(),
+            shift_held: false,
+            fp_loop_active: false,
+            immersive_mode: false,
             #[cfg(not(target_arch = "wasm32"))]
             cached_schem_img: None,
             orbit_drag: None,
@@ -63,6 +93,59 @@ impl ViewerPanelView {
             hex_page: 0,
             note: None,
         }
+    }
+
+    pub fn has_schematic(&self) -> bool {
+        matches!(self.data, Some(ViewerData::Schematic(_)))
+    }
+
+    pub fn schematic_summary(&self) -> Option<(String, String)> {
+        match &self.data {
+            Some(d @ ViewerData::Schematic(_)) => Some((self.title.clone(), d.short_summary())),
+            _ => None,
+        }
+    }
+
+    pub fn set_immersive_mode(&mut self, immersive: bool, cx: &mut Context<Self>) {
+        self.immersive_mode = immersive;
+        if !immersive {
+            self.held_keys.clear();
+            self.shift_held = false;
+        }
+        cx.notify();
+    }
+
+    pub fn enter_first_person(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ViewerData::Schematic(model)) = &self.data {
+            if !self.cam.first_person {
+                self.cam
+                    .enter_first_person(model.center, model.min_y, model.dims);
+            }
+            self.orbit_drag = None;
+            self.pan_drag = None;
+            window.focus(&self.focus_handle, cx);
+            self.rerender_schematic();
+            cx.notify();
+        }
+    }
+
+    pub fn reset_first_person(&mut self, cx: &mut Context<Self>) {
+        if let Some(ViewerData::Schematic(model)) = &self.data {
+            self.cam
+                .enter_first_person(model.center, model.min_y, model.dims);
+            self.rerender_schematic();
+            cx.notify();
+        }
+    }
+
+    pub fn exit_first_person(&mut self, cx: &mut Context<Self>) {
+        self.held_keys.clear();
+        self.shift_held = false;
+        self.orbit_drag = None;
+        self.pan_drag = None;
+        self.cam.exit_first_person();
+        self.rerender_schematic();
+        cx.notify();
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -120,7 +203,13 @@ impl ViewerPanelView {
                 } else {
                     self.orbit_drag = None;
                     self.pan_drag = None;
+                    self.held_keys.clear();
+                    self.shift_held = false;
                     self.cam = CameraState::perspective(max_y);
+                    if self.immersive_mode {
+                        self.cam
+                            .enter_first_person(model.center, model.min_y, model.dims);
+                    }
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         self.cached_schem_img = model
@@ -181,7 +270,15 @@ impl ViewerPanelView {
         }
     }
 
-    fn handle_orbit_down(&mut self, event: &MouseDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+    fn handle_orbit_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        cx.stop_propagation();
+        if self.cam.first_person {
+            self.pan_drag = None;
+            self.orbit_drag = Some((event.position, self.cam.yaw_deg, self.cam.pitch_deg));
+            cx.notify();
+            return;
+        }
         if event.button == MouseButton::Right
             || (event.button == MouseButton::Left && event.modifiers.shift)
         {
@@ -213,8 +310,13 @@ impl ViewerPanelView {
         } else if let Some((start, start_yaw, start_pitch)) = self.orbit_drag {
             let dx: f32 = (event.position.x - start.x).into();
             let dy: f32 = (event.position.y - start.y).into();
-            self.cam.yaw_deg = start_yaw - dx * 0.55;
-            self.cam.pitch_deg = (start_pitch + dy * 0.45).clamp(-85.0, 88.0);
+            if self.cam.first_person {
+                self.cam.yaw_deg = start_yaw + dx * 0.28;
+                self.cam.pitch_deg = (start_pitch - dy * 0.24).clamp(-88.0, 88.0);
+            } else {
+                self.cam.yaw_deg = start_yaw - dx * 0.55;
+                self.cam.pitch_deg = (start_pitch + dy * 0.45).clamp(-85.0, 88.0);
+            }
             self.rerender_schematic();
             #[cfg(not(target_arch = "wasm32"))]
             cx.notify();
@@ -235,19 +337,195 @@ impl ViewerPanelView {
         _w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Consume wheel events inside the 3D viewport so outer scrollable panels
+        // (such as Run & Outputs) do not scroll while zooming or tuning fly speed.
+        cx.stop_propagation();
+        if self.cam.first_person {
+            let dy = match event.delta {
+                ScrollDelta::Pixels(p) => {
+                    let y: f32 = p.y.into();
+                    (y * 0.003).clamp(-0.25, 0.25)
+                }
+                ScrollDelta::Lines(l) => (l.y * 0.12).clamp(-0.25, 0.25),
+            };
+            self.cam.adjust_fp_speed(1.0 + dy);
+            cx.notify();
+            return;
+        }
         let dy = match event.delta {
             ScrollDelta::Pixels(p) => {
                 let y: f32 = p.y.into();
-                y * 0.004
+                (y * 0.004).clamp(-0.35, 0.35)
             }
-            ScrollDelta::Lines(l) => l.y * 0.12,
+            ScrollDelta::Lines(l) => (l.y * 0.14).clamp(-0.35, 0.35),
         };
-        self.cam.zoom = (self.cam.zoom * (1.0 + dy)).clamp(0.35, 6.0);
+        self.cam.zoom = (self.cam.zoom * (1.0 + dy)).clamp(0.25, 12.0);
         self.rerender_schematic();
         #[cfg(not(target_arch = "wasm32"))]
         cx.notify();
         #[cfg(target_arch = "wasm32")]
         let _ = cx;
+    }
+
+    fn handle_orbit_pinch(
+        &mut self,
+        event: &PinchEvent,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        let factor = (1.0 + event.delta).clamp(0.7, 1.45);
+        if self.cam.first_person {
+            self.cam.adjust_fp_speed(factor);
+            cx.notify();
+        } else {
+            self.cam.zoom = (self.cam.zoom * factor).clamp(0.25, 12.0);
+            self.rerender_schematic();
+            #[cfg(not(target_arch = "wasm32"))]
+            cx.notify();
+        }
+    }
+
+    fn fp_move_axes(&self) -> (f32, f32, f32) {
+        let mut fwd = 0.0f32;
+        let mut right = 0.0f32;
+        let mut up = 0.0f32;
+        if self.held_keys.contains("w") || self.held_keys.contains("up") {
+            fwd += 1.0;
+        }
+        if self.held_keys.contains("s") || self.held_keys.contains("down") {
+            fwd -= 1.0;
+        }
+        if self.held_keys.contains("d") || self.held_keys.contains("right") {
+            right += 1.0;
+        }
+        if self.held_keys.contains("a") || self.held_keys.contains("left") {
+            right -= 1.0;
+        }
+        if self.held_keys.contains("space") || self.held_keys.contains("e") {
+            up += 1.0;
+        }
+        if self.shift_held || self.held_keys.contains("q") || self.held_keys.contains("c") {
+            up -= 1.0;
+        }
+        (fwd, right, up)
+    }
+
+    fn is_fp_move_key(key: &str) -> bool {
+        matches!(
+            key,
+            "w" | "a" | "s" | "d" | "q" | "e" | "c" | "space" | "up" | "down" | "left" | "right"
+        )
+    }
+
+    fn ensure_fp_movement_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fp_loop_active || !self.cam.first_person {
+            return;
+        }
+        self.fp_loop_active = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let mut frame_count: u32 = 0;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep_going = this
+                    .update_in(cx, |panel, window, cx| {
+                        if !panel.cam.first_person || !panel.focus_handle.is_focused(window) {
+                            panel.held_keys.clear();
+                            panel.shift_held = false;
+                            panel.fp_loop_active = false;
+                            cx.notify();
+                            return false;
+                        }
+                        let (fwd, right, up) = panel.fp_move_axes();
+                        if fwd == 0.0 && right == 0.0 && up == 0.0 {
+                            panel.fp_loop_active = false;
+                            cx.notify();
+                            return false;
+                        }
+                        panel.cam.fp_move(fwd, right, up, 1.0 / 60.0);
+                        panel.rerender_schematic();
+                        frame_count = frame_count.wrapping_add(1);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        cx.notify();
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            if frame_count.is_multiple_of(6) {
+                                cx.notify();
+                            }
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.to_ascii_lowercase();
+        if key == "escape" {
+            if self.immersive_mode {
+                self.held_keys.clear();
+                self.shift_held = false;
+                cx.stop_propagation();
+                cx.emit(ViewerPanelEvent::ExitImmersive);
+                return;
+            }
+            if self.cam.first_person {
+                cx.stop_propagation();
+                self.exit_first_person(cx);
+                return;
+            }
+        }
+        if !self.cam.first_person {
+            return;
+        }
+        if event.keystroke.modifiers.platform || event.keystroke.modifiers.control {
+            return;
+        }
+        if key == "r" {
+            cx.stop_propagation();
+            self.reset_first_person(cx);
+            return;
+        }
+        if Self::is_fp_move_key(&key) {
+            cx.stop_propagation();
+            let newly_pressed = self.held_keys.insert(key);
+            if newly_pressed {
+                let (fwd, right, up) = self.fp_move_axes();
+                if fwd != 0.0 || right != 0.0 || up != 0.0 {
+                    self.cam.fp_move(fwd, right, up, 1.0 / 60.0);
+                    self.rerender_schematic();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    cx.notify();
+                }
+            }
+            self.ensure_fp_movement_loop(window, cx);
+        }
+    }
+
+    fn handle_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.to_ascii_lowercase();
+        if self.held_keys.remove(&key) && self.cam.first_person {
+            cx.stop_propagation();
+        }
+    }
+
+    fn handle_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.shift_held = event.modifiers.shift;
+        if self.shift_held && self.cam.first_person && self.focus_handle.is_focused(window) {
+            self.ensure_fp_movement_loop(window, cx);
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -284,10 +562,446 @@ impl ViewerPanelView {
         self.note = Some(format!("Downloaded {suggested_name} ({kib:.1} KiB)"));
         cx.notify();
     }
+    fn build_3d_viewport(
+        &self,
+        model: &Arc<crate::viewers::schematic::SchematicModel>,
+        full_height: bool,
+        is_focused: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let bounds_ref = self.viewport_bounds.clone();
+        #[cfg(target_arch = "wasm32")]
+        let model_for_gl = model.clone();
+        #[cfg(target_arch = "wasm32")]
+        let cam_for_gl = self.cam;
+        #[cfg(target_arch = "wasm32")]
+        let gl_blocked = self.webgl_blocked;
+        #[cfg(target_arch = "wasm32")]
+        let min_y_clip = if full_height { 36.0 } else { 72.0 };
+
+        let border_col = if self.cam.first_person && is_focused {
+            rgba(SEMANTIC_OK_BORDER)
+        } else if self.cam.first_person {
+            rgba(BORDER_ACTIVE)
+        } else {
+            rgba(BORDER_SUBTLE)
+        };
+
+        #[allow(unused_mut)]
+        let mut viewport_div = div()
+            .id("schem-3d-viewport")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .w_full()
+            .when(full_height, |s| s.flex_1().min_h(px(0.0)))
+            .when(!full_height, |s| {
+                let h = if self.expanded_3d { 480.0 } else { 320.0 };
+                s.h(px(h)).rounded(px(6.0))
+            })
+            .overflow_hidden()
+            .bg(rgba(BG_INSET))
+            .border_1()
+            .border_color(border_col)
+            .cursor_grab()
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_orbit_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_orbit_down))
+            .on_mouse_move(cx.listener(Self::handle_orbit_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_orbit_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_orbit_up))
+            .on_scroll(cx.listener(Self::handle_orbit_scroll))
+            .on_pinch(cx.listener(Self::handle_orbit_pinch))
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_key_up(cx.listener(Self::handle_key_up))
+            .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
+            .child(
+                canvas(
+                    move |bounds, _, _app| {
+                        *bounds_ref.borrow_mut() = bounds;
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            if gl_blocked || _app.has_active_drag() {
+                                crate::viewers::webgl_viewport::hide();
+                            } else {
+                                let x: f32 = bounds.origin.x.into();
+                                let y: f32 = bounds.origin.y.into();
+                                let w: f32 = bounds.size.width.into();
+                                let h: f32 = bounds.size.height.into();
+                                if w > 8.0 && h > 8.0 && y >= min_y_clip {
+                                    model_for_gl.render_webgl_viewport(
+                                        &cam_for_gl,
+                                        (x + 1.0, y + 1.0, w - 2.0, h - 2.0),
+                                    );
+                                } else {
+                                    crate::viewers::webgl_viewport::hide();
+                                }
+                            }
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            );
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = model;
+            viewport_div = viewport_div
+                .children(self.cached_schem_img.clone().map(|ri| img(ri).w_full().h_full()));
+        }
+
+        viewport_div
+    }
+
+    fn render_immersive_schematic(
+        &self,
+        model: Arc<crate::viewers::schematic::SchematicModel>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let max_y = model.dims[1].saturating_sub(1).max(0);
+        let cur_y = self.cam.y_slice.clamp(0, max_y);
+        let is_fp = self.cam.first_person;
+        let is_focused = self.focus_handle.is_focused(window);
+        let model_for_save = model.clone();
+
+        let viewport_div = self.build_3d_viewport(&model, true, is_focused, cx);
+
+        let coord_readout = if is_fp {
+            format!(
+                "XYZ {:.1}, {:.1}, {:.1}",
+                self.cam.fp_pos[0], self.cam.fp_pos[1], self.cam.fp_pos[2]
+            )
+        } else {
+            format!(
+                "Orbit {:.0}°/{:.0}° • {:.2}x",
+                self.cam.yaw_deg.rem_euclid(360.0),
+                self.cam.pitch_deg,
+                self.cam.zoom
+            )
+        };
+
+        // Top HUD bar (sits ABOVE the WebGL2 viewport so it never collides with the DOM canvas)
+        let hud_top = div()
+            .h(px(36.0))
+            .px_3()
+            .bg(rgba(BG_PANEL))
+            .border_b_1()
+            .border_color(rgba(BORDER_SUBTLE))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        // Segmented First Person / Orbit camera switcher
+                        div()
+                            .p(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(rgba(BG_INSET))
+                            .border_1()
+                            .border_color(rgba(BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .id("fp-mode-walk")
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .bg(if is_fp {
+                                        rgba(SEMANTIC_OK_BG)
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .border_1()
+                                    .border_color(if is_fp {
+                                        rgba(SEMANTIC_OK_BORDER)
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .font_weight(if is_fp {
+                                        gpui::FontWeight::MEDIUM
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_fp {
+                                        rgba(SEMANTIC_OK)
+                                    } else {
+                                        rgba(TEXT_SECONDARY)
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.enter_first_person(window, cx);
+                                    }))
+                                    .child(icon(
+                                        StudioIcon::Eye,
+                                        12.0,
+                                        if is_fp { SEMANTIC_OK } else { TEXT_MUTED },
+                                    ))
+                                    .child("First Person"),
+                            )
+                            .child(
+                                div()
+                                    .id("fp-mode-orbit")
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .bg(if !is_fp {
+                                        rgba(BG_SURFACE_ACTIVE)
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .border_1()
+                                    .border_color(if !is_fp {
+                                        rgba(BORDER_ACTIVE)
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(if !is_fp {
+                                        rgba(TEXT_PRIMARY)
+                                    } else {
+                                        rgba(TEXT_SECONDARY)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.exit_first_person(cx);
+                                    }))
+                                    .child(icon(
+                                        StudioIcon::Compass,
+                                        12.0,
+                                        if !is_fp { TEXT_PRIMARY } else { TEXT_MUTED },
+                                    ))
+                                    .child("Orbit"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_xs()
+                            .text_color(rgba(TEXT_MUTED))
+                            .child(coord_readout),
+                    )
+                    .when(is_fp, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(mini_btn(
+                                    "fp-speed-dec",
+                                    "−",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.cam.adjust_fp_speed(0.75);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_xs()
+                                        .text_color(rgba(TEXT_SECONDARY))
+                                        .child(format!("{:.0} blk/s", self.cam.fp_speed)),
+                                )
+                                .child(mini_btn(
+                                    "fp-speed-inc",
+                                    "+",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.cam.adjust_fp_speed(1.33);
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .when(is_fp, |el| {
+                        el.child(mini_btn(
+                            "fp-reset-spawn",
+                            "Reset Spawn",
+                            cx.listener(|this, _, window, cx| {
+                                this.reset_first_person(cx);
+                                window.focus(&this.focus_handle, cx);
+                            }),
+                        ))
+                    })
+                    .child(mini_btn(
+                        "fp-grid",
+                        if self.cam.show_grid { "Grid: ON" } else { "Grid" },
+                        cx.listener(|this, _, _, cx| {
+                            this.cam.show_grid = !this.cam.show_grid;
+                            this.rerender_schematic();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(rgba(BG_INSET))
+                            .border_1()
+                            .border_color(rgba(BORDER_SUBTLE))
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_xs()
+                                    .text_color(rgba(TEXT_MUTED))
+                                    .child(format!("Y {cur_y}/{max_y}")),
+                            )
+                            .child(mini_btn(
+                                "fp-yslice-dec",
+                                "−",
+                                cx.listener(move |this, _, _, cx| {
+                                    this.cam.y_slice = (this.cam.y_slice - 1).clamp(0, max_y);
+                                    this.rerender_schematic();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(mini_btn(
+                                "fp-yslice-inc",
+                                "+",
+                                cx.listener(move |this, _, _, cx| {
+                                    this.cam.y_slice = (this.cam.y_slice + 1).clamp(0, max_y);
+                                    this.rerender_schematic();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(mini_btn(
+                                "fp-yslice-all",
+                                "All",
+                                cx.listener(move |this, _, _, cx| {
+                                    this.cam.y_slice = max_y;
+                                    this.rerender_schematic();
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(mini_btn(
+                        "fp-export-schem",
+                        "Save .schem",
+                        cx.listener(move |this, _, _, cx| {
+                            match model_for_save.export_schem_bytes() {
+                                Ok(bytes) => {
+                                    let name = format!(
+                                        "{}.schem",
+                                        if this.title.is_empty() {
+                                            "output"
+                                        } else {
+                                            &this.title
+                                        }
+                                    );
+                                    this.prompt_save_bytes(name, bytes, cx);
+                                }
+                                Err(e) => {
+                                    this.note = Some(format!("Export error: {e}"));
+                                    cx.notify();
+                                }
+                            }
+                        }),
+                    )),
+            );
+
+        // Bottom control hint bar (sits BELOW the WebGL2 viewport)
+        let hud_bottom = div()
+            .h(px(28.0))
+            .px_3()
+            .bg(rgba(BG_PANEL))
+            .border_t_1()
+            .border_color(rgba(BORDER_SUBTLE))
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_xs()
+            .child(
+                div()
+                    .text_color(rgba(TEXT_MUTED))
+                    .child(if is_fp {
+                        "WASD: fly • Space/E: up • Shift/Q: down • Drag: look • Scroll: speed • R: spawn • Esc: exit"
+                    } else {
+                        "Drag: orbit • Shift/Right-Drag: pan • Scroll: zoom • Esc: exit"
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(is_fp, |el| {
+                        el.child(
+                            div()
+                                .id("fp-focus-pill")
+                                .px_2()
+                                .py(px(1.0))
+                                .rounded(px(999.0))
+                                .cursor_pointer()
+                                .bg(if is_focused {
+                                    rgba(SEMANTIC_OK_BG)
+                                } else {
+                                    rgba(BG_SURFACE)
+                                })
+                                .border_1()
+                                .border_color(if is_focused {
+                                    rgba(SEMANTIC_OK_BORDER)
+                                } else {
+                                    rgba(BORDER_CONTROL)
+                                })
+                                .text_color(if is_focused {
+                                    rgba(SEMANTIC_OK)
+                                } else {
+                                    rgba(TEXT_SECONDARY)
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                }))
+                                .child(if is_focused {
+                                    "● WASD Active"
+                                } else {
+                                    "Click viewport to fly"
+                                }),
+                        )
+                    })
+                    .children(self.note.as_ref().map(|n| {
+                        div()
+                            .text_color(rgba(TEXT_SECONDARY))
+                            .child(n.clone())
+                    })),
+            );
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(hud_top)
+            .child(viewport_div)
+            .child(hud_bottom)
+    }
 }
 
 impl Render for ViewerPanelView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(data) = self.data.clone() else {
             return div()
                 .flex_1()
@@ -296,6 +1010,12 @@ impl Render for ViewerPanelView {
                 .text_color(rgba(TEXT_MUTED))
                 .child("Run the flow or select an output/preview node to inspect schematics, images, grids, and structured data.");
         };
+
+        if self.immersive_mode
+            && let ViewerData::Schematic(model) = &data
+        {
+            return self.render_immersive_schematic(model.clone(), window, cx);
+        }
 
         let header = div()
             .flex()
@@ -341,7 +1061,8 @@ impl Render for ViewerPanelView {
             ViewerData::Schematic(model) => {
                 let max_y = model.dims[1].saturating_sub(1).max(0);
                 let cur_y = self.cam.y_slice.clamp(0, max_y);
-                let bounds_ref = self.viewport_bounds.clone();
+                let is_fp = self.cam.first_person;
+                let is_focused = self.focus_handle.is_focused(window);
 
                 let model_for_save = model.clone();
                 let palette_chips: Vec<_> = model
@@ -395,14 +1116,6 @@ impl Render for ViewerPanelView {
                     })
                     .collect();
 
-                let viewport_h = if self.expanded_3d { 480.0 } else { 320.0 };
-                #[cfg(target_arch = "wasm32")]
-                let model_for_gl = model.clone();
-                #[cfg(target_arch = "wasm32")]
-                let cam_for_gl = self.cam;
-                #[cfg(target_arch = "wasm32")]
-                let gl_blocked = self.webgl_blocked;
-
                 // Interactive clickable 16-segment Y-layer scrubber
                 let seg_count = 16usize;
                 let y_segs: Vec<_> = (0..seg_count)
@@ -431,59 +1144,7 @@ impl Render for ViewerPanelView {
                     })
                     .collect();
 
-                #[allow(unused_mut)]
-                let mut viewport_div = div()
-                    .id("schem-3d-viewport")
-                    .relative()
-                    .w_full()
-                    .h(px(viewport_h))
-                    .rounded(px(6.0))
-                    .overflow_hidden()
-                    .bg(rgba(BG_INSET))
-                    .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
-                    .cursor_grab()
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_orbit_down))
-                    .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_orbit_down))
-                    .on_mouse_move(cx.listener(Self::handle_orbit_move))
-                    .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_orbit_up))
-                    .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_orbit_up))
-                    .on_scroll(cx.listener(Self::handle_orbit_scroll))
-                    .child(
-                        canvas(
-                            move |bounds, _, _app| {
-                                *bounds_ref.borrow_mut() = bounds;
-                                #[cfg(target_arch = "wasm32")]
-                                {
-                                    if gl_blocked || _app.has_active_drag() {
-                                        crate::viewers::webgl_viewport::hide();
-                                    } else {
-                                        let x: f32 = bounds.origin.x.into();
-                                        let y: f32 = bounds.origin.y.into();
-                                        let w: f32 = bounds.size.width.into();
-                                        let h: f32 = bounds.size.height.into();
-                                        if w > 8.0 && h > 8.0 && y >= 72.0 {
-                                            model_for_gl.render_webgl_viewport(
-                                                &cam_for_gl,
-                                                (x + 1.0, y + 1.0, w - 2.0, h - 2.0),
-                                            );
-                                        } else {
-                                            crate::viewers::webgl_viewport::hide();
-                                        }
-                                    }
-                                }
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .size_full(),
-                    );
-
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    viewport_div = viewport_div
-                        .children(self.cached_schem_img.clone().map(|ri| img(ri).w_full().h_full()));
-                }
+                let viewport_div = self.build_3d_viewport(&model, false, is_focused, cx);
 
                 div()
                     .flex_1()
@@ -497,30 +1158,83 @@ impl Render for ViewerPanelView {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .text_xs()
                             .text_color(rgba(TEXT_MUTED))
-                            .child("Drag: orbit • Shift/Right-Drag: pan • Scroll: zoom")
-                            .child(mini_btn(
-                                "cam-expand",
-                                if self.expanded_3d { "Compact" } else { "Expand" },
-                                cx.listener(|this, _, _, cx| {
-                                    this.expanded_3d = !this.expanded_3d;
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    .child(
-                        // Camera Presets + Export .schem button
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_1()
+                            .child(if is_fp {
+                                if is_focused {
+                                    "WASD: fly • Space/Shift: up/down • Drag: look • Scroll: speed"
+                                } else {
+                                    "Click viewport to fly (WASD) • Drag: look • Esc: orbit"
+                                }
+                            } else {
+                                "Drag: orbit • Shift/Right-Drag: pan • Scroll: zoom"
+                            })
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_1()
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .id("cam-enter-fp-studio")
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .bg(rgba(SEMANTIC_OK_BG))
+                                            .hover(|s| s.bg(rgba(0x164e36ff)))
+                                            .border_1()
+                                            .border_color(rgba(SEMANTIC_OK_BORDER))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgba(SEMANTIC_OK))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.enter_first_person(window, cx);
+                                                cx.emit(ViewerPanelEvent::EnterImmersive);
+                                            }))
+                                            .child(icon(StudioIcon::Eye, 12.0, SEMANTIC_OK))
+                                            .child("First Person"),
+                                    )
+                                    .child(mini_btn(
+                                        "cam-expand",
+                                        if self.expanded_3d { "Compact" } else { "Expand" },
+                                        cx.listener(|this, _, _, cx| {
+                                            this.expanded_3d = !this.expanded_3d;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        // Camera Presets + inline First Person toggle + Export .schem button
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .child(mini_btn(
+                                        "cam-fp-inline",
+                                        if is_fp { "Walk: ON" } else { "Walk" },
+                                        cx.listener(move |this, _, window, cx| {
+                                            if this.cam.first_person {
+                                                this.exit_first_person(cx);
+                                            } else {
+                                                this.enter_first_person(window, cx);
+                                            }
+                                        }),
+                                    ))
                                     .child(mini_btn(
                                         "cam-persp",
                                         "3D",

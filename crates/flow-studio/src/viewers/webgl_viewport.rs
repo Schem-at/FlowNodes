@@ -821,19 +821,33 @@ fn compute_gl_view_proj(
     cam: &CameraState,
     aspect: f32,
 ) -> [f32; 16] {
+    let dx = (bmax[0] - bmin[0]).max(1.0);
+    let dy = (bmax[1] - bmin[1]).max(1.0);
+    let dz = (bmax[2] - bmin[2]).max(1.0);
+    let diag = (dx * dx + dy * dy + dz * dz).sqrt().max(1.0);
+
+    if cam.first_person {
+        let fwd = cam.fp_forward();
+        let eye = cam.fp_pos;
+        let target = [eye[0] + fwd[0], eye[1] + fwd[1], eye[2] + fwd[2]];
+        let view = look_at(eye, target, [0.0, 1.0, 0.0]);
+        let fov_rad = 72.0_f32.to_radians();
+        let near = 0.08;
+        let far = (diag * 12.0).max(512.0);
+        let proj = perspective_gl(fov_rad, aspect.max(0.1), near, far);
+        return mul_mat4(&proj, &view);
+    }
+
     let center = [
         (bmin[0] + bmax[0]) * 0.5 + cam.pan[0],
         (bmin[1] + bmax[1]) * 0.5 + cam.pan[1],
         (bmin[2] + bmax[2]) * 0.5 + cam.pan[2],
     ];
-    let dx = (bmax[0] - bmin[0]).max(1.0);
-    let dy = (bmax[1] - bmin[1]).max(1.0);
-    let dz = (bmax[2] - bmin[2]).max(1.0);
-    let radius = 0.5 * (dx * dx + dy * dy + dz * dz).sqrt().max(1.0);
+    let radius = 0.5 * diag;
 
     let yaw = cam.yaw_deg.to_radians();
     let pitch = cam.pitch_deg.clamp(-88.0, 88.0).to_radians();
-    let zoom = cam.zoom.clamp(0.35, 6.0);
+    let zoom = cam.zoom.clamp(0.25, 12.0);
     let fov_rad = 42.0_f32.to_radians();
 
     let fit_dist = (radius / (fov_rad * 0.5).sin()) * 1.12;
@@ -851,7 +865,7 @@ fn compute_gl_view_proj(
     ];
 
     let view = look_at(eye, center, [0.0, 1.0, 0.0]);
-    let near = (dist - radius * 3.0).max(0.1);
+    let near = (dist - radius * 3.0).max(0.08);
     let far = (dist + radius * 4.0).max(near + 100.0);
 
     let proj = if cam.orthographic {

@@ -58,7 +58,7 @@ use crate::viewers::ViewerData;
 use crate::viewers::decode_artifact_file;
 #[cfg(target_arch = "wasm32")]
 use crate::viewers::decode_artifact_bytes;
-use crate::viewers::panel::ViewerPanelView;
+use crate::viewers::panel::{ViewerPanelEvent, ViewerPanelView};
 
 #[derive(Clone, Debug)]
 struct AddNodeMenuState {
@@ -117,6 +117,8 @@ pub struct FlowStudioView {
     suppress_editor_sync: bool,
     // Studio UI state
     run_inputs_collapsed: bool,
+    fp_immersive_mode: bool,
+    fp_inputs_open: bool,
     selected_output_key: Option<String>,
     add_menu: Option<AddNodeMenuState>,
     examples_menu_open: bool,
@@ -202,6 +204,19 @@ impl FlowStudioView {
         });
 
         let viewer_panel = cx.new(ViewerPanelView::new);
+        cx.subscribe_in(
+            &viewer_panel,
+            window,
+            |this, _vp, event: &ViewerPanelEvent, window, cx| match event {
+                ViewerPanelEvent::EnterImmersive => {
+                    this.enter_fp_immersive(window, cx);
+                }
+                ViewerPanelEvent::ExitImmersive => {
+                    this.exit_fp_immersive(cx);
+                }
+            },
+        )
+        .detach();
 
         let editor_node_ctx = Arc::new(RwLock::new(EditorNodeContext::default()));
         let editor_ctx_for_state = editor_node_ctx.clone();
@@ -686,6 +701,8 @@ impl FlowStudioView {
             block_search_query: String::new(),
             suppress_editor_sync: false,
             run_inputs_collapsed: false,
+            fp_immersive_mode: false,
+            fp_inputs_open: true,
             selected_output_key: None,
             add_menu: None,
             examples_menu_open: false,
@@ -1035,6 +1052,7 @@ impl FlowStudioView {
         self.editing_section_id = None;
         self.add_menu = None;
         self.examples_menu_open = false;
+        self.fp_immersive_mode = false;
         self.input_file_previews.clear();
         #[cfg(target_arch = "wasm32")]
         {
@@ -1042,6 +1060,7 @@ impl FlowStudioView {
             crate::host::notify_flow_meta_changed(&self.flow.name, false);
         }
         self.viewer_panel.update(cx, |vp, cx| {
+            vp.set_immersive_mode(false, cx);
             vp.set_data(String::new(), None, cx);
         });
         self.reproject_canvas(true, cx);
@@ -1709,10 +1728,54 @@ impl FlowStudioView {
         .detach();
     }
 
+    fn enter_fp_immersive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Ensure a 3D schematic output is loaded in the viewer panel if one exists.
+        if !self.viewer_panel.read(cx).has_schematic() {
+            if let Some((key, data)) = self.last_run.as_ref().and_then(|res| {
+                res.output_viewers
+                    .iter()
+                    .find(|(_, v)| matches!(v, ViewerData::Schematic(_)))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+            }) {
+                self.selected_output_key = Some(key.clone());
+                self.viewer_panel.update(cx, |vp, cx| {
+                    vp.set_data(key, Some(data), cx);
+                });
+            } else {
+                self.status = "Run the flow to produce a 3D schematic before entering First-Person mode".to_owned();
+                cx.notify();
+                return;
+            }
+        }
+        self.fp_immersive_mode = true;
+        self.fp_inputs_open = true;
+        self.auto_run = true;
+        self.add_menu = None;
+        self.examples_menu_open = false;
+        self.viewer_panel.update(cx, |vp, cx| {
+            vp.set_immersive_mode(true, cx);
+            vp.enter_first_person(window, cx);
+        });
+        self.status =
+            "First-Person Live Explorer — WASD to fly, drag to look, tweak inputs live".to_owned();
+        cx.notify();
+    }
+
+    fn exit_fp_immersive(&mut self, cx: &mut Context<Self>) {
+        self.fp_immersive_mode = false;
+        self.viewer_panel.update(cx, |vp, cx| {
+            vp.set_immersive_mode(false, cx);
+        });
+        self.status = "Returned to Flow Studio workspace".to_owned();
+        cx.notify();
+    }
+
     fn run_current_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.run_generation = self.run_generation.wrapping_add(1);
         let run_gen = self.run_generation;
-        self.focus_panel(StudioPanelKind::Run, window, cx);
+        if !self.fp_immersive_mode {
+            self.focus_panel(StudioPanelKind::Run, window, cx);
+        }
         self.run_current_flow_with_gen(run_gen, cx);
     }
 
@@ -3193,13 +3256,32 @@ impl FlowStudioView {
                             })),
                     )
                     .child(
-                        // Pinned flush-right execution cluster: real Auto toggle switch + hero Run Flow CTA
+                        // Pinned flush-right execution cluster: optional First-Person CTA + Auto switch + hero Run Flow CTA
                         div()
                             .flex()
                             .items_center()
                             .gap(px(8.0))
                             .flex_shrink_0()
                             .child(divider())
+                            .when(
+                                self.last_run.as_ref().is_some_and(|r| {
+                                    r.output_viewers
+                                        .values()
+                                        .any(|v| matches!(v, ViewerData::Schematic(_)))
+                                }),
+                                |el| {
+                                    el.child(toolbar_btn_with_icon(
+                                        "btn-toolbar-fp",
+                                        StudioIcon::Eye,
+                                        "First Person",
+                                        true,
+                                        false,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.enter_fp_immersive(window, cx);
+                                        }),
+                                    ))
+                                },
+                            )
                             .child(
                                 // Auto-run with real pill toggle switch
                                 div()
@@ -5746,13 +5828,16 @@ impl FlowStudioView {
         panel.into_any_element()
     }
 
-    pub(crate) fn render_run_panel(&self, cx: &Context<Self>) -> gpui::AnyElement {
+    fn render_input_widgets(
+        &self,
+        id_prefix: &'static str,
+        show_edit_group: bool,
+        cx: &Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
         let iface = self.flow.normalized_interface();
         let eff_vals = self.flow.effective_input_values();
-        let inputs_collapsed = self.run_inputs_collapsed;
 
-        // 1. Grouped INPUTS (live tool interface)
-        let input_els: Vec<_> = iface
+        iface
             .inputs
             .iter()
             .enumerate()
@@ -5770,7 +5855,7 @@ impl FlowStudioView {
                             node.effective_value(),
                             node.is_overridden(),
                             node.input_file_path(),
-                            "run",
+                            id_prefix,
                             cx,
                         )
                         .into_any_element(),
@@ -5792,7 +5877,7 @@ impl FlowStudioView {
                                 node.effective_value(),
                                 node.is_overridden(),
                                 node.input_file_path(),
-                                "run",
+                                id_prefix,
                                 cx,
                             ))
                         })
@@ -5825,43 +5910,476 @@ impl FlowStudioView {
                                             .text_color(rgba(TEXT_PRIMARY))
                                             .child(section.label.clone()),
                                     )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("run-sec-insp-{idx}")))
-                                            .px_1p5()
-                                            .py(px(1.0))
-                                            .rounded(px(3.0))
-                                            .cursor_pointer()
-                                            .bg(rgba(BG_SURFACE))
-                                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
-                                            .border_1()
-                                            .border_color(rgba(BORDER_CONTROL))
-                                            .text_xs()
-                                            .text_color(rgba(TEXT_SECONDARY))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.canvas.update(cx, |c, cx| {
-                                                    c.graph
-                                                        .selection
-                                                        .select_only_node(NodeId::new(sec_id.clone()));
-                                                    cx.notify();
-                                                });
-                                                this.focus_panel(
-                                                    StudioPanelKind::Inspect,
-                                                    window,
-                                                    cx,
-                                                );
-                                                this.sync_inspector_from_selection(window, cx);
-                                                cx.notify();
-                                            }))
-                                            .child("Edit Group"),
-                                    ),
+                                    .when(show_edit_group, |el| {
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "{id_prefix}-sec-insp-{idx}"
+                                                )))
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded(px(3.0))
+                                                .cursor_pointer()
+                                                .bg(rgba(BG_SURFACE))
+                                                .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                                .border_1()
+                                                .border_color(rgba(BORDER_CONTROL))
+                                                .text_xs()
+                                                .text_color(rgba(TEXT_SECONDARY))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.canvas.update(cx, |c, cx| {
+                                                            c.graph.selection.select_only_node(
+                                                                NodeId::new(sec_id.clone()),
+                                                            );
+                                                            cx.notify();
+                                                        });
+                                                        this.focus_panel(
+                                                            StudioPanelKind::Inspect,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        this.sync_inspector_from_selection(
+                                                            window, cx,
+                                                        );
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                                .child("Edit Group"),
+                                        )
+                                    }),
                             )
                             .children(member_els)
                             .into_any_element(),
                     )
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    fn render_fp_immersive_workspace(&self, cx: &Context<Self>) -> gpui::Div {
+        let input_els = self.render_input_widgets("fp", false, cx);
+        let total_inputs = self.flow.nodes.iter().filter(|n| n.is_field_node()).count();
+        let schem_meta = self.viewer_panel.read(cx).schematic_summary();
+        let (active_title, active_summary) = schem_meta.unwrap_or_else(|| {
+            (
+                self.selected_output_key
+                    .clone()
+                    .unwrap_or_else(|| "Schematic".to_owned()),
+                String::new(),
+            )
+        });
+
+        let schem_pills: Vec<_> = self
+            .last_run
+            .as_ref()
+            .map(|res| {
+                let schems: Vec<_> = res
+                    .output_viewers
+                    .iter()
+                    .filter(|(_, d)| matches!(d, ViewerData::Schematic(_)))
+                    .collect();
+                if schems.len() <= 1 {
+                    return Vec::new();
+                }
+                schems
+                    .into_iter()
+                    .map(|(key, data)| {
+                        let is_sel = self.selected_output_key.as_deref() == Some(key.as_str());
+                        let k_clone = key.clone();
+                        let d_clone = data.clone();
+                        div()
+                            .id(SharedString::from(format!("fp-out-pill-{key}")))
+                            .px_2()
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .border_1()
+                            .bg(if is_sel {
+                                rgba(ACCENT_INVERT_BG)
+                            } else {
+                                rgba(BG_SURFACE)
+                            })
+                            .hover(|s| {
+                                if is_sel {
+                                    s.bg(rgba(ACCENT_INVERT_BG))
+                                } else {
+                                    s.bg(rgba(BG_SURFACE_HOVER))
+                                }
+                            })
+                            .border_color(if is_sel {
+                                rgba(ACCENT_INVERT_BG)
+                            } else {
+                                rgba(BORDER_CONTROL)
+                            })
+                            .text_xs()
+                            .font_weight(if is_sel {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if is_sel {
+                                rgba(ACCENT_INVERT_TEXT)
+                            } else {
+                                rgba(TEXT_SECONDARY)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.selected_output_key = Some(k_clone.clone());
+                                this.viewer_panel.update(cx, |vp, cx| {
+                                    vp.set_data(k_clone.clone(), Some(d_clone.clone()), cx);
+                                    vp.enter_first_person(window, cx);
+                                });
+                                cx.notify();
+                            }))
+                            .child(key.clone())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let run_ms_label = self
+            .last_run
+            .as_ref()
+            .and_then(|r| r.stats.as_ref())
+            .map(|s| format!("{:.0}ms", s.total_ms));
+        let run_error = self.last_run.as_ref().and_then(|r| r.error.clone());
+
+        let top_bar = div()
+            .h(px(44.0))
+            .px_3()
+            .bg(rgba(BG_PANEL))
+            .border_b_1()
+            .border_color(rgba(BORDER_SUBTLE))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .min_w(px(0.0))
+                    .child(toolbar_btn_with_icon(
+                        "fp-exit-btn",
+                        StudioIcon::ArrowLeft,
+                        "Back to Graph",
+                        true,
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.exit_fp_immersive(cx);
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgba(TEXT_PRIMARY))
+                                    .truncate()
+                                    .child(active_title),
+                            )
+                            .when(!active_summary.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgba(BG_INSET))
+                                        .border_1()
+                                        .border_color(rgba(BORDER_SUBTLE))
+                                        .font_family(FONT_MONO)
+                                        .text_xs()
+                                        .text_color(rgba(TEXT_MUTED))
+                                        .child(active_summary),
+                                )
+                            }),
+                    )
+                    .when(!schem_pills.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .children(schem_pills),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(
+                        // Auto-run pill toggle switch
+                        div()
+                            .id("fp-btn-autorun")
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .hover(|s| s.bg(rgba(BG_SURFACE)))
+                            .active(|s| s.opacity(0.85))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.auto_run = !this.auto_run;
+                                if this.auto_run {
+                                    this.run_current_flow(window, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(if self.auto_run {
+                                        gpui::FontWeight::MEDIUM
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .text_color(if self.auto_run {
+                                        rgba(TEXT_PRIMARY)
+                                    } else {
+                                        rgba(TEXT_MUTED)
+                                    })
+                                    .child("Live Auto"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(30.0))
+                                    .h(px(16.0))
+                                    .rounded_full()
+                                    .p(px(2.0))
+                                    .border_1()
+                                    .border_color(if self.auto_run {
+                                        rgba(0x4ade8066)
+                                    } else {
+                                        rgba(BORDER_CONTROL)
+                                    })
+                                    .bg(if self.auto_run {
+                                        rgba(0x16a34aff)
+                                    } else {
+                                        rgba(SWITCH_OFF_TRACK)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .when(self.auto_run, |s| s.justify_end())
+                                    .child(
+                                        div()
+                                            .w(px(10.0))
+                                            .h(px(10.0))
+                                            .rounded_full()
+                                            .bg(rgba(SWITCH_KNOB))
+                                            .shadow_sm(),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("fp-btn-run")
+                            .h(px(28.0))
+                            .px(px(11.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .border_1()
+                            .bg(if self.is_running {
+                                rgba(0x2a2518ff)
+                            } else {
+                                rgba(0x16a34aff)
+                            })
+                            .border_color(if self.is_running {
+                                rgba(SEMANTIC_WARN)
+                            } else {
+                                rgba(0x4ade8077)
+                            })
+                            .hover(|s| {
+                                if self.is_running {
+                                    s.bg(rgba(0x332c1bff))
+                                } else {
+                                    s.bg(rgba(0x1db954ff))
+                                }
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgba(0xffffffff))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.run_current_flow(window, cx);
+                            }))
+                            .child(icon(StudioIcon::Play, 11.0, 0xffffffff))
+                            .child(if self.is_running { "Updating..." } else { "Run Flow" }),
+                    )
+                    .child(toolbar_btn_with_icon(
+                        "fp-toggle-inputs",
+                        StudioIcon::PanelRight,
+                        if self.fp_inputs_open {
+                            "Hide Inputs"
+                        } else {
+                            "Live Inputs"
+                        },
+                        true,
+                        self.fp_inputs_open,
+                        cx.listener(|this, _, _, cx| {
+                            this.fp_inputs_open = !this.fp_inputs_open;
+                            cx.notify();
+                        }),
+                    )),
+            );
+
+        let inputs_drawer = self.fp_inputs_open.then(|| {
+            div()
+                .w(px(330.0))
+                .flex_shrink_0()
+                .h_full()
+                .bg(rgba(BG_PANEL))
+                .border_l_1()
+                .border_color(rgba(BORDER_SUBTLE))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h(px(36.0))
+                        .px_3()
+                        .border_b_1()
+                        .border_color(rgba(BORDER_SUBTLE))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(icon(StudioIcon::Sliders, 12.5, TEXT_MUTED))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgba(TEXT_PRIMARY))
+                                        .child(format!("LIVE INPUTS ({total_inputs})")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .font_family(FONT_MONO)
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(if self.is_running {
+                                            rgba(SEMANTIC_WARN)
+                                        } else if self.auto_run {
+                                            rgba(SEMANTIC_OK)
+                                        } else {
+                                            rgba(TEXT_DISABLED)
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(rgba(TEXT_MUTED))
+                                        .child(if self.is_running {
+                                            "Rebuilding...".to_owned()
+                                        } else if let Some(ms) = run_ms_label {
+                                            ms
+                                        } else if self.auto_run {
+                                            "Live".to_owned()
+                                        } else {
+                                            "Manual".to_owned()
+                                        }),
+                                ),
+                        ),
+                )
+                .children(run_error.map(|err| {
+                    div()
+                        .mx_3()
+                        .mt_2()
+                        .p_2()
+                        .rounded(px(6.0))
+                        .bg(rgba(SEMANTIC_ERR_BG))
+                        .border_1()
+                        .border_color(rgba(SEMANTIC_ERR_BORDER))
+                        .text_xs()
+                        .text_color(rgba(SEMANTIC_ERR_TEXT))
+                        .child(err)
+                }))
+                .child(
+                    div()
+                        .id("fp-inputs-scroll")
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .p_3()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .when(input_els.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .p_3()
+                                    .rounded(px(6.0))
+                                    .bg(rgba(BG_INSET))
+                                    .border_1()
+                                    .border_color(rgba(BORDER_SUBTLE))
+                                    .text_xs()
+                                    .text_color(rgba(TEXT_MUTED))
+                                    .child(
+                                        "No Flow input fields in this graph yet. Add Input nodes to tweak parameters live while flying through your schematic.",
+                                    ),
+                            )
+                        })
+                        .children(input_els),
+                )
+        });
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .font_family(FONT_SANS)
+            .bg(rgba(BG_APP))
+            .text_color(rgba(TEXT_PRIMARY))
+            .overflow_hidden()
+            .child(top_bar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .overflow_hidden()
+                            .child(self.viewer_panel.clone()),
+                    )
+                    .children(inputs_drawer),
+            )
+    }
+
+    pub(crate) fn render_run_panel(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let iface = self.flow.normalized_interface();
+        let inputs_collapsed = self.run_inputs_collapsed;
+        let input_els = self.render_input_widgets("run", true, cx);
 
         let total_inputs = self.flow.nodes.iter().filter(|n| n.is_field_node()).count();
 
@@ -6562,6 +7080,17 @@ impl DivCondExt for gpui::Stateful<gpui::Div> {}
 
 impl Render for FlowStudioView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.fp_immersive_mode {
+            #[cfg(target_arch = "wasm32")]
+            {
+                let blocked = cx.has_active_drag();
+                self.viewer_panel.update(cx, |vp, _| {
+                    vp.set_webgl_blocked(blocked);
+                });
+            }
+            return self.render_fp_immersive_workspace(cx);
+        }
+
         let add_palette = self.render_add_node_palette(cx);
         let examples_menu = self.render_examples_menu(cx);
 

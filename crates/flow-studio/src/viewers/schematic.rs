@@ -129,6 +129,9 @@ pub struct CameraState {
     pub orthographic: bool,
     pub show_grid: bool,
     pub pan: [f32; 3],
+    pub first_person: bool,
+    pub fp_pos: [f32; 3],
+    pub fp_speed: f32,
 }
 
 impl CameraState {
@@ -141,6 +144,9 @@ impl CameraState {
             orthographic: false,
             show_grid: true,
             pan: [0.0; 3],
+            first_person: false,
+            fp_pos: [0.0; 3],
+            fp_speed: 12.0,
         }
     }
 
@@ -153,6 +159,9 @@ impl CameraState {
             orthographic: true,
             show_grid: true,
             pan: [0.0; 3],
+            first_person: false,
+            fp_pos: [0.0; 3],
+            fp_speed: 12.0,
         }
     }
 
@@ -165,6 +174,9 @@ impl CameraState {
             orthographic: false,
             show_grid: true,
             pan: [0.0; 3],
+            first_person: false,
+            fp_pos: [0.0; 3],
+            fp_speed: 12.0,
         }
     }
 
@@ -177,14 +189,98 @@ impl CameraState {
             orthographic: true,
             show_grid: true,
             pan: [0.0; 3],
+            first_person: false,
+            fp_pos: [0.0; 3],
+            fp_speed: 12.0,
         }
+    }
+
+    /// Unit forward look direction in first-person mode (`yaw = 0°` looks along `-Z`,
+    /// `yaw = +90°` looks along `+X`, positive `pitch` looks up).
+    pub fn fp_forward(&self) -> [f32; 3] {
+        let yaw = self.yaw_deg.to_radians();
+        let pitch = self.pitch_deg.clamp(-88.0, 88.0).to_radians();
+        [
+            pitch.cos() * yaw.sin(),
+            pitch.sin(),
+            -pitch.cos() * yaw.cos(),
+        ]
+    }
+
+    /// Horizontal unit right vector in first-person mode (orthogonal to `fp_forward` and world Y).
+    pub fn fp_right(&self) -> [f32; 3] {
+        let yaw = self.yaw_deg.to_radians();
+        [yaw.cos(), 0.0, yaw.sin()]
+    }
+
+    /// Position the camera at a welcoming human-scale vantage point right outside the
+    /// schematic looking inward, and switch to first-person fly mode.
+    pub fn enter_first_person(&mut self, center: [f32; 3], min_y: i32, dims: [i32; 3]) {
+        let dx = dims[0].max(1) as f32;
+        let dy = dims[1].max(1) as f32;
+        let dz = dims[2].max(1) as f32;
+        let diag = (dx * dx + dy * dy + dz * dz).sqrt().max(4.0);
+        let eye_y = min_y as f32 + (dy * 0.28).clamp(1.75, 8.0);
+        let spawn = [
+            center[0] + dx * 0.28,
+            eye_y,
+            center[2] + dz * 0.5 + (diag * 0.24).clamp(3.0, 12.0),
+        ];
+        let to_center = [
+            center[0] - spawn[0],
+            (center[1] - spawn[1]) * 0.55,
+            center[2] - spawn[2],
+        ];
+        let horiz = (to_center[0] * to_center[0] + to_center[2] * to_center[2])
+            .sqrt()
+            .max(1e-4);
+        self.first_person = true;
+        self.orthographic = false;
+        self.fp_pos = spawn;
+        self.yaw_deg = to_center[0].atan2(-to_center[2]).to_degrees();
+        self.pitch_deg = to_center[1].atan2(horiz).to_degrees().clamp(-80.0, 80.0);
+        self.fp_speed = (diag * 0.35).clamp(6.0, 24.0);
+    }
+
+    /// Leave first-person fly mode and return to a clean 3D perspective orbit camera.
+    pub fn exit_first_person(&mut self) {
+        self.first_person = false;
+        self.orthographic = false;
+        self.yaw_deg = 42.0;
+        self.pitch_deg = 28.0;
+        self.zoom = 1.05;
+        self.pan = [0.0; 3];
+    }
+
+    /// Fly in first-person mode along the camera's forward/right axes and world up.
+    pub fn fp_move(&mut self, forward_in: f32, right_in: f32, up_in: f32, dt_secs: f32) {
+        let fwd = self.fp_forward();
+        let right = self.fp_right();
+        let dir = [
+            fwd[0] * forward_in + right[0] * right_in,
+            fwd[1] * forward_in + up_in,
+            fwd[2] * forward_in + right[2] * right_in,
+        ];
+        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+        if len > 1e-4 {
+            // Normalize so diagonal flight doesn't move faster than axial flight.
+            let scale = (self.fp_speed * dt_secs) / len.max(1.0);
+            for (pos, d) in self.fp_pos.iter_mut().zip(dir) {
+                *pos += d * scale;
+            }
+        }
+    }
+
+    /// Multiply first-person fly speed within a comfortable blocks/sec range.
+    pub fn adjust_fp_speed(&mut self, factor: f32) {
+        self.fp_speed = (self.fp_speed * factor).clamp(2.0, 60.0);
     }
 
     /// Pan target along the camera's screen right/up basis vectors.
     pub fn pan_by_screen_delta(&mut self, dx: f32, dy: f32, model_diag: f32) {
         let yaw = self.yaw_deg.to_radians();
         let pitch = self.pitch_deg.clamp(-88.0, 88.0).to_radians();
-        let scale = (model_diag / self.zoom.clamp(0.35, 6.0)) * 0.0028;
+        let scale = (model_diag / self.zoom.clamp(0.25, 12.0)) * 0.0028;
 
         // Camera right vector (perpendicular to view dir and world up)
         let right = [yaw.cos(), 0.0, -yaw.sin()];
@@ -201,7 +297,29 @@ impl CameraState {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn to_nucleation_camera(self, center: [f32; 3]) -> CameraConfig {
+    fn to_nucleation_camera(self, center: [f32; 3], diag: f32) -> CameraConfig {
+        if self.first_person {
+            let fwd = self.fp_forward();
+            let look_dist = (diag * 0.45).max(4.0);
+            let target = [
+                self.fp_pos[0] + fwd[0] * look_dist,
+                self.fp_pos[1] + fwd[1] * look_dist,
+                self.fp_pos[2] + fwd[2] * look_dist,
+            ];
+            return CameraConfig {
+                yaw_deg: -self.yaw_deg,
+                pitch_deg: -self.pitch_deg.clamp(-88.0, 88.0),
+                zoom: 2.6,
+                fov_deg: 72.0,
+                target: Some(target),
+                projection: Projection::Perspective,
+                background: Some(VIEWPORT_3D_BG_LINEAR),
+                sphere_fit: true,
+                light_direction: [0.45, 1.0, 0.55],
+                directional_intensity: 1.15,
+                ambient_light: 0.38,
+            };
+        }
         let target = if self.pan.iter().any(|v| v.abs() > 1e-4) {
             Some([
                 center[0] + self.pan[0],
@@ -214,7 +332,7 @@ impl CameraState {
         CameraConfig {
             yaw_deg: self.yaw_deg,
             pitch_deg: self.pitch_deg,
-            zoom: self.zoom.clamp(0.35, 6.0),
+            zoom: self.zoom.clamp(0.25, 12.0),
             fov_deg: 42.0,
             target,
             projection: if self.orthographic {
@@ -413,8 +531,15 @@ impl SchematicModel {
             let mut gpu_full =
                 build_gpu_renderer(&schematic, VIEWPORT_RENDER_W, VIEWPORT_RENDER_H, origin_y, true);
 
+            let init_diag = ((dims[0].max(1) as f32).powi(2)
+                + (dims[1].max(1) as f32).powi(2)
+                + (dims[2].max(1) as f32).powi(2))
+            .sqrt()
+            .max(1.0);
             let thumbnail = gpu_full.as_mut().and_then(|r| {
-                let rgba = r.render_frame(&init_cam.to_nucleation_camera(center)).ok()?;
+                let rgba = r
+                    .render_frame(&init_cam.to_nucleation_camera(center, init_diag))
+                    .ok()?;
                 rgba_to_render_image(r.width, r.height, rgba)
             });
 
@@ -503,7 +628,7 @@ impl SchematicModel {
         let max_y = self.dims[1].saturating_sub(1).max(0);
         let y_slice = cam.y_slice.clamp(0, max_y);
         let grid_cfg = cam.show_grid.then(|| default_grid_config(self.min_y));
-        let ncam = cam.to_nucleation_camera(self.center);
+        let ncam = cam.to_nucleation_camera(self.center, self.diag());
 
         if y_slice >= max_y {
             let mut guard = self.gpu_full.lock().ok()?;
@@ -605,5 +730,73 @@ mod tests {
         let mut slice_cam = cam;
         slice_cam.y_slice = 1;
         assert!(decoded.render_rgba(&slice_cam).is_some());
+
+        let mut fp_cam = cam;
+        fp_cam.enter_first_person(decoded.center, decoded.min_y, decoded.dims);
+        assert!(fp_cam.first_person);
+        assert!(!fp_cam.orthographic);
+        assert!(decoded.render_rgba(&fp_cam).is_some());
+    }
+
+    #[test]
+    fn first_person_camera_basis_movement_and_speed_clamping() {
+        let mut cam = CameraState::perspective(24);
+        cam.enter_first_person([16.0, 12.0, 16.0], 0, [32, 24, 32]);
+        assert!(cam.first_person);
+        assert!(!cam.orthographic);
+
+        // Forward and right vectors are unit-length and mutually orthogonal.
+        let fwd = cam.fp_forward();
+        let right = cam.fp_right();
+        let fwd_len = (fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]).sqrt();
+        let right_len = (right[0] * right[0] + right[1] * right[1] + right[2] * right[2]).sqrt();
+        let dot = fwd[0] * right[0] + fwd[1] * right[1] + fwd[2] * right[2];
+        assert!((fwd_len - 1.0).abs() < 1e-4, "fwd_len={fwd_len}");
+        assert!((right_len - 1.0).abs() < 1e-4, "right_len={right_len}");
+        assert!(dot.abs() < 1e-4, "fwd·right={dot}");
+
+        // Spawn aims generally toward the schematic center.
+        let to_center = [
+            16.0 - cam.fp_pos[0],
+            12.0 - cam.fp_pos[1],
+            16.0 - cam.fp_pos[2],
+        ];
+        let aim = fwd[0] * to_center[0] + fwd[1] * to_center[1] + fwd[2] * to_center[2];
+        assert!(aim > 0.0, "expected FP spawn to face schematic center");
+
+        // Moving forward advances along fp_forward by fp_speed * dt.
+        cam.fp_speed = 10.0;
+        let start = cam.fp_pos;
+        cam.fp_move(1.0, 0.0, 0.0, 0.5);
+        let moved = [
+            cam.fp_pos[0] - start[0],
+            cam.fp_pos[1] - start[1],
+            cam.fp_pos[2] - start[2],
+        ];
+        let dist = (moved[0] * moved[0] + moved[1] * moved[1] + moved[2] * moved[2]).sqrt();
+        assert!((dist - 5.0).abs() < 1e-3, "expected 5.0 blocks moved, got {dist}");
+
+        // Diagonal movement is normalized so speed does not exceed fp_speed * dt.
+        let diag_start = cam.fp_pos;
+        cam.fp_move(1.0, 1.0, 1.0, 0.5);
+        let dm = [
+            cam.fp_pos[0] - diag_start[0],
+            cam.fp_pos[1] - diag_start[1],
+            cam.fp_pos[2] - diag_start[2],
+        ];
+        let diag_dist = (dm[0] * dm[0] + dm[1] * dm[1] + dm[2] * dm[2]).sqrt();
+        assert!(
+            (diag_dist - 5.0).abs() < 1e-3,
+            "expected normalized diagonal distance 5.0, got {diag_dist}"
+        );
+
+        // Speed clamping respects [2.0, 60.0].
+        cam.adjust_fp_speed(100.0);
+        assert_eq!(cam.fp_speed, 60.0);
+        cam.adjust_fp_speed(0.001);
+        assert_eq!(cam.fp_speed, 2.0);
+
+        cam.exit_first_person();
+        assert!(!cam.first_person);
     }
 }
