@@ -122,6 +122,17 @@ impl FlowStudioView {
             }),
         };
         let studio = Self::new_from_context(placeholder, window, cx);
+        // Prefetch Schemat.io's vanilla Minecraft /pack.zip in background so the 3D WebGL2
+        // schematic viewer uses authentic vanilla block textures (with instant procedural fallback).
+        cx.spawn(async move |this, cx| {
+            if crate::viewers::schematic::prefetch_web_resource_pack().await {
+                let _ = this.update(cx, |studio, cx| {
+                    studio.viewer_panel.update(cx, |_, cx| cx.notify());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         if crate::host::has_bridge() {
             cx.spawn_in(window, async move |this, cx| {
                 let ctx = crate::host::web_get_initial_context().await;
@@ -3798,6 +3809,33 @@ impl Render for FlowStudioView {
 
         let add_palette = self.render_add_node_palette(cx);
         let examples_menu = self.render_examples_menu(cx);
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let inspector_shows_viewer = self.active_tab == RightTab::Inspector && {
+                let sel = &self.canvas.read(cx).graph.selection.nodes;
+                sel.len() == 1
+                    && sel.iter().next().is_some_and(|id| {
+                        let sid = id.as_str();
+                        self.flow
+                            .find_node(sid)
+                            .is_some_and(|n| {
+                                matches!(n.node_type.as_str(), "output" | "preview" | "export")
+                            })
+                            && self
+                                .last_run
+                                .as_ref()
+                                .is_some_and(|r| r.node_viewers.contains_key(sid))
+                    })
+            };
+            let viewer_mounted =
+                (self.active_tab == RightTab::Viewers && self.last_run.is_some())
+                    || inspector_shows_viewer;
+            let blocked = !viewer_mounted || add_palette.is_some() || examples_menu.is_some();
+            self.viewer_panel.update(cx, |vp, _| {
+                vp.set_webgl_blocked(blocked);
+            });
+        }
 
         div()
             .size_full()

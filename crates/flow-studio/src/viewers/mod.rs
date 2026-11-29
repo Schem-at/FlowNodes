@@ -3,6 +3,8 @@ pub mod grid;
 pub mod image_viewer;
 pub mod panel;
 pub mod schematic;
+#[cfg(target_arch = "wasm32")]
+pub mod webgl_viewport;
 
 use anyhow::Result;
 use gpui::RenderImage;

@@ -20,9 +20,14 @@ pub struct ViewerPanelView {
     data: Option<ViewerData>,
     // 3D Schematic state
     cam: CameraState,
+    #[cfg(not(target_arch = "wasm32"))]
     cached_schem_img: Option<Arc<RenderImage>>,
     orbit_drag: Option<(Point<Pixels>, f32, f32)>,
+    pan_drag: Option<(Point<Pixels>, [f32; 3])>,
     viewport_bounds: Rc<RefCell<Bounds<Pixels>>>,
+    expanded_3d: bool,
+    #[cfg(target_arch = "wasm32")]
+    webgl_blocked: bool,
     // Image state
     image_fit: bool,
     // Grid state
@@ -40,14 +45,27 @@ impl ViewerPanelView {
             title: String::new(),
             data: None,
             cam: CameraState::perspective(16),
+            #[cfg(not(target_arch = "wasm32"))]
             cached_schem_img: None,
             orbit_drag: None,
+            pan_drag: None,
             viewport_bounds: Rc::new(RefCell::new(Bounds::default())),
+            expanded_3d: false,
+            #[cfg(target_arch = "wasm32")]
+            webgl_blocked: false,
             image_fit: true,
             grid_cmap: GridColormap::Terrain,
             cached_grid_img: None,
             anim_frame: 0,
             note: None,
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn set_webgl_blocked(&mut self, blocked: bool) {
+        self.webgl_blocked = blocked;
+        if blocked {
+            crate::viewers::webgl_viewport::hide();
         }
     }
 
@@ -81,34 +99,52 @@ impl ViewerPanelView {
             Some(ViewerData::Schematic(model)) => {
                 let max_y = model.dims[1].saturating_sub(1).max(0);
                 if same_schematic {
-                    // Keep yaw, pitch, zoom, orthographic, show_grid intact; track full height if un-sliced.
                     if self.cam.y_slice >= prev_max_y {
                         self.cam.y_slice = max_y;
                     } else {
                         self.cam.y_slice = self.cam.y_slice.clamp(0, max_y);
                     }
-                    self.cached_schem_img = model
-                        .render_image(&self.cam)
-                        .or_else(|| model.thumbnail.clone());
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        self.cached_schem_img = model
+                            .render_image(&self.cam)
+                            .or_else(|| model.thumbnail.clone());
+                    }
                 } else {
                     self.orbit_drag = None;
+                    self.pan_drag = None;
                     self.cam = CameraState::perspective(max_y);
-                    self.cached_schem_img = model
-                        .thumbnail
-                        .clone()
-                        .or_else(|| model.render_image(&self.cam));
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        self.cached_schem_img = model
+                            .thumbnail
+                            .clone()
+                            .or_else(|| model.render_image(&self.cam));
+                    }
                 }
                 self.cached_grid_img = None;
             }
             Some(ViewerData::Grid2D(grid)) => {
                 self.orbit_drag = None;
+                self.pan_drag = None;
                 self.cached_grid_img = grid.render_image(self.grid_cmap);
-                self.cached_schem_img = None;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.cached_schem_img = None;
+                }
+                #[cfg(target_arch = "wasm32")]
+                crate::viewers::webgl_viewport::hide();
             }
             _ => {
                 self.orbit_drag = None;
+                self.pan_drag = None;
                 self.anim_frame = 0;
-                self.cached_schem_img = None;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.cached_schem_img = None;
+                }
+                #[cfg(target_arch = "wasm32")]
+                crate::viewers::webgl_viewport::hide();
                 self.cached_grid_img = None;
             }
         }
@@ -118,30 +154,70 @@ impl ViewerPanelView {
 
     fn rerender_schematic(&mut self) {
         if let Some(ViewerData::Schematic(model)) = &self.data {
-            self.cached_schem_img = model.render_image(&self.cam);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.cached_schem_img = model.render_image(&self.cam);
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                if !self.webgl_blocked {
+                    let b = *self.viewport_bounds.borrow();
+                    let x: f32 = b.origin.x.into();
+                    let y: f32 = b.origin.y.into();
+                    let w: f32 = b.size.width.into();
+                    let h: f32 = b.size.height.into();
+                    if w > 8.0 && h > 8.0 {
+                        model.render_webgl_viewport(&self.cam, (x + 1.0, y + 1.0, w - 2.0, h - 2.0));
+                    }
+                }
+            }
         }
     }
 
     fn handle_orbit_down(&mut self, event: &MouseDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
-        if event.button == MouseButton::Left {
+        if event.button == MouseButton::Right
+            || (event.button == MouseButton::Left && event.modifiers.shift)
+        {
+            self.orbit_drag = None;
+            self.pan_drag = Some((event.position, self.cam.pan));
+            cx.notify();
+        } else if event.button == MouseButton::Left {
+            self.pan_drag = None;
             self.orbit_drag = Some((event.position, self.cam.yaw_deg, self.cam.pitch_deg));
             cx.notify();
         }
     }
 
     fn handle_orbit_move(&mut self, event: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
-        if let Some((start, start_yaw, start_pitch)) = self.orbit_drag {
+        if let Some((start, start_pan)) = self.pan_drag {
             let dx: f32 = (event.position.x - start.x).into();
             let dy: f32 = (event.position.y - start.y).into();
-            self.cam.yaw_deg = start_yaw + dx * 0.55;
+            let diag = match &self.data {
+                Some(ViewerData::Schematic(m)) => m.diag(),
+                _ => 24.0,
+            };
+            self.cam.pan = start_pan;
+            self.cam.pan_by_screen_delta(dx, dy, diag);
+            self.rerender_schematic();
+            #[cfg(not(target_arch = "wasm32"))]
+            cx.notify();
+            #[cfg(target_arch = "wasm32")]
+            let _ = cx;
+        } else if let Some((start, start_yaw, start_pitch)) = self.orbit_drag {
+            let dx: f32 = (event.position.x - start.x).into();
+            let dy: f32 = (event.position.y - start.y).into();
+            self.cam.yaw_deg = start_yaw - dx * 0.55;
             self.cam.pitch_deg = (start_pitch + dy * 0.45).clamp(-85.0, 88.0);
             self.rerender_schematic();
+            #[cfg(not(target_arch = "wasm32"))]
             cx.notify();
+            #[cfg(target_arch = "wasm32")]
+            let _ = cx;
         }
     }
 
     fn handle_orbit_up(&mut self, _event: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
-        if self.orbit_drag.take().is_some() {
+        if self.orbit_drag.take().is_some() || self.pan_drag.take().is_some() {
             cx.notify();
         }
     }
@@ -155,13 +231,16 @@ impl ViewerPanelView {
         let dy = match event.delta {
             ScrollDelta::Pixels(p) => {
                 let y: f32 = p.y.into();
-                y * 0.005
+                y * 0.004
             }
             ScrollDelta::Lines(l) => l.y * 0.12,
         };
-        self.cam.zoom = (self.cam.zoom * (1.0 + dy)).clamp(0.35, 5.0);
+        self.cam.zoom = (self.cam.zoom * (1.0 + dy)).clamp(0.35, 6.0);
         self.rerender_schematic();
+        #[cfg(not(target_arch = "wasm32"))]
         cx.notify();
+        #[cfg(target_arch = "wasm32")]
+        let _ = cx;
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -256,12 +335,6 @@ impl Render for ViewerPanelView {
                 let cur_y = self.cam.y_slice.clamp(0, max_y);
                 let bounds_ref = self.viewport_bounds.clone();
 
-                let slice_pct = if max_y > 0 {
-                    (cur_y as f32 / max_y as f32).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-
                 let model_for_save = model.clone();
                 let palette_chips: Vec<_> = model
                     .palette_top
@@ -313,55 +386,119 @@ impl Render for ViewerPanelView {
                     })
                     .collect();
 
+                let viewport_h = if self.expanded_3d { 480.0 } else { 320.0 };
+                #[cfg(target_arch = "wasm32")]
+                let model_for_gl = model.clone();
+                #[cfg(target_arch = "wasm32")]
+                let cam_for_gl = self.cam;
+                #[cfg(target_arch = "wasm32")]
+                let gl_blocked = self.webgl_blocked;
+
+                // Interactive clickable 16-segment Y-layer scrubber
+                let seg_count = 16usize;
+                let y_segs: Vec<_> = (0..seg_count)
+                    .map(|i| {
+                        let target_y = if max_y == 0 {
+                            0
+                        } else {
+                            ((i as f32 / (seg_count - 1) as f32) * max_y as f32).round() as i32
+                        };
+                        let filled = cur_y >= target_y;
+                        div()
+                            .id(SharedString::from(format!("yslice-seg-{i}")))
+                            .flex_1()
+                            .h(px(6.0))
+                            .cursor_pointer()
+                            .bg(if filled {
+                                rgba(SLIDER_FILL)
+                            } else {
+                                rgba(SLIDER_TRACK)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cam.y_slice = target_y.clamp(0, max_y);
+                                this.rerender_schematic();
+                                cx.notify();
+                            }))
+                    })
+                    .collect();
+
+                #[allow(unused_mut)]
+                let mut viewport_div = div()
+                    .id("schem-3d-viewport")
+                    .relative()
+                    .w_full()
+                    .h(px(viewport_h))
+                    .rounded(px(6.0))
+                    .overflow_hidden()
+                    .bg(rgba(BG_INSET))
+                    .border_1()
+                    .border_color(rgba(BORDER_SUBTLE))
+                    .cursor_grab()
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_orbit_down))
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_orbit_down))
+                    .on_mouse_move(cx.listener(Self::handle_orbit_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_orbit_up))
+                    .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_orbit_up))
+                    .on_scroll(cx.listener(Self::handle_orbit_scroll))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                *bounds_ref.borrow_mut() = bounds;
+                                #[cfg(target_arch = "wasm32")]
+                                {
+                                    if gl_blocked {
+                                        crate::viewers::webgl_viewport::hide();
+                                    } else {
+                                        let x: f32 = bounds.origin.x.into();
+                                        let y: f32 = bounds.origin.y.into();
+                                        let w: f32 = bounds.size.width.into();
+                                        let h: f32 = bounds.size.height.into();
+                                        if w > 8.0 && h > 8.0 && y >= 72.0 {
+                                            model_for_gl.render_webgl_viewport(
+                                                &cam_for_gl,
+                                                (x + 1.0, y + 1.0, w - 2.0, h - 2.0),
+                                            );
+                                        } else {
+                                            crate::viewers::webgl_viewport::hide();
+                                        }
+                                    }
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    );
+
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    viewport_div = viewport_div
+                        .children(self.cached_schem_img.clone().map(|ri| img(ri).w_full().h_full()));
+                }
+
                 div()
                     .flex_1()
                     .flex()
                     .flex_col()
                     .gap_2()
                     .pt_2()
+                    .child(viewport_div)
                     .child(
-                        // Interactive 3D Orbit Viewport
                         div()
-                            .id("schem-3d-viewport")
-                            .relative()
-                            .w_full()
-                            .h(px(250.0))
-                            .rounded(px(6.0))
-                            .overflow_hidden()
-                            .bg(rgba(BG_INSET))
-                            .border_1()
-                            .border_color(rgba(BORDER_SUBTLE))
-                            .cursor_grab()
-                            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_orbit_down))
-                            .on_mouse_move(cx.listener(Self::handle_orbit_move))
-                            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_orbit_up))
-                            .on_scroll(cx.listener(Self::handle_orbit_scroll))
-                            .child(
-                                canvas(
-                                    move |bounds, _, _| {
-                                        *bounds_ref.borrow_mut() = bounds;
-                                    },
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .size_full(),
-                            )
-                            .children(self.cached_schem_img.clone().map(|ri| {
-                                img(ri).w_full().h_full()
-                            }))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left_2()
-                                    .bottom_1()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(px(3.0))
-                                    .bg(rgba(BG_HUD))
-                                    .text_xs()
-                                    .text_color(rgba(TEXT_SECONDARY))
-                                    .child("Drag: orbit • Scroll: zoom"),
-                            ),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(rgba(TEXT_MUTED))
+                            .child("Drag: orbit • Shift/Right-Drag: pan • Scroll: zoom")
+                            .child(mini_btn(
+                                "cam-expand",
+                                if self.expanded_3d { "Compact" } else { "Expand" },
+                                cx.listener(|this, _, _, cx| {
+                                    this.expanded_3d = !this.expanded_3d;
+                                    cx.notify();
+                                }),
+                            )),
                     )
                     .child(
                         // Camera Presets + Export .schem button
@@ -506,16 +643,12 @@ impl Render for ViewerPanelView {
                             .child(
                                 div()
                                     .w_full()
-                                    .h(px(4.0))
                                     .rounded_full()
-                                    .bg(rgba(SLIDER_TRACK))
                                     .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(px(slice_pct * 360.0))
-                                            .bg(rgba(SLIDER_FILL)),
-                                    ),
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(1.0))
+                                    .children(y_segs),
                             ),
                     )
                     .child(
