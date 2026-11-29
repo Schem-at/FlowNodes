@@ -12,7 +12,7 @@ authors = ["Harrison"]
 
 [workspace.dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.14", default-features = false }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false, features = ["font-kit", "wayland", "runtime_shaders"] }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false }
 gpui-component = { version = "0.11.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -27,3 +27,13 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# Size-optimized profile for browser WASM builds (matches Nucleation's wasm-release).
+# Avoid `strip = true` here so wasm-bindgen can read the `target_features` custom section;
+# `scripts/build-web.sh` runs `wasm-opt -Oz --strip-debug --strip-producers` afterward.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
