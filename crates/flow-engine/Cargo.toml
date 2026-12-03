@@ -1,0 +1,48 @@
+[package]
+name = "flow-engine"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Portable, fast, sandboxed Rust execution engine for Format 3 Flow graphs (oxc + QuickJS-NG + native Nucleation fast-paths)"
+
+[lib]
+name = "flow_engine"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "flow-run"
+path = "src/bin/flow_run.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli", "ffi", "parallel"]
+cli = []
+ffi = []
+parallel = ["dep:rayon"]
+
+[dependencies]
+nucleation = { path = "/Users/harrison/RustroverProjects/Nucleation-scripting-compute", default-features = false, features = ["voxelize", "mc-tick", "legacy-upgrade"] }
+mc-tick = { path = "/Users/harrison/RustroverProjects/Nucleation-scripting-compute/crates/mc-tick" }
+quartz_nbt = { version = "0.2.9", features = ["preserve_order"] }
+
+# Pure-Rust TypeScript parser + type-stripper + codegen (matches flow-studio version)
+oxc_allocator = "0.160"
+oxc_ast = "0.160"
+oxc_codegen = "0.160"
+oxc_parser = "0.160"
+oxc_semantic = "0.160"
+oxc_span = "0.160"
+oxc_transformer = "0.160"
+
+# Embedded sandboxed QuickJS-NG JavaScript engine (native + wasm32-wasip1)
+rquickjs = { version = "0.15", features = ["classes", "properties", "array-buffer"] }
+
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+indexmap.workspace = true
+base64.workspace = true
+thiserror = "2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+rayon = { version = "1.10", optional = true }

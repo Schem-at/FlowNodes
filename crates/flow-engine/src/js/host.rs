@@ -1,0 +1,2469 @@
+//! Native Rust host store and `__nuc` / `__flow` bindings installed into QuickJS-NG.
+
+use crate::export::{decode_image_bytes, export_value, preset_to_palette, resolve_palette_choice};
+use crate::providers::HostProviders;
+use crate::sim::{SimSettleMode, TickSim};
+use crate::value::{normalize_block_id, RgbaImage};
+use base64::Engine as _;
+use nucleation::animation::{presets as anim_presets, BuildAnimation};
+use nucleation::block_entity::BlockEntity;
+use nucleation::block_position::BlockPosition;
+use nucleation::blockpedia::ExtendedColorData;
+use nucleation::building::{
+    quantize_rgba_to_schematic, BlockPalette, GradientStop, ImageDither, ImageOrientation,
+    InterpolationSpace,
+};
+use nucleation::formats::{litematic, manager, schematic};
+use nucleation::geo::{extrude_footprints, parse_footprints_json};
+use nucleation::grid::{BiomeRule, Grid2D, GridColormap};
+use nucleation::nbt::NbtMap;
+use nucleation::sdf::{
+    face_mask, Aabb, Channel, Condition, DistanceKind, ExprProgram, Field, Material, MaterialLayer,
+    SampleBounds, VoxelPipeline,
+};
+use nucleation::voxelize::{MeshModel, VoxelizeOptions};
+use nucleation::{BlockState, UniversalSchematic};
+use rquickjs::function::Rest;
+use rquickjs::{Array, Ctx, Exception, Function, Object, Result as JsResult, TypedArray, Value as JsValue};
+use serde_json::Value as JsonValue;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+pub(crate) struct BuildEntry {
+    pub schem: Arc<UniversalSchematic>,
+    pub palette_cache: HashMap<String, usize>,
+}
+
+impl BuildEntry {
+    pub fn new(schem: Arc<UniversalSchematic>) -> Self {
+        Self {
+            schem,
+            palette_cache: HashMap::new(),
+        }
+    }
+
+    /// Copy-on-Write mutable access to the underlying `UniversalSchematic`.
+    pub fn schem_mut(&mut self) -> &mut UniversalSchematic {
+        if Arc::strong_count(&self.schem) > 1 {
+            self.palette_cache.clear();
+        }
+        Arc::make_mut(&mut self.schem)
+    }
+}
+
+/// Per-Context native handle table bridging QuickJS-NG handles (`sch_1`, `grd_2`, ...)
+/// directly to zero-copy `Arc<T>` Nucleation Rust objects.
+pub(crate) struct HostStore {
+    next_id: u64,
+    pub schematics: HashMap<String, BuildEntry>,
+    pub grids: HashMap<String, Arc<Grid2D>>,
+    pub fields: HashMap<String, Arc<Field>>,
+    pub materials: HashMap<String, Arc<Material>>,
+    pub palettes: HashMap<String, Arc<BlockPalette>>,
+    pub sims: HashMap<String, Arc<Mutex<TickSim>>>,
+    pub animations: HashMap<String, Arc<Mutex<BuildAnimation>>>,
+    pub providers: Arc<dyn HostProviders>,
+}
+
+impl HostStore {
+    pub fn new(providers: Arc<dyn HostProviders>) -> Self {
+        Self {
+            next_id: 1,
+            schematics: HashMap::new(),
+            grids: HashMap::new(),
+            fields: HashMap::new(),
+            materials: HashMap::new(),
+            palettes: HashMap::new(),
+            sims: HashMap::new(),
+            animations: HashMap::new(),
+            providers,
+        }
+    }
+
+    pub fn clear_handles(&mut self) {
+        self.schematics.clear();
+        self.grids.clear();
+        self.fields.clear();
+        self.materials.clear();
+        self.palettes.clear();
+        self.sims.clear();
+        self.animations.clear();
+        self.next_id = 1;
+    }
+
+    fn alloc_id(&mut self, prefix: &str) -> String {
+        let id = self.next_id;
+        self.next_id += 1;
+        format!("{prefix}_{id}")
+    }
+
+    pub fn insert_schematic(&mut self, s: Arc<UniversalSchematic>) -> String {
+        let id = self.alloc_id("sch");
+        self.schematics.insert(id.clone(), BuildEntry::new(s));
+        id
+    }
+
+    pub fn insert_grid(&mut self, g: Arc<Grid2D>) -> String {
+        let id = self.alloc_id("grd");
+        self.grids.insert(id.clone(), g);
+        id
+    }
+
+    pub fn insert_field(&mut self, f: Arc<Field>) -> String {
+        let id = self.alloc_id("fld");
+        self.fields.insert(id.clone(), f);
+        id
+    }
+
+    pub fn insert_material(&mut self, m: Arc<Material>) -> String {
+        let id = self.alloc_id("mat");
+        self.materials.insert(id.clone(), m);
+        id
+    }
+
+    pub fn insert_palette(&mut self, p: Arc<BlockPalette>) -> String {
+        let id = self.alloc_id("pal");
+        self.palettes.insert(id.clone(), p);
+        id
+    }
+
+    pub fn insert_sim(&mut self, s: Arc<Mutex<TickSim>>) -> String {
+        let id = self.alloc_id("sim");
+        self.sims.insert(id.clone(), s);
+        id
+    }
+
+    pub fn insert_animation(&mut self, a: Arc<Mutex<BuildAnimation>>) -> String {
+        let id = self.alloc_id("anim");
+        self.animations.insert(id.clone(), a);
+        id
+    }
+
+    fn get_schem(&self, id: &str) -> Result<&Arc<UniversalSchematic>, String> {
+        self.schematics
+            .get(id)
+            .map(|e| &e.schem)
+            .ok_or_else(|| format!("Unknown Build handle: {id}"))
+    }
+
+    fn get_schem_entry_mut(&mut self, id: &str) -> Result<&mut BuildEntry, String> {
+        self.schematics
+            .get_mut(id)
+            .ok_or_else(|| format!("Unknown Build handle: {id}"))
+    }
+
+    fn get_grid(&self, id: &str) -> Result<Arc<Grid2D>, String> {
+        self.grids
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("Unknown Grid handle: {id}"))
+    }
+
+    fn get_field(&self, id: &str) -> Result<Arc<Field>, String> {
+        self.fields
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("Unknown Field handle: {id}"))
+    }
+
+    fn get_material(&self, id: &str) -> Result<Arc<Material>, String> {
+        self.materials
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("Unknown Material handle: {id}"))
+    }
+
+    fn get_palette(&self, id: &str) -> Result<Arc<BlockPalette>, String> {
+        self.palettes
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("Unknown Palette handle: {id}"))
+    }
+
+    fn get_sim(&self, id: &str) -> Result<Arc<Mutex<TickSim>>, String> {
+        self.sims
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("Unknown Sim handle: {id}"))
+    }
+
+    fn get_anim(&self, id: &str) -> Result<Arc<Mutex<BuildAnimation>>, String> {
+        self.animations
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("Unknown BuildAnimation handle: {id}"))
+    }
+}
+
+fn js_err<'js>(ctx: &Ctx<'js>, msg: impl std::fmt::Display) -> rquickjs::Error {
+    Exception::throw_message(ctx, &msg.to_string())
+}
+
+fn arg_i32(args: &[JsValue<'_>], idx: usize) -> i32 {
+    args.get(idx)
+        .and_then(|v| v.as_int().or_else(|| v.as_float().map(|f| f as i32)))
+        .unwrap_or(0)
+}
+
+fn arg_str(args: &[JsValue<'_>], idx: usize) -> String {
+    args.get(idx)
+        .and_then(|v| v.as_string())
+        .and_then(|s| s.to_string().ok())
+        .unwrap_or_default()
+}
+
+type BoxArgs = (String, i32, i32, i32, i32, i32, i32, String);
+
+fn parse_box_args(ctx: &Ctx<'_>, args: &[JsValue<'_>]) -> JsResult<BoxArgs> {
+    if args.len() < 8 {
+        return Err(js_err(ctx, "expected 8 arguments (id, x1, y1, z1, x2, y2, z2, block)"));
+    }
+    Ok((
+        arg_str(args, 0),
+        arg_i32(args, 1),
+        arg_i32(args, 2),
+        arg_i32(args, 3),
+        arg_i32(args, 4),
+        arg_i32(args, 5),
+        arg_i32(args, 6),
+        arg_str(args, 7),
+    ))
+}
+
+fn parse_hex_rgb(hex: &str) -> [u8; 3] {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() >= 6 {
+        let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(255);
+        let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(255);
+        let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(255);
+        [r, g, b]
+    } else {
+        [255, 255, 255]
+    }
+}
+
+/// Install `__nuc` and `__flow` native host objects onto `ctx.globals()`.
+pub(crate) fn install_host_bindings<'js>(
+    ctx: &Ctx<'js>,
+    store: Rc<RefCell<HostStore>>,
+) -> JsResult<()> {
+    let nuc = Object::new(ctx.clone())?;
+    let flow = Object::new(ctx.clone())?;
+
+    install_build_bindings(ctx, &nuc, &flow, Rc::clone(&store))?;
+    install_grid_bindings(ctx, &nuc, &flow, Rc::clone(&store))?;
+    install_field_material_bindings(ctx, &nuc, Rc::clone(&store))?;
+    install_palette_sim_anim_bindings(ctx, &nuc, &flow, Rc::clone(&store))?;
+    install_blocks_bytes_schemati_bindings(ctx, &flow, Rc::clone(&store))?;
+
+    let globals = ctx.globals();
+    globals.set("__nuc", nuc)?;
+    globals.set("__flow", flow)?;
+    Ok(())
+}
+
+// ── Build (UniversalSchematic) ──────────────────────────────────────────────
+
+fn install_build_bindings<'js>(
+    ctx: &Ctx<'js>,
+    nuc: &Object<'js>,
+    flow: &Object<'js>,
+    store: Rc<RefCell<HostStore>>,
+) -> JsResult<()> {
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "buildCreate",
+            Function::new(ctx.clone(), move |name: String| -> String {
+                let schem = UniversalSchematic::new(name);
+                st.borrow_mut().insert_schematic(Arc::new(schem))
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "buildSet",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, x: i32, y: i32, z: i32, block: String| -> JsResult<bool> {
+                    let mut guard = st.borrow_mut();
+                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    let norm = normalize_block_id(&block);
+                    if norm.contains('[') || norm.contains('{') {
+                        let schem = entry.schem_mut();
+                        schem
+                            .set_block_from_string(x, y, z, &norm)
+                            .map_err(|e| js_err(&ctx, e))?;
+                        return Ok(true);
+                    }
+                    if Arc::strong_count(&entry.schem) > 1 {
+                        entry.palette_cache.clear();
+                    }
+                    let schem = Arc::make_mut(&mut entry.schem);
+                    let pid = if let Some(&pid) = entry.palette_cache.get(&norm) {
+                        pid
+                    } else {
+                        let pid = schem.default_region.get_or_insert_palette_by_name(&norm);
+                        entry.palette_cache.insert(norm, pid);
+                        pid
+                    };
+                    schem.default_region.ensure_bounds((x, y, z), (x, y, z));
+                    schem
+                        .default_region
+                        .set_block_at_index_unchecked(pid, x, y, z);
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "buildGet",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, x: i32, y: i32, z: i32| -> JsResult<String> {
+                    let guard = st.borrow();
+                    let schem = guard.get_schem(&id).map_err(|e| js_err(&ctx, e))?;
+                    Ok(schem
+                        .get_block(x, y, z)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "minecraft:air".to_owned()))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "buildBox",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, args: Rest<JsValue<'js>>| -> JsResult<bool> {
+                    let (id, x1, y1, z1, x2, y2, z2, block) = parse_box_args(&ctx, &args.0)?;
+                    let mut guard = st.borrow_mut();
+                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    let norm = normalize_block_id(&block);
+                    entry.schem_mut().fill_cuboid_str((x1, y1, z1), (x2, y2, z2), &norm);
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "buildHollowBox",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, args: Rest<JsValue<'js>>| -> JsResult<u32> {
+                    let (id, x1, y1, z1, x2, y2, z2, block) = parse_box_args(&ctx, &args.0)?;
+                    let mut guard = st.borrow_mut();
+                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    let norm = normalize_block_id(&block);
+                    let schem = entry.schem_mut();
+                    let (lo_x, hi_x) = (x1.min(x2), x1.max(x2));
+                    let (lo_y, hi_y) = (y1.min(y2), y1.max(y2));
+                    let (lo_z, hi_z) = (z1.min(z2), z1.max(z2));
+                    let state = BlockState::from_block_string(&norm)
+                        .unwrap_or_else(|_| BlockState::new(norm));
+                    schem
+                        .default_region
+                        .ensure_bounds((lo_x, lo_y, lo_z), (hi_x, hi_y, hi_z));
+                    let pid = schem.default_region.get_or_insert_palette_by_state(&state);
+                    let mut count = 0u32;
+                    for y in lo_y..=hi_y {
+                        for z in lo_z..=hi_z {
+                            for x in lo_x..=hi_x {
+                                if x == lo_x || x == hi_x || y == lo_y || y == hi_y || z == lo_z || z == hi_z {
+                                    schem.default_region.set_block_at_index_unchecked(pid, x, y, z);
+                                    count += 1;
+                                }
+                            }
+                        }
+                    }
+                    Ok(count)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "buildWalls",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, args: Rest<JsValue<'js>>| -> JsResult<u32> {
+                    let (id, x1, y1, z1, x2, y2, z2, block) = parse_box_args(&ctx, &args.0)?;
+                    let mut guard = st.borrow_mut();
+                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    let norm = normalize_block_id(&block);
+                    let schem = entry.schem_mut();
+                    let (lo_x, hi_x) = (x1.min(x2), x1.max(x2));
+                    let (lo_y, hi_y) = (y1.min(y2), y1.max(y2));
+                    let (lo_z, hi_z) = (z1.min(z2), z1.max(z2));
+                    let state = BlockState::from_block_string(&norm)
+                        .unwrap_or_else(|_| BlockState::new(norm));
+                    schem
+                        .default_region
+                        .ensure_bounds((lo_x, lo_y, lo_z), (hi_x, hi_y, hi_z));
+                    let pid = schem.default_region.get_or_insert_palette_by_state(&state);
+                    let mut count = 0u32;
+                    for y in lo_y..=hi_y {
+                        for z in lo_z..=hi_z {
+                            for x in lo_x..=hi_x {
+                                if x == lo_x || x == hi_x || z == lo_z || z == hi_z {
+                                    schem.default_region.set_block_at_index_unchecked(pid, x, y, z);
+                                    count += 1;
+                                }
+                            }
+                        }
+                    }
+                    Ok(count)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "buildSphere",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id: String,
+                      cx: f64,
+                      cy: f64,
+                      cz: f64,
+                      r: f64,
+                      block: String|
+                      -> JsResult<bool> {
+                    let mut guard = st.borrow_mut();
+                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    let norm = normalize_block_id(&block);
+                    let schem = entry.schem_mut();
+                    let r_abs = r.abs();
+                    let lo_x = (cx - r_abs).floor() as i32;
+                    let hi_x = (cx + r_abs).ceil() as i32;
+                    let lo_y = (cy - r_abs).floor() as i32;
+                    let hi_y = (cy + r_abs).ceil() as i32;
+                    let lo_z = (cz - r_abs).floor() as i32;
+                    let hi_z = (cz + r_abs).ceil() as i32;
+                    let r2 = r_abs * r_abs;
+                    let state = BlockState::from_block_string(&norm)
+                        .unwrap_or_else(|_| BlockState::new(norm));
+                    schem
+                        .default_region
+                        .ensure_bounds((lo_x, lo_y, lo_z), (hi_x, hi_y, hi_z));
+                    let pid = schem.default_region.get_or_insert_palette_by_state(&state);
+                    for y in lo_y..=hi_y {
+                        let dy = y as f64 - cy;
+                        for z in lo_z..=hi_z {
+                            let dz = z as f64 - cz;
+                            for x in lo_x..=hi_x {
+                                let dx = x as f64 - cx;
+                                if dx * dx + dy * dy + dz * dz <= r2 {
+                                    schem.default_region.set_block_at_index_unchecked(pid, x, y, z);
+                                }
+                            }
+                        }
+                    }
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "buildLine",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, args: Rest<JsValue<'js>>| -> JsResult<u32> {
+                    let (id, x1, y1, z1, x2, y2, z2, block) = parse_box_args(&ctx, &args.0)?;
+                    let mut guard = st.borrow_mut();
+                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    let norm = normalize_block_id(&block);
+                    let schem = entry.schem_mut();
+                    let state = BlockState::from_block_string(&norm)
+                        .unwrap_or_else(|_| BlockState::new(norm));
+                    schem.default_region.ensure_bounds(
+                        (x1.min(x2), y1.min(y2), z1.min(z2)),
+                        (x1.max(x2), y1.max(y2), z1.max(z2)),
+                    );
+                    let pid = schem.default_region.get_or_insert_palette_by_state(&state);
+                    let dx = (x2 - x1) as f64;
+                    let dy = (y2 - y1) as f64;
+                    let dz = (z2 - z1) as f64;
+                    let steps = dx.abs().max(dy.abs()).max(dz.abs()).ceil() as i32;
+                    if steps == 0 {
+                        schem
+                            .default_region
+                            .set_block_at_index_unchecked(pid, x1, y1, z1);
+                        return Ok(1);
+                    }
+                    let mut count = 0u32;
+                    for i in 0..=steps {
+                        let t = i as f64 / steps as f64;
+                        let x = (x1 as f64 + dx * t).round() as i32;
+                        let y = (y1 as f64 + dy * t).round() as i32;
+                        let z = (z1 as f64 + dz * t).round() as i32;
+                        schem
+                            .default_region
+                            .set_block_at_index_unchecked(pid, x, y, z);
+                        count += 1;
+                    }
+                    Ok(count)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "buildPaste",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id: String,
+                      other_id: String,
+                      dx: i32,
+                      dy: i32,
+                      dz: i32,
+                      skip_air: bool|
+                      -> JsResult<bool> {
+                    let mut guard = st.borrow_mut();
+                    let src = Arc::clone(guard.get_schem(&other_id).map_err(|e| js_err(&ctx, e))?);
+                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    if let Some(bounds) = src.get_content_bounds() {
+                        let excluded = if skip_air {
+                            vec![BlockState::new("minecraft:air")]
+                        } else {
+                            Vec::new()
+                        };
+                        entry
+                            .schem_mut()
+                            .stamp_box(
+                                &src,
+                                &bounds,
+                                (bounds.min.0 + dx, bounds.min.1 + dy, bounds.min.2 + dz),
+                                &excluded,
+                            )
+                            .map_err(|e| js_err(&ctx, e))?;
+                    }
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "buildFillExpr",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id: String,
+                      bounds: Array<'js>,
+                      expr: String,
+                      palette: Array<'js>|
+                      -> JsResult<u32> {
+                    if bounds.len() != 6 {
+                        return Err(js_err(
+                            &ctx,
+                            "fillExpr bounds must be [minX, minY, minZ, maxX, maxY, maxZ]",
+                        ));
+                    }
+                    let min_x: i32 = bounds.get(0)?;
+                    let min_y: i32 = bounds.get(1)?;
+                    let min_z: i32 = bounds.get(2)?;
+                    let max_x: i32 = bounds.get(3)?;
+                    let max_y: i32 = bounds.get(4)?;
+                    let max_z: i32 = bounds.get(5)?;
+                    let mut pal_blocks = Vec::with_capacity(palette.len());
+                    for i in 0..palette.len() {
+                        let s: String = palette.get(i)?;
+                        pal_blocks.push(normalize_block_id(&s));
+                    }
+                    let prog = ExprProgram::compile(&expr, &[]).map_err(|e| js_err(&ctx, e))?;
+                    let mut guard = st.borrow_mut();
+                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    let schem = entry.schem_mut();
+                    schem
+                        .default_region
+                        .ensure_bounds((min_x, min_y, min_z), (max_x, max_y, max_z));
+                    let pids: Vec<usize> = pal_blocks
+                        .iter()
+                        .map(|b| {
+                            let st = BlockState::from_block_string(b)
+                                .unwrap_or_else(|_| BlockState::new(b.as_str()));
+                            schem.default_region.get_or_insert_palette_by_state(&st)
+                        })
+                        .collect();
+                    let mut placed = 0u32;
+                    for y in min_y..=max_y {
+                        for z in min_z..=max_z {
+                            for x in min_x..=max_x {
+                                let v = prog.eval_f32(x as f32, y as f32, z as f32, &|_, _, _, _| 0.0);
+                                let idx = v.floor() as i32;
+                                if idx >= 1 && (idx as usize) <= pids.len() {
+                                    schem.default_region.set_block_at_index_unchecked(
+                                        pids[(idx - 1) as usize],
+                                        x,
+                                        y,
+                                        z,
+                                    );
+                                    placed += 1;
+                                }
+                            }
+                        }
+                    }
+                    Ok(placed)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "buildReplace",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, mapping_json: String| -> JsResult<u32> {
+                    let raw: HashMap<String, String> =
+                        serde_json::from_str(&mapping_json).map_err(|e| js_err(&ctx, e))?;
+                    let map: HashMap<String, BlockState> = raw
+                        .into_iter()
+                        .map(|(k, v)| {
+                            let nk = normalize_block_id(&k);
+                            let nv = normalize_block_id(&v);
+                            let st = BlockState::from_block_string(&nv)
+                                .unwrap_or_else(|_| BlockState::new(nv));
+                            (nk, st)
+                        })
+                        .collect();
+                    let mut guard = st.borrow_mut();
+                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    entry.palette_cache.clear();
+                    let schem = entry.schem_mut();
+                    let edits: Vec<(BlockPosition, BlockState)> = schem
+                        .iter_blocks()
+                        .filter_map(|(pos, b)| {
+                            map.get(b.get_name())
+                                .or_else(|| map.get(&b.to_string()))
+                                .map(|to| (pos, to.clone()))
+                        })
+                        .collect();
+                    let count = edits.len() as u32;
+                    for (p, to) in edits {
+                        schem.set_block(p.x, p.y, p.z, &to);
+                    }
+                    Ok(count)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "buildCounts",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, include_air: bool| -> JsResult<String> {
+                    let guard = st.borrow();
+                    let schem = guard.get_schem(&id).map_err(|e| js_err(&ctx, e))?;
+                    let mut counts: HashMap<String, usize> = HashMap::new();
+                    for (state, n) in schem.count_block_types() {
+                        let name = state.get_name();
+                        if !include_air
+                            && matches!(
+                                name,
+                                "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                            )
+                        {
+                            continue;
+                        }
+                        *counts.entry(name.to_owned()).or_insert(0) += n;
+                    }
+                    let mut items: Vec<JsonValue> = counts
+                        .into_iter()
+                        .map(|(block, count)| serde_json::json!({ "block": block, "count": count }))
+                        .collect();
+                    items.sort_by(|a, b| {
+                        b["count"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            .cmp(&a["count"].as_u64().unwrap_or(0))
+                    });
+                    serde_json::to_string(&items).map_err(|e| js_err(&ctx, e))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "buildBlockCount",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<i32> {
+                let guard = st.borrow();
+                let schem = guard.get_schem(&id).map_err(|e| js_err(&ctx, e))?;
+                Ok(schem.total_blocks())
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "buildFlipX",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<bool> {
+                let mut guard = st.borrow_mut();
+                let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                entry
+                    .schem_mut()
+                    .flip_schematic_x()
+                    .map_err(|e| js_err(&ctx, e))?;
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "buildFlipZ",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<bool> {
+                let mut guard = st.borrow_mut();
+                let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                entry
+                    .schem_mut()
+                    .flip_schematic_z()
+                    .map_err(|e| js_err(&ctx, e))?;
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "buildTranslate",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, dx: i32, dy: i32, dz: i32| -> JsResult<bool> {
+                    let mut guard = st.borrow_mut();
+                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    entry
+                        .schem_mut()
+                        .translate_schematic(dx, dy, dz)
+                        .map_err(|e| js_err(&ctx, e))?;
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    // __flow build extensions
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "buildRotate",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, axis: String, deg: i32| -> JsResult<bool> {
+                    let mut guard = st.borrow_mut();
+                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    let schem = entry.schem_mut();
+                    match axis.as_str() {
+                        "x" => schem.rotate_schematic_x(deg),
+                        "z" => schem.rotate_schematic_z(deg),
+                        _ => schem.rotate_schematic_y(deg),
+                    }
+                    .map_err(|e| js_err(&ctx, e))?;
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "buildSetBlocks",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, positions: Array<'js>, block: String| -> JsResult<bool> {
+                    let mut guard = st.borrow_mut();
+                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    let norm = normalize_block_id(&block);
+                    let schem = entry.schem_mut();
+                    let state = BlockState::from_block_string(&norm)
+                        .unwrap_or_else(|_| BlockState::new(norm));
+                    for i in 0..positions.len() {
+                        let item: JsValue<'js> = positions.get(i)?;
+                        if let Some(arr) = item.as_array() {
+                            let x: i32 = arr.get(0)?;
+                            let y: i32 = arr.get(1)?;
+                            let z: i32 = arr.get(2)?;
+                            schem.set_block(x, y, z, &state);
+                        } else if let Some(obj) = item.as_object() {
+                            let x: i32 = obj.get("x")?;
+                            let y: i32 = obj.get("y")?;
+                            let z: i32 = obj.get("z")?;
+                            schem.set_block(x, y, z, &state);
+                        }
+                    }
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "buildSetBlockEntity",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id: String,
+                      x: i32,
+                      y: i32,
+                      z: i32,
+                      entity_id: String,
+                      snbt: String|
+                      -> JsResult<bool> {
+                    let mut guard = st.borrow_mut();
+                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    let compound =
+                        quartz_nbt::snbt::parse(&snbt).map_err(|e| js_err(&ctx, e))?;
+                    let nbt = NbtMap::from_quartz_nbt(&compound);
+                    let mut be = BlockEntity::new(normalize_block_id(&entity_id), (x, y, z));
+                    be.set_nbt(nbt);
+                    entry
+                        .schem_mut()
+                        .set_block_entity(BlockPosition { x, y, z }, be);
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "buildSetBarrelSignal",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id: String,
+                      x: i32,
+                      y: i32,
+                      z: i32,
+                      raw_signal: f64,
+                      raw_facing: String|
+                      -> JsResult<bool> {
+                    const BARREL_ITEMS: [i32; 16] = [
+                        0, 1, 124, 247, 371, 494, 618, 741, 865, 988, 1111, 1235, 1358, 1482, 1605,
+                        1728,
+                    ];
+                    let sig = raw_signal.round().clamp(0.0, 15.0) as usize;
+                    let facing = match raw_facing.as_str() {
+                        "down" | "north" | "south" | "east" | "west" => raw_facing.as_str(),
+                        _ => "up",
+                    };
+                    let mut rem = BARREL_ITEMS[sig];
+                    let mut slots = Vec::new();
+                    let mut slot = 0;
+                    while rem > 0 && slot < 27 {
+                        let cnt = rem.min(64);
+                        slots.push(format!(
+                            "{{Slot:{slot}b,id:\"minecraft:redstone\",count:{cnt}b,Count:{cnt}b}}"
+                        ));
+                        rem -= cnt;
+                        slot += 1;
+                    }
+                    let snbt = format!("{{Items:[{}]}}", slots.join(","));
+                    let compound =
+                        quartz_nbt::snbt::parse(&snbt).map_err(|e| js_err(&ctx, e))?;
+                    let nbt = NbtMap::from_quartz_nbt(&compound);
+                    let mut be = BlockEntity::new("minecraft:barrel".to_owned(), (x, y, z));
+                    be.set_nbt(nbt);
+
+                    let mut guard = st.borrow_mut();
+                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    let schem = entry.schem_mut();
+                    schem
+                        .set_block_from_string(
+                            x,
+                            y,
+                            z,
+                            &format!("minecraft:barrel[facing={facing},open=false]"),
+                        )
+                        .map_err(|e| js_err(&ctx, e))?;
+                    schem.set_block_entity(BlockPosition { x, y, z }, be);
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "decodeSchematic",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, raw: JsValue<'js>, format: String| -> JsResult<String> {
+                    let bytes: Vec<u8> = if let Some(ta) = raw.as_object().and_then(|o| TypedArray::<u8>::from_object(o.clone()).ok()) {
+                        unsafe { ta.as_bytes() }.unwrap_or(&[]).to_vec()
+                    } else if let Some(s) = raw.as_string() {
+                        let b64 = s.to_string()?;
+                        let clean: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+                        base64::engine::general_purpose::STANDARD
+                            .decode(clean)
+                            .map_err(|e| js_err(&ctx, e))?
+                    } else {
+                        return Err(js_err(&ctx, "Build.fromBytes expects Uint8Array or base64 string"));
+                    };
+                    let schem = match format.to_lowercase().as_str() {
+                        "schem" | "sponge" => schematic::from_schematic(&bytes)
+                            .map_err(|e| js_err(&ctx, e))?,
+                        "litematic" => litematic::from_litematic(&bytes)
+                            .map_err(|e| js_err(&ctx, e))?,
+                        _ => {
+                            let mgr = manager::get_manager();
+                            let guard = mgr.lock().map_err(|e| js_err(&ctx, e))?;
+                            guard.read(&bytes).map_err(|e| js_err(&ctx, e))?
+                        }
+                    };
+                    Ok(st.borrow_mut().insert_schematic(Arc::new(schem)))
+                },
+            )?,
+        )?;
+    }
+
+    Ok(())
+}
+
+// ── Grid2D ──────────────────────────────────────────────────────────────────
+
+fn install_grid_bindings<'js>(
+    ctx: &Ctx<'js>,
+    nuc: &Object<'js>,
+    flow: &Object<'js>,
+    store: Rc<RefCell<HostStore>>,
+) -> JsResult<()> {
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "gridCreate",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, w: i32, h: i32, fill: f64| -> JsResult<String> {
+                    let g = Grid2D::new(w.max(1) as usize, h.max(1) as usize, fill as f32)
+                        .map_err(|e| js_err(&ctx, e))?;
+                    Ok(st.borrow_mut().insert_grid(Arc::new(g)))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "gridFromField",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, fid: String, w: i32, h: i32, opts_json: String| -> JsResult<String> {
+                    let opts: JsonValue = serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
+                    let min_x = opts.get("minX").and_then(JsonValue::as_f64).unwrap_or(0.0) as f32;
+                    let min_z = opts.get("minZ").and_then(JsonValue::as_f64).unwrap_or(0.0) as f32;
+                    let y = opts.get("y").and_then(JsonValue::as_f64).unwrap_or(0.0) as f32;
+                    let step = opts.get("step").and_then(JsonValue::as_f64).unwrap_or(1.0) as f32;
+                    let field = st.borrow().get_field(&fid).map_err(|e| js_err(&ctx, e))?;
+                    let g = Grid2D::from_field(
+                        &field,
+                        min_x,
+                        min_z,
+                        w.max(1) as usize,
+                        h.max(1) as usize,
+                        y,
+                        step,
+                    )
+                    .map_err(|e| js_err(&ctx, e))?;
+                    Ok(st.borrow_mut().insert_grid(Arc::new(g)))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "gridWidth",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<u32> {
+                let g = st.borrow().get_grid(&id).map_err(|e| js_err(&ctx, e))?;
+                Ok(g.width() as u32)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "gridHeight",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<u32> {
+                let g = st.borrow().get_grid(&id).map_err(|e| js_err(&ctx, e))?;
+                Ok(g.height() as u32)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "gridReadBuf",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String| -> JsResult<TypedArray<'js, f32>> {
+                    let g = st.borrow().get_grid(&id).map_err(|e| js_err(&ctx, e))?;
+                    TypedArray::new(ctx.clone(), g.as_slice())
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "gridWriteBuf",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, w: i32, h: i32, arr: TypedArray<'js, f32>| -> JsResult<bool> {
+                    let slice = unsafe { arr.as_slice() };
+                    let g = Grid2D::from_slice(w.max(1) as usize, h.max(1) as usize, slice)
+                        .map_err(|e| js_err(&ctx, e))?;
+                    st.borrow_mut().grids.insert(id, Arc::new(g));
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "gridFromArray",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, w: i32, h: i32, arr: TypedArray<'js, f32>| -> JsResult<String> {
+                    let slice = unsafe { arr.as_slice() };
+                    let g = Grid2D::from_slice(w.max(1) as usize, h.max(1) as usize, slice)
+                        .map_err(|e| js_err(&ctx, e))?;
+                    Ok(st.borrow_mut().insert_grid(Arc::new(g)))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "gridToRgba",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, palette: String| -> JsResult<TypedArray<'js, u8>> {
+                    let g = st.borrow().get_grid(&id).map_err(|e| js_err(&ctx, e))?;
+                    let cmap = match palette.to_lowercase().as_str() {
+                        "grayscale" | "gray" => GridColormap::Grayscale,
+                        "terrain" => GridColormap::Terrain,
+                        "heatmap" | "magma" => GridColormap::Heatmap,
+                        _ => GridColormap::Viridis,
+                    };
+                    let rgba = g.to_rgba_bytes(cmap);
+                    TypedArray::new(ctx.clone(), rgba)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "gridNormalize",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<String> {
+                let g = st.borrow().get_grid(&id).map_err(|e| js_err(&ctx, e))?;
+                Ok(st.borrow_mut().insert_grid(Arc::new(g.normalize())))
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "gridClamp",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, lo: f64, hi: f64| -> JsResult<String> {
+                    let g = st.borrow().get_grid(&id).map_err(|e| js_err(&ctx, e))?;
+                    Ok(st
+                        .borrow_mut()
+                        .insert_grid(Arc::new(g.clamp(lo as f32, hi as f32))))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "gridScaleOffset",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, mul: f64, add: f64| -> JsResult<String> {
+                    let g = st.borrow().get_grid(&id).map_err(|e| js_err(&ctx, e))?;
+                    Ok(st
+                        .borrow_mut()
+                        .insert_grid(Arc::new(g.scale_offset(mul as f32, add as f32))))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "gridTerrace",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, steps: i32| -> JsResult<String> {
+                    let g = st.borrow().get_grid(&id).map_err(|e| js_err(&ctx, e))?;
+                    Ok(st
+                        .borrow_mut()
+                        .insert_grid(Arc::new(g.terrace(steps.max(1) as u32))))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "gridBlur",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, r: i32| -> JsResult<String> {
+                    let g = st.borrow().get_grid(&id).map_err(|e| js_err(&ctx, e))?;
+                    Ok(st
+                        .borrow_mut()
+                        .insert_grid(Arc::new(g.blur(r.max(0) as u32))))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "gridErode",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, iters: i32, talus: f64, rate: f64| -> JsResult<String> {
+                    let g = st.borrow().get_grid(&id).map_err(|e| js_err(&ctx, e))?;
+                    Ok(st.borrow_mut().insert_grid(Arc::new(g.erode(
+                        iters.max(0) as u32,
+                        talus as f32,
+                        rate as f32,
+                    ))))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "gridCombine",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, a_id: String, b_id: String, op: String, t: f64| -> JsResult<String> {
+                    let a = st.borrow().get_grid(&a_id).map_err(|e| js_err(&ctx, e))?;
+                    let b = st.borrow().get_grid(&b_id).map_err(|e| js_err(&ctx, e))?;
+                    let res = match op.as_str() {
+                        "add" => a.add_grid(&b),
+                        "sub" => a.sub_grid(&b),
+                        "mul" => a.mul_grid(&b),
+                        "min" => a.min_grid(&b),
+                        "max" => a.max_grid(&b),
+                        _ => a.lerp_grid(&b, t as f32),
+                    }
+                    .map_err(|e| js_err(&ctx, e))?;
+                    Ok(st.borrow_mut().insert_grid(Arc::new(res)))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "gridToHeightmap",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, opts_json: String| -> JsResult<String> {
+                    let opts: JsonValue = serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
+                    let amp = opts.get("amplitude").and_then(JsonValue::as_f64).unwrap_or(24.0) as f32;
+                    let base_y = opts.get("baseY").and_then(JsonValue::as_i64).unwrap_or(0) as i32;
+                    let water_y = opts.get("waterY").and_then(JsonValue::as_i64).unwrap_or(6) as i32;
+                    let surface = normalize_block_id(
+                        opts.get("surface").and_then(JsonValue::as_str).unwrap_or("grass_block"),
+                    );
+                    let subsurface = normalize_block_id(
+                        opts.get("subsurface").and_then(JsonValue::as_str).unwrap_or("dirt"),
+                    );
+                    let deep = normalize_block_id(
+                        opts.get("deep").and_then(JsonValue::as_str).unwrap_or("stone"),
+                    );
+                    let water = match opts.get("water") {
+                        Some(JsonValue::Bool(false)) => String::new(),
+                        Some(JsonValue::String(s)) => normalize_block_id(s),
+                        _ => "minecraft:water".to_owned(),
+                    };
+                    let g = st.borrow().get_grid(&id).map_err(|e| js_err(&ctx, e))?;
+                    let schem = g
+                        .to_schematic_heightmap(amp, base_y, water_y, &surface, &subsurface, &deep, &water)
+                        .map_err(|e| js_err(&ctx, e))?;
+                    Ok(st.borrow_mut().insert_schematic(Arc::new(schem)))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "gridToBiomes",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, mid: String, opts_json: String| -> JsResult<String> {
+                    let opts: JsonValue = serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
+                    let amp = opts.get("amplitude").and_then(JsonValue::as_f64).unwrap_or(28.0) as f32;
+                    let base_y = opts.get("baseY").and_then(JsonValue::as_i64).unwrap_or(0) as i32;
+                    let water_y = opts.get("waterY").and_then(JsonValue::as_i64).unwrap_or(8) as i32;
+                    let water = match opts.get("water") {
+                        Some(JsonValue::Bool(false)) => String::new(),
+                        Some(JsonValue::String(s)) => normalize_block_id(s),
+                        _ => "minecraft:water".to_owned(),
+                    };
+                    let mut rules = Vec::new();
+                    if let Some(arr) = opts.get("biomes").and_then(JsonValue::as_array) {
+                        for item in arr {
+                            let surface = normalize_block_id(
+                                item.get("surface").and_then(JsonValue::as_str).unwrap_or("grass_block"),
+                            );
+                            let subsurface = item
+                                .get("subsurface")
+                                .and_then(JsonValue::as_str)
+                                .map(normalize_block_id);
+                            let deep = item
+                                .get("deep")
+                                .and_then(JsonValue::as_str)
+                                .map(normalize_block_id);
+                            let underwater_floor = item
+                                .get("underwater_floor")
+                                .and_then(JsonValue::as_str)
+                                .map(normalize_block_id);
+                            rules.push(BiomeRule {
+                                min_elev: item.get("min_elev").and_then(JsonValue::as_f64).map(|v| v as f32),
+                                max_elev: item.get("max_elev").and_then(JsonValue::as_f64).map(|v| v as f32),
+                                min_moist: item.get("min_moist").and_then(JsonValue::as_f64).map(|v| v as f32),
+                                max_moist: item.get("max_moist").and_then(JsonValue::as_f64).map(|v| v as f32),
+                                surface,
+                                subsurface,
+                                deep,
+                                subsurface_depth: item
+                                    .get("subsurface_depth")
+                                    .and_then(JsonValue::as_i64)
+                                    .map(|v| v as i32),
+                                underwater_floor,
+                            });
+                        }
+                    }
+                    let elev = st.borrow().get_grid(&id).map_err(|e| js_err(&ctx, e))?;
+                    let moist = st.borrow().get_grid(&mid).map_err(|e| js_err(&ctx, e))?;
+                    let schem = elev
+                        .to_schematic_biomes(&moist, amp, base_y, water_y, &water, &rules)
+                        .map_err(|e| js_err(&ctx, e))?;
+                    Ok(st.borrow_mut().insert_schematic(Arc::new(schem)))
+                },
+            )?,
+        )?;
+    }
+
+    Ok(())
+}
+
+// ── Field, Material, VoxelPipeline ──────────────────────────────────────────
+
+fn install_field_material_bindings<'js>(
+    ctx: &Ctx<'js>,
+    nuc: &Object<'js>,
+    store: Rc<RefCell<HostStore>>,
+) -> JsResult<()> {
+    macro_rules! field_ctor {
+        ($name:literal, $closure:expr) => {{
+            let st = Rc::clone(&store);
+            nuc.set(
+                $name,
+                Function::new(ctx.clone(), $closure(st))?,
+            )?;
+        }};
+    }
+
+    field_ctor!("fieldSphere", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, r: f64| -> JsResult<String> {
+        let f = Field::sphere(r as f32).map_err(|e| js_err(&ctx, e))?;
+        Ok(st.borrow_mut().insert_field(Arc::new(f)))
+    });
+    field_ctor!("fieldBox", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, hx: f64, hy: f64, hz: f64, round: f64| -> JsResult<String> {
+        let f = Field::box_shape([hx as f32, hy as f32, hz as f32], round as f32).map_err(|e| js_err(&ctx, e))?;
+        Ok(st.borrow_mut().insert_field(Arc::new(f)))
+    });
+    field_ctor!("fieldEllipsoid", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, rx: f64, ry: f64, rz: f64| -> JsResult<String> {
+        let f = Field::ellipsoid([rx as f32, ry as f32, rz as f32]).map_err(|e| js_err(&ctx, e))?;
+        Ok(st.borrow_mut().insert_field(Arc::new(f)))
+    });
+    field_ctor!("fieldCylinder", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, r: f64, hh: f64| -> JsResult<String> {
+        let f = Field::capped_cylinder(r as f32, hh as f32).map_err(|e| js_err(&ctx, e))?;
+        Ok(st.borrow_mut().insert_field(Arc::new(f)))
+    });
+    field_ctor!("fieldTorus", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, maj: f64, min: f64| -> JsResult<String> {
+        let f = Field::torus(maj as f32, min as f32).map_err(|e| js_err(&ctx, e))?;
+        Ok(st.borrow_mut().insert_field(Arc::new(f)))
+    });
+    field_ctor!("fieldPerlin2", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, freq: f64, seed: i32, octaves: i32| -> JsResult<String> {
+        let f = Field::perlin_fbm2(freq as f32, seed, octaves.max(1) as u32).map_err(|e| js_err(&ctx, e))?;
+        Ok(st.borrow_mut().insert_field(Arc::new(f)))
+    });
+    field_ctor!("fieldPerlin3", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, freq: f64, seed: i32, octaves: i32| -> JsResult<String> {
+        let f = Field::perlin_fbm3(freq as f32, seed, octaves.max(1) as u32).map_err(|e| js_err(&ctx, e))?;
+        Ok(st.borrow_mut().insert_field(Arc::new(f)))
+    });
+    field_ctor!("fieldExpr", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, src: String, bounds_json: String| -> JsResult<String> {
+        let bounds = if !bounds_json.is_empty() {
+            let arr: Vec<f32> = serde_json::from_str(&bounds_json).unwrap_or_default();
+            if arr.len() == 6 {
+                Some(Aabb { min: [arr[0], arr[1], arr[2]], max: [arr[3], arr[4], arr[5]] })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let f = Field::expr_with(&src, &[], bounds, DistanceKind::Implicit).map_err(|e| js_err(&ctx, e))?;
+        Ok(st.borrow_mut().insert_field(Arc::new(f)))
+    });
+    field_ctor!("fieldTranslate", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, id: String, dx: f64, dy: f64, dz: f64| -> JsResult<String> {
+        let f = st.borrow().get_field(&id).map_err(|e| js_err(&ctx, e))?;
+        let out = f.translate([dx as f32, dy as f32, dz as f32]).map_err(|e| js_err(&ctx, e))?;
+        Ok(st.borrow_mut().insert_field(Arc::new(out)))
+    });
+    field_ctor!("fieldRotate", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, id: String, rx: f64, ry: f64, rz: f64| -> JsResult<String> {
+        let f = st.borrow().get_field(&id).map_err(|e| js_err(&ctx, e))?;
+        let out = f.rotate([rx as f32, ry as f32, rz as f32]).map_err(|e| js_err(&ctx, e))?;
+        Ok(st.borrow_mut().insert_field(Arc::new(out)))
+    });
+    field_ctor!("fieldScale", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, id: String, sc: f64| -> JsResult<String> {
+        let f = st.borrow().get_field(&id).map_err(|e| js_err(&ctx, e))?;
+        let out = f.scale(sc as f32).map_err(|e| js_err(&ctx, e))?;
+        Ok(st.borrow_mut().insert_field(Arc::new(out)))
+    });
+    field_ctor!("fieldShell", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, id: String, t: f64| -> JsResult<String> {
+        let f = st.borrow().get_field(&id).map_err(|e| js_err(&ctx, e))?;
+        let out = f.shell(t as f32).map_err(|e| js_err(&ctx, e))?;
+        Ok(st.borrow_mut().insert_field(Arc::new(out)))
+    });
+    field_ctor!("fieldAddConst", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, id: String, v: f64| -> JsResult<String> {
+        let f = st.borrow().get_field(&id).map_err(|e| js_err(&ctx, e))?;
+        let c = Field::constant(v as f32).map_err(|e| js_err(&ctx, e))?;
+        let out = f.add(&c);
+        Ok(st.borrow_mut().insert_field(Arc::new(out)))
+    });
+    field_ctor!("fieldDisplace", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, id: String, nid: String, amp: f64| -> JsResult<String> {
+        let f = st.borrow().get_field(&id).map_err(|e| js_err(&ctx, e))?;
+        let n = st.borrow().get_field(&nid).map_err(|e| js_err(&ctx, e))?;
+        let out = f.displace(&n, amp as f32).map_err(|e| js_err(&ctx, e))?;
+        Ok(st.borrow_mut().insert_field(Arc::new(out)))
+    });
+    field_ctor!("fieldUnion", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, a: String, b: String| -> JsResult<String> {
+        let fa = st.borrow().get_field(&a).map_err(|e| js_err(&ctx, e))?;
+        let fb = st.borrow().get_field(&b).map_err(|e| js_err(&ctx, e))?;
+        Ok(st.borrow_mut().insert_field(Arc::new(fa.union(&fb))))
+    });
+    field_ctor!("fieldSmoothUnion", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, a: String, b: String, k: f64| -> JsResult<String> {
+        let fa = st.borrow().get_field(&a).map_err(|e| js_err(&ctx, e))?;
+        let fb = st.borrow().get_field(&b).map_err(|e| js_err(&ctx, e))?;
+        let out = fa.smooth_union(&fb, k as f32).map_err(|e| js_err(&ctx, e))?;
+        Ok(st.borrow_mut().insert_field(Arc::new(out)))
+    });
+    field_ctor!("fieldSubtract", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, a: String, b: String| -> JsResult<String> {
+        let fa = st.borrow().get_field(&a).map_err(|e| js_err(&ctx, e))?;
+        let fb = st.borrow().get_field(&b).map_err(|e| js_err(&ctx, e))?;
+        Ok(st.borrow_mut().insert_field(Arc::new(fa.subtract(&fb))))
+    });
+    field_ctor!("fieldIntersect", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, a: String, b: String| -> JsResult<String> {
+        let fa = st.borrow().get_field(&a).map_err(|e| js_err(&ctx, e))?;
+        let fb = st.borrow().get_field(&b).map_err(|e| js_err(&ctx, e))?;
+        Ok(st.borrow_mut().insert_field(Arc::new(fa.intersect(&fb))))
+    });
+    field_ctor!("fieldTag", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, id: String, t: i32| -> JsResult<String> {
+        let f = st.borrow().get_field(&id).map_err(|e| js_err(&ctx, e))?;
+        let out = f.tag(t.clamp(1, u16::MAX as i32) as u16).map_err(|e| js_err(&ctx, e))?;
+        Ok(st.borrow_mut().insert_field(Arc::new(out)))
+    });
+
+    // Materials
+    field_ctor!("matSolid", |st: Rc<RefCell<HostStore>>| move |_ctx: Ctx<'js>, block: String| -> JsResult<String> {
+        let mat = Material::solid(normalize_block_id(&block));
+        Ok(st.borrow_mut().insert_material(Arc::new(mat)))
+    });
+    field_ctor!("matWeighted", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, blocks_json: String, weights_json: String, seed: i32| -> JsResult<String> {
+        let blocks: Vec<String> = serde_json::from_str(&blocks_json).map_err(|e| js_err(&ctx, e))?;
+        let weights: Vec<f32> = serde_json::from_str(&weights_json).map_err(|e| js_err(&ctx, e))?;
+        let entries: Vec<(BlockState, f32)> = blocks
+            .into_iter()
+            .zip(weights)
+            .map(|(b, w)| {
+                let nb = normalize_block_id(&b);
+                let state = BlockState::from_block_string(&nb).unwrap_or_else(|_| BlockState::new(nb));
+                (state, w)
+            })
+            .collect();
+        let mat = Material::weighted(entries, seed).map_err(|e| js_err(&ctx, e))?;
+        Ok(st.borrow_mut().insert_material(Arc::new(mat)))
+    });
+    field_ctor!("matOklabGradient", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, color_a: String, color_b: String, opts_json: String| -> JsResult<String> {
+        let opts: JsonValue = serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
+        let fam = opts.get("family").and_then(JsonValue::as_str).unwrap_or("concrete");
+        let mut pal = preset_to_palette(fam);
+        if opts.get("dither").and_then(JsonValue::as_bool).unwrap_or(true) {
+            pal = pal.dithered();
+        }
+        let axis = opts.get("axis").and_then(JsonValue::as_str).unwrap_or("y").to_lowercase();
+        let chan = match axis.as_str() {
+            "x" => Channel::WorldX,
+            "z" => Channel::WorldZ,
+            _ => Channel::WorldY,
+        };
+        let lo = opts.get("min").and_then(JsonValue::as_f64).unwrap_or(-10.0) as f32;
+        let hi = opts.get("max").and_then(JsonValue::as_f64).unwrap_or(10.0) as f32;
+        let ca = parse_hex_rgb(&color_a);
+        let cb = parse_hex_rgb(&color_b);
+        let stops = vec![
+            GradientStop { position: 0.0, color: ExtendedColorData::from_rgb(ca[0], ca[1], ca[2]) },
+            GradientStop { position: 1.0, color: ExtendedColorData::from_rgb(cb[0], cb[1], cb[2]) },
+        ];
+        let mat = Material::channel_gradient(chan, stops, lo, hi, Arc::new(pal), InterpolationSpace::Oklab)
+            .map_err(|e| js_err(&ctx, e))?;
+        Ok(st.borrow_mut().insert_material(Arc::new(mat)))
+    });
+    field_ctor!("matIslandTerrain", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>| -> JsResult<String> {
+        let top_cond = Condition::exposed_face(face_mask::TOP, false)
+            .and(Condition::slope_range(Some(0.0), Some(0.7)));
+        let dirt_cond = Condition::depth_below_surface(Some(1), Some(2));
+        let stone_mix = Material::weighted(
+            vec![
+                (BlockState::new("minecraft:stone"), 0.64),
+                (BlockState::new("minecraft:cobblestone"), 0.20),
+                (BlockState::new("minecraft:andesite"), 0.16),
+            ],
+            31,
+        )
+        .map_err(|e| js_err(&ctx, e))?;
+        let mat = Material::layered(
+            vec![
+                MaterialLayer { condition: top_cond, material: Material::solid("minecraft:grass_block") },
+                MaterialLayer { condition: dirt_cond, material: Material::solid("minecraft:dirt") },
+            ],
+            Some(stone_mix),
+        );
+        Ok(st.borrow_mut().insert_material(Arc::new(mat)))
+    });
+    field_ctor!("matTagMatcher", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, cases_json: String, blend: bool| -> JsResult<String> {
+        let raw: HashMap<String, String> = serde_json::from_str(&cases_json).map_err(|e| js_err(&ctx, e))?;
+        let mut cases = Vec::with_capacity(raw.len());
+        {
+            let guard = st.borrow();
+            for (k, mid) in raw {
+                if let Ok(tag) = k.parse::<u16>() {
+                    let m = guard.get_material(&mid).map_err(|e| js_err(&ctx, e))?;
+                    cases.push((tag, m.as_ref().clone()));
+                }
+            }
+        }
+        let mat = Material::match_tag(cases, Material::solid("minecraft:stone"), blend, 41);
+        Ok(st.borrow_mut().insert_material(Arc::new(mat)))
+    });
+    field_ctor!("voxelize", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, fid: String, mid: String, opts_json: String| -> JsResult<String> {
+        let opts: JsonValue = serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
+        let name = opts.get("name").and_then(JsonValue::as_str).unwrap_or("sdf_build");
+        let bounds = if let Some(arr) = opts.get("bounds").and_then(JsonValue::as_array) {
+            if arr.len() == 6 {
+                let min = [
+                    arr[0].as_f64().unwrap_or(0.0) as i32,
+                    arr[1].as_f64().unwrap_or(0.0) as i32,
+                    arr[2].as_f64().unwrap_or(0.0) as i32,
+                ];
+                let max = [
+                    arr[3].as_f64().unwrap_or(0.0) as i32,
+                    arr[4].as_f64().unwrap_or(0.0) as i32,
+                    arr[5].as_f64().unwrap_or(0.0) as i32,
+                ];
+                Some(SampleBounds::new(min, max).map_err(|e| js_err(&ctx, e))?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let field = st.borrow().get_field(&fid).map_err(|e| js_err(&ctx, e))?;
+        let mat = st.borrow().get_material(&mid).map_err(|e| js_err(&ctx, e))?;
+        let pipe = VoxelPipeline::new(field.as_ref().clone(), mat.as_ref().clone());
+        let schem = pipe.to_schematic(bounds, name).map_err(|e| js_err(&ctx, e))?;
+        Ok(st.borrow_mut().insert_schematic(Arc::new(schem)))
+    });
+
+    Ok(())
+}
+
+// ── Palette, Sim, BuildAnimation ────────────────────────────────────────────
+
+fn install_palette_sim_anim_bindings<'js>(
+    ctx: &Ctx<'js>,
+    nuc: &Object<'js>,
+    flow: &Object<'js>,
+    store: Rc<RefCell<HostStore>>,
+) -> JsResult<()> {
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "palPreset",
+            Function::new(ctx.clone(), move |name: String| -> String {
+                let pal = preset_to_palette(&name);
+                st.borrow_mut().insert_palette(Arc::new(pal))
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "palFromBlocks",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, json: String| -> JsResult<String> {
+                let ids: Vec<String> = serde_json::from_str(&json).map_err(|e| js_err(&ctx, e))?;
+                let norm: Vec<String> = ids.iter().map(|s| normalize_block_id(s)).collect();
+                let pal = BlockPalette::from_block_ids(norm.iter().map(String::as_str));
+                Ok(st.borrow_mut().insert_palette(Arc::new(pal)))
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "palClosest",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, r: i32, g: i32, b: i32| -> JsResult<String> {
+                    let pal = st.borrow().get_palette(&id).map_err(|e| js_err(&ctx, e))?;
+                    let target = ExtendedColorData::from_rgb(
+                        r.clamp(0, 255) as u8,
+                        g.clamp(0, 255) as u8,
+                        b.clamp(0, 255) as u8,
+                    );
+                    Ok(pal
+                        .find_closest(&target)
+                        .unwrap_or_else(|| "minecraft:stone".to_owned()))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "palImageToSchematic",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id: String,
+                      rgba: TypedArray<'js, u8>,
+                      w: i32,
+                      h: i32,
+                      opts_json: String|
+                      -> JsResult<String> {
+                    let opts: JsonValue = serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
+                    let pal = st.borrow().get_palette(&id).map_err(|e| js_err(&ctx, e))?;
+                    let bytes = unsafe { rgba.as_bytes() }
+                        .ok_or_else(|| js_err(&ctx, "detached Uint8Array"))?;
+                    let orient = match opts
+                        .get("orientation")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("wall_xy")
+                        .to_lowercase()
+                        .as_str()
+                    {
+                        "floor_xz" | "floor" => ImageOrientation::FloorXz,
+                        "wall_zy" => ImageOrientation::WallZy,
+                        _ => ImageOrientation::WallXy,
+                    };
+                    let dither = match opts
+                        .get("dither")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("floyd_steinberg")
+                        .to_lowercase()
+                        .as_str()
+                    {
+                        "none" | "off" => ImageDither::None,
+                        "bayer4" | "bayer" => ImageDither::Bayer4,
+                        _ => ImageDither::FloydSteinberg,
+                    };
+                    let alpha = opts
+                        .get("alphaThreshold")
+                        .and_then(JsonValue::as_u64)
+                        .unwrap_or(128)
+                        .min(255) as u8;
+                    let schem = quantize_rgba_to_schematic(
+                        &pal,
+                        bytes,
+                        w.max(1) as usize,
+                        h.max(1) as usize,
+                        orient,
+                        dither,
+                        alpha,
+                    )
+                    .map_err(|e| js_err(&ctx, e))?;
+                    Ok(st.borrow_mut().insert_schematic(Arc::new(schem)))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "palForMaterial",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, translucent: bool| -> JsResult<String> {
+                    let pal = st.borrow().get_palette(&id).map_err(|e| js_err(&ctx, e))?;
+                    let filtered = pal.for_material(translucent);
+                    Ok(st.borrow_mut().insert_palette(Arc::new(filtered)))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "palLen",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<u32> {
+                let pal = st.borrow().get_palette(&id).map_err(|e| js_err(&ctx, e))?;
+                Ok(pal.len() as u32)
+            })?,
+        )?;
+    }
+
+    // Sim
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "simCreate",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, bid: String, settle: String| -> JsResult<String> {
+                    let schem = Arc::clone(st.borrow().get_schem(&bid).map_err(|e| js_err(&ctx, e))?);
+                    let sim = TickSim::from_schematic(&schem, SimSettleMode::parse(&settle))
+                        .map_err(|e| js_err(&ctx, e))?;
+                    Ok(st.borrow_mut().insert_sim(Arc::new(Mutex::new(sim))))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "simUse",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, x: i32, y: i32, z: i32| -> JsResult<bool> {
+                    let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                    let mut g = sim.lock().map_err(|e| js_err(&ctx, e))?;
+                    g.use_block(x, y, z);
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "simPlace",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, x: i32, y: i32, z: i32, state: String| -> JsResult<String> {
+                    let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                    let mut g = sim.lock().map_err(|e| js_err(&ctx, e))?;
+                    g.place_block(x, y, z, &state).map_err(|e| js_err(&ctx, e))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "simStep",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, ticks: i32| -> JsResult<String> {
+                    let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                    let mut g = sim.lock().map_err(|e| js_err(&ctx, e))?;
+                    let r = g.step(ticks.max(0) as u64);
+                    Ok(format!(
+                        "{{\"tick\":{},\"changes\":{},\"quiescent\":{}}}",
+                        r.tick, r.changes, r.quiescent
+                    ))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "simSettle",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, budget: i32| -> JsResult<String> {
+                    let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                    let mut g = sim.lock().map_err(|e| js_err(&ctx, e))?;
+                    let r = g.settle(budget.max(0) as u64);
+                    Ok(format!(
+                        "{{\"tick\":{},\"changes\":{},\"quiescent\":{}}}",
+                        r.tick, r.changes, r.quiescent
+                    ))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "simGet",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, x: i32, y: i32, z: i32| -> JsResult<String> {
+                    let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                    let g = sim.lock().map_err(|e| js_err(&ctx, e))?;
+                    Ok(g.get_block(x, y, z))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        nuc.set(
+            "simBake",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, name: String| -> JsResult<String> {
+                    let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                    let schem = sim.lock().map_err(|e| js_err(&ctx, e))?.bake(&name);
+                    Ok(st.borrow_mut().insert_schematic(Arc::new(schem)))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simRecordTimeline",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<bool> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                sim.lock().map_err(|e| js_err(&ctx, e))?.record_timeline();
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simStopTimeline",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<bool> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                sim.lock().map_err(|e| js_err(&ctx, e))?.stop_timeline();
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simTickCount",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<f64> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                Ok(sim.lock().map_err(|e| js_err(&ctx, e))?.tick_count() as f64)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simMachineGraphJson",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<String> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                let json = sim.lock().map_err(|e| js_err(&ctx, e))?.machine_graph_json();
+                Ok(json)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simTimelineActivityJson",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<String> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                let json = sim
+                    .lock()
+                    .map_err(|e| js_err(&ctx, e))?
+                    .timeline_activity_json();
+                Ok(json)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simBakeTo",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, bid: String| -> JsResult<u32> {
+                    let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                    let mut guard = st.borrow_mut();
+                    let entry = guard.get_schem_entry_mut(&bid).map_err(|e| js_err(&ctx, e))?;
+                    let changed = sim
+                        .lock()
+                        .map_err(|e| js_err(&ctx, e))?
+                        .bake_to(entry.schem_mut());
+                    Ok(changed)
+                },
+            )?,
+        )?;
+    }
+
+    // BuildAnimation
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "animCreate",
+            Function::new(ctx.clone(), move |name: String| -> String {
+                st.borrow_mut()
+                    .insert_animation(Arc::new(Mutex::new(BuildAnimation::new(name))))
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "animSetDropAndPop",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, duration_ms: f64, height: f64| -> JsResult<bool> {
+                    let anim = st.borrow().get_anim(&id).map_err(|e| js_err(&ctx, e))?;
+                    anim.lock()
+                        .map_err(|e| js_err(&ctx, e))?
+                        .set_default_effect(anim_presets::drop_and_pop(duration_ms as f32, height as f32));
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "animSetStepMs",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, ms: f64| -> JsResult<bool> {
+                    let anim = st.borrow().get_anim(&id).map_err(|e| js_err(&ctx, e))?;
+                    anim.lock()
+                        .map_err(|e| js_err(&ctx, e))?
+                        .set_step_ms(ms as f32);
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "animSetBlock",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, x: i32, y: i32, z: i32, block: String| -> JsResult<bool> {
+                    let anim = st.borrow().get_anim(&id).map_err(|e| js_err(&ctx, e))?;
+                    anim.lock()
+                        .map_err(|e| js_err(&ctx, e))?
+                        .set_block(x, y, z, &normalize_block_id(&block))
+                        .map_err(|e| js_err(&ctx, e))?;
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "animGroupCount",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<u32> {
+                let anim = st.borrow().get_anim(&id).map_err(|e| js_err(&ctx, e))?;
+                Ok(anim.lock().map_err(|e| js_err(&ctx, e))?.groups().len() as u32)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "animDurationMs",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<f64> {
+                let anim = st.borrow().get_anim(&id).map_err(|e| js_err(&ctx, e))?;
+                Ok(anim.lock().map_err(|e| js_err(&ctx, e))?.duration_ms() as f64)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "animFrameJson",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, t_ms: f64| -> JsResult<String> {
+                    let anim = st.borrow().get_anim(&id).map_err(|e| js_err(&ctx, e))?;
+                    let frame = anim.lock().map_err(|e| js_err(&ctx, e))?.frame_at(t_ms as f32);
+                    serde_json::to_string(&frame).map_err(|e| js_err(&ctx, e))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "animToBuild",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<String> {
+                let anim = st.borrow().get_anim(&id).map_err(|e| js_err(&ctx, e))?;
+                let cloned = anim.lock().map_err(|e| js_err(&ctx, e))?.schematic().clone();
+                Ok(st.borrow_mut().insert_schematic(Arc::new(cloned)))
+            })?,
+        )?;
+    }
+
+    Ok(())
+}
+
+// ── Blocks, Bytes, Schemati, Progress, Logger ───────────────────────────────
+
+fn install_blocks_bytes_schemati_bindings<'js>(
+    ctx: &Ctx<'js>,
+    flow: &Object<'js>,
+    store: Rc<RefCell<HostStore>>,
+) -> JsResult<()> {
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "progress",
+            Function::new(ctx.clone(), move |percent: f64, message: String| {
+                st.borrow().providers.on_progress(percent, &message);
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "log",
+            Function::new(ctx.clone(), move |level: String, message: String| {
+                st.borrow().providers.on_log(&level, &message);
+            })?,
+        )?;
+    }
+
+    // Bytes helpers (zero-base64 overhead with TypedArray<u8>)
+    flow.set(
+        "bytesFromBase64",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, b64: String| -> JsResult<TypedArray<'js, u8>> {
+                let clean: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(clean)
+                    .map_err(|e| js_err(&ctx, e))?;
+                TypedArray::new(ctx.clone(), bytes)
+            },
+        )?,
+    )?;
+
+    flow.set(
+        "bytesToBase64",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, arr: TypedArray<'js, u8>| -> JsResult<String> {
+                let bytes = unsafe { arr.as_bytes() }
+                    .ok_or_else(|| js_err(&ctx, "detached Uint8Array"))?;
+                Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+            },
+        )?,
+    )?;
+
+    flow.set(
+        "bytesFromUtf8",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, text: String| -> JsResult<TypedArray<'js, u8>> {
+                TypedArray::new(ctx.clone(), text.into_bytes())
+            },
+        )?,
+    )?;
+
+    flow.set(
+        "bytesToUtf8",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, arr: TypedArray<'js, u8>| -> JsResult<String> {
+                let bytes = unsafe { arr.as_bytes() }
+                    .ok_or_else(|| js_err(&ctx, "detached Uint8Array"))?;
+                Ok(String::from_utf8_lossy(bytes).into_owned())
+            },
+        )?,
+    )?;
+
+    // Blocks.*
+    flow.set(
+        "blocksImage",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, raw: TypedArray<'js, u8>, width: i32| -> JsResult<Object<'js>> {
+                let bytes = unsafe { raw.as_bytes() }
+                    .ok_or_else(|| js_err(&ctx, "detached Uint8Array"))?;
+                let img = decode_image_bytes(
+                    bytes,
+                    if width > 0 { Some(width as u32) } else { None },
+                )
+                .map_err(|e| js_err(&ctx, e))?;
+                let obj = Object::new(ctx.clone())?;
+                obj.set("width", img.width)?;
+                obj.set("height", img.height)?;
+                obj.set("data", TypedArray::new(ctx.clone(), img.data)?)?;
+                Ok(obj)
+            },
+        )?,
+    )?;
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "blocksSkin",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, username: String| -> JsResult<Object<'js>> {
+                    let img: RgbaImage = st
+                        .borrow()
+                        .providers
+                        .fetch_skin(&username)
+                        .map_err(|e| js_err(&ctx, e))?;
+                    let obj = Object::new(ctx.clone())?;
+                    obj.set("width", img.width)?;
+                    obj.set("height", img.height)?;
+                    obj.set("slim", false)?;
+                    obj.set("data", TypedArray::new(ctx.clone(), img.data)?)?;
+                    Ok(obj)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "blocksPalette",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, choice_json: String| -> JsResult<String> {
+                    let choice: JsonValue =
+                        serde_json::from_str(&choice_json).unwrap_or(JsonValue::Null);
+                    let (pal, ids, replace) = resolve_palette_choice(&choice);
+                    let pid = st.borrow_mut().insert_palette(Arc::new(pal));
+                    serde_json::to_string(&serde_json::json!({
+                        "paletteId": pid,
+                        "ids": ids,
+                        "replace": replace,
+                    }))
+                    .map_err(|e| js_err(&ctx, e))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "blocksPixelArt",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      rgba: TypedArray<'js, u8>,
+                      w: i32,
+                      h: i32,
+                      pal_id: String,
+                      opts_json: String|
+                      -> JsResult<String> {
+                    let opts: JsonValue = serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
+                    let pal = if pal_id.is_empty() {
+                        Arc::new(BlockPalette::new_solid())
+                    } else {
+                        st.borrow().get_palette(&pal_id).map_err(|e| js_err(&ctx, e))?
+                    };
+                    let bytes = unsafe { rgba.as_bytes() }
+                        .ok_or_else(|| js_err(&ctx, "detached Uint8Array"))?;
+                    let orient = match opts
+                        .get("orientation")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("wall_xy")
+                        .to_lowercase()
+                        .as_str()
+                    {
+                        "floor_xz" | "floor" => ImageOrientation::FloorXz,
+                        "wall_zy" => ImageOrientation::WallZy,
+                        _ => ImageOrientation::WallXy,
+                    };
+                    let dither = match opts
+                        .get("dither")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("floyd_steinberg")
+                        .to_lowercase()
+                        .as_str()
+                    {
+                        "none" | "off" => ImageDither::None,
+                        "bayer4" | "bayer" => ImageDither::Bayer4,
+                        _ => ImageDither::FloydSteinberg,
+                    };
+                    let alpha = opts
+                        .get("alphaThreshold")
+                        .and_then(JsonValue::as_u64)
+                        .unwrap_or(128)
+                        .min(255) as u8;
+                    let mut schem = quantize_rgba_to_schematic(
+                        &pal,
+                        bytes,
+                        w.max(1) as usize,
+                        h.max(1) as usize,
+                        orient,
+                        dither,
+                        alpha,
+                    )
+                    .map_err(|e| js_err(&ctx, e))?;
+                    if let Some(rep) = opts.get("replace").and_then(JsonValue::as_object)
+                        && !rep.is_empty() {
+                            let map: HashMap<String, BlockState> = rep
+                                .iter()
+                                .filter_map(|(k, v)| {
+                                    v.as_str().map(|vs| {
+                                        let nv = normalize_block_id(vs);
+                                        let st = BlockState::from_block_string(&nv)
+                                            .unwrap_or_else(|_| BlockState::new(nv));
+                                        (normalize_block_id(k), st)
+                                    })
+                                })
+                                .collect();
+                            let edits: Vec<_> = schem
+                                .iter_blocks()
+                                .filter_map(|(p, b)| map.get(b.get_name()).map(|to| (p, to.clone())))
+                                .collect();
+                            for (p, to) in edits {
+                                schem.set_block(p.x, p.y, p.z, &to);
+                            }
+                        }
+                    Ok(st.borrow_mut().insert_schematic(Arc::new(schem)))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "blocksMeasure",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, bid: String| -> JsResult<String> {
+                let guard = st.borrow();
+                let schem = guard.get_schem(&bid).map_err(|e| js_err(&ctx, e))?;
+                let (dx, dy, dz) = schem.get_tight_dimensions();
+                let mut blocks_used: HashMap<String, usize> = HashMap::new();
+                for (state, n) in schem.count_block_types() {
+                    let name = state.get_name();
+                    if matches!(
+                        name,
+                        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                    ) {
+                        continue;
+                    }
+                    *blocks_used.entry(name.to_owned()).or_insert(0) += n;
+                }
+                let count = schem.total_blocks();
+                let palette_size = blocks_used.len();
+                serde_json::to_string(&serde_json::json!({
+                    "dimensions": [dx, dy, dz],
+                    "block_count": count,
+                    "blocks_used": blocks_used,
+                    "palette_size": palette_size,
+                    "placed": count,
+                }))
+                .map_err(|e| js_err(&ctx, e))
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "blocksExport",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, bid: String, format: String| -> JsResult<Object<'js>> {
+                    let schem = Arc::clone(st.borrow().get_schem(&bid).map_err(|e| js_err(&ctx, e))?);
+                    let art = export_value(&crate::value::FlowValue::Schematic(schem), &format, "output")
+                        .map_err(|e| js_err(&ctx, e))?;
+                    let obj = Object::new(ctx.clone())?;
+                    obj.set("format", art.format)?;
+                    obj.set("filename", art.filename)?;
+                    obj.set("data", TypedArray::new(ctx.clone(), art.data)?)?;
+                    obj.set("base64", art.base64)?;
+                    Ok(obj)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "blocksVoxelizeModel",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      raw: TypedArray<'js, u8>,
+                      filename: String,
+                      pal_id: String,
+                      opts_json: String|
+                      -> JsResult<String> {
+                    let bytes = unsafe { raw.as_bytes() }
+                        .ok_or_else(|| js_err(&ctx, "detached Uint8Array"))?;
+                    let pal = if pal_id.is_empty() {
+                        Arc::new(BlockPalette::new_solid())
+                    } else {
+                        st.borrow().get_palette(&pal_id).map_err(|e| js_err(&ctx, e))?
+                    };
+                    let model = if filename.to_lowercase().ends_with(".obj") {
+                        let text = String::from_utf8_lossy(bytes);
+                        MeshModel::from_obj_str(&text).map_err(|e| js_err(&ctx, e))?
+                    } else {
+                        MeshModel::from_glb_bytes(bytes).map_err(|e| js_err(&ctx, e))?
+                    };
+                    let opts: VoxelizeOptions = serde_json::from_str(&opts_json).unwrap_or_default();
+                    let plan = model.voxelize_plan(&opts).map_err(|e| js_err(&ctx, e))?;
+                    let schem = model
+                        .voxelize_with_options(&opts, &pal, "Voxelized Model")
+                        .map_err(|e| js_err(&ctx, e))?;
+                    let sid = st.borrow_mut().insert_schematic(Arc::new(schem));
+                    serde_json::to_string(&serde_json::json!({
+                        "schematicId": sid,
+                        "planned_dimensions": [plan.dimensions[0], plan.dimensions[1], plan.dimensions[2]],
+                    }))
+                    .map_err(|e| js_err(&ctx, e))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "blocksExtrudeFootprints",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      buildings_json: String,
+                      base_block: String,
+                      name: String|
+                      -> JsResult<String> {
+                    let footprints =
+                        parse_footprints_json(&buildings_json).map_err(|e| js_err(&ctx, e))?;
+                    let base = if base_block.trim().is_empty() {
+                        None
+                    } else {
+                        Some(normalize_block_id(&base_block))
+                    };
+                    let schem = extrude_footprints(&name, &footprints, base.as_deref());
+                    Ok(st.borrow_mut().insert_schematic(Arc::new(schem)))
+                },
+            )?,
+        )?;
+    }
+
+    // Schemati.* via pluggable HostProviders
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "schematiSearch",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, opts_json: String| -> JsResult<String> {
+                let opts: JsonValue = serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
+                let res = st
+                    .borrow()
+                    .providers
+                    .schemati_search(&opts)
+                    .map_err(|e| js_err(&ctx, e))?;
+                serde_json::to_string(&res).map_err(|e| js_err(&ctx, e))
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "schematiGetSchematic",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id_or_slug: String, opts_json: String| -> JsResult<String> {
+                    let opts: JsonValue = serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
+                    let schem = st
+                        .borrow()
+                        .providers
+                        .schemati_get_schematic(&id_or_slug, &opts)
+                        .map_err(|e| js_err(&ctx, e))?;
+                    Ok(st.borrow_mut().insert_schematic(Arc::new(schem)))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "schematiGetSchematicData",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id_or_slug: String, opts_json: String| -> JsResult<String> {
+                    let opts: JsonValue = serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
+                    let res = st
+                        .borrow()
+                        .providers
+                        .schemati_get_schematic_data(&id_or_slug, &opts)
+                        .map_err(|e| js_err(&ctx, e))?;
+                    serde_json::to_string(&res).map_err(|e| js_err(&ctx, e))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "schematiGetTags",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> JsResult<String> {
+                let res = st
+                    .borrow()
+                    .providers
+                    .schemati_get_tags()
+                    .map_err(|e| js_err(&ctx, e))?;
+                serde_json::to_string(&res).map_err(|e| js_err(&ctx, e))
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "schematiUploadSchematic",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, bid: String, opts_json: String| -> JsResult<String> {
+                    let opts: JsonValue = serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
+                    let schem = Arc::clone(st.borrow().get_schem(&bid).map_err(|e| js_err(&ctx, e))?);
+                    let res = st
+                        .borrow()
+                        .providers
+                        .schemati_upload_schematic(&schem, &opts)
+                        .map_err(|e| js_err(&ctx, e))?;
+                    serde_json::to_string(&res).map_err(|e| js_err(&ctx, e))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "schematiLoadSchematic",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id_or_slug: String| -> JsResult<String> {
+                    let (schem, name) = st
+                        .borrow()
+                        .providers
+                        .schemati_load_schematic(&id_or_slug)
+                        .map_err(|e| js_err(&ctx, e))?;
+                    let sid = st.borrow_mut().insert_schematic(Arc::new(schem));
+                    serde_json::to_string(&serde_json::json!({
+                        "schematicId": sid,
+                        "name": name,
+                    }))
+                    .map_err(|e| js_err(&ctx, e))
+                },
+            )?,
+        )?;
+    }
+
+    Ok(())
+}
