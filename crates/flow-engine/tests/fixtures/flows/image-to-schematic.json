@@ -1,0 +1,546 @@
+{
+  "id": "image-to-schematic",
+  "name": "Image to schematic",
+  "version": "1.0.0",
+  "metadata": {
+    "description": "Pixel art from any image, one block per pixel, as a wall or a floor.",
+    "tool": {
+      "schemaVersion": 1,
+      "slug": "image-to-schematic",
+      "icon": "photo",
+      "tags": [
+        "minecraft",
+        "display"
+      ],
+      "timeout": 60,
+      "output": "schematic",
+      "runtime": "any"
+    },
+    "examples": [
+      {
+        "name": "Sample pixel art",
+        "inputs": {
+          "file": {
+            "base64": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAYAAAB/qH1jAAAACXBIWXMAAA7EAAAOxAGVKw4bAAAAHUlEQVQImQXBAQ0AAAzDIJbcv+Uehio2iyPMSuMBpTwJA70UvgsAAAAASUVORK5CYII=",
+            "format": "png",
+            "metadata": {
+              "name": "example.png",
+              "mimeType": "image/png"
+            }
+          },
+          "width": 32
+        }
+      }
+    ]
+  },
+  "format": 3,
+  "nodes": [
+    {
+      "id": "file",
+      "type": "input",
+      "position": {
+        "x": 332,
+        "y": 745.3333333333333
+      },
+      "data": {
+        "field": {
+          "name": "file",
+          "label": "Image",
+          "description": "A PNG, JPEG or WebP picture, up to 8 MB. Transparent pixels stay empty.",
+          "type": {
+            "kind": "file",
+            "accept": [
+              "png",
+              "jpg",
+              "jpeg",
+              "webp"
+            ],
+            "maxBytes": 8388608
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "width",
+      "type": "input",
+      "position": {
+        "x": 332,
+        "y": 425.3333333333333
+      },
+      "data": {
+        "field": {
+          "name": "width",
+          "label": "Width in blocks",
+          "description": "Height follows the image's aspect ratio.",
+          "type": {
+            "kind": "number",
+            "min": 8,
+            "max": 512,
+            "step": 1,
+            "integer": true,
+            "default": 64
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "orientation",
+      "type": "input",
+      "position": {
+        "x": 1072,
+        "y": 852
+      },
+      "data": {
+        "field": {
+          "name": "orientation",
+          "label": "Lay it",
+          "description": "Wall stands the picture up facing south; floor lays it flat on the ground.",
+          "type": {
+            "kind": "enum",
+            "options": [
+              "wall",
+              "floor"
+            ],
+            "labels": {
+              "wall": "Standing, as a wall",
+              "floor": "Flat, as a floor"
+            },
+            "default": "wall"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "dither",
+      "type": "input",
+      "position": {
+        "x": 1072,
+        "y": 1172
+      },
+      "data": {
+        "field": {
+          "name": "dither",
+          "label": "Dither",
+          "description": "Mixes nearby blocks to fake colours the palette lacks. Looks better from far away.",
+          "type": {
+            "kind": "boolean",
+            "default": false
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "palette",
+      "type": "input",
+      "position": {
+        "x": 332,
+        "y": 62
+      },
+      "data": {
+        "field": {
+          "name": "palette",
+          "label": "Palette",
+          "description": "Which blocks the picture may use.",
+          "type": {
+            "kind": "palette",
+            "default": {
+              "preset": "solid",
+              "include": [],
+              "exclude": [],
+              "replace": {}
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "format",
+      "type": "input",
+      "position": {
+        "x": 12,
+        "y": 12
+      },
+      "data": {
+        "field": {
+          "name": "format",
+          "label": "Format",
+          "description": "File format of the result: .schem for WorldEdit, .litematic for Litematica.",
+          "type": {
+            "kind": "enum",
+            "options": [
+              "schem",
+              "litematic"
+            ],
+            "labels": {
+              "schem": ".schem (WorldEdit)",
+              "litematic": ".litematic (Litematica)"
+            },
+            "default": "schem"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "palette-build",
+      "type": "code",
+      "position": {
+        "x": 732,
+        "y": 12
+      },
+      "data": {
+        "label": "Choose blocks",
+        "code": "type Inputs = { palette: BlockPalette };\ntype Outputs = { palette: ResolvedPalette };\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.05, 'Resolving the palette');\n  return { palette: Blocks.palette(inputs.palette) };\n}",
+        "contract": {
+          "inputs": {
+            "palette": {
+              "kind": "palette"
+            }
+          },
+          "outputs": {
+            "palette": {
+              "kind": "unknown"
+            }
+          }
+        },
+        "io": {
+          "inputs": {
+            "palette": {
+              "type": "object"
+            }
+          },
+          "outputs": {
+            "palette": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "decode",
+      "type": "code",
+      "position": {
+        "x": 732,
+        "y": 432
+      },
+      "data": {
+        "label": "Read image",
+        "code": "type Inputs = { file: ToolFile; width: number };\ntype Outputs = { image: PixelImage };\nasync function generate(inputs: Inputs): Promise<Outputs> {\n  progress(0.15, 'Reading the image');\n  return { image: await Blocks.image(inputs.file, inputs.width) };\n}",
+        "contract": {
+          "inputs": {
+            "file": {
+              "kind": "file"
+            },
+            "width": {
+              "kind": "number"
+            }
+          },
+          "outputs": {
+            "image": {
+              "kind": "unknown"
+            }
+          }
+        },
+        "io": {
+          "inputs": {
+            "file": {
+              "type": "object"
+            },
+            "width": {
+              "type": "number"
+            }
+          },
+          "outputs": {
+            "image": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "convert",
+      "type": "code",
+      "position": {
+        "x": 1472,
+        "y": 466
+      },
+      "data": {
+        "label": "Map pixels to blocks",
+        "code": "type Inputs = { image: PixelImage; palette: ResolvedPalette; orientation: 'wall' | 'floor'; dither: boolean };\ntype Outputs = { schematic: Build };\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.4, 'Matching colours to blocks');\n  return { schematic: Blocks.pixelArt(inputs.image, inputs.palette, inputs.orientation, inputs.dither) };\n}",
+        "contract": {
+          "inputs": {
+            "image": {
+              "kind": "unknown"
+            },
+            "palette": {
+              "kind": "unknown"
+            },
+            "orientation": {
+              "kind": "enum",
+              "options": [
+                "wall",
+                "floor"
+              ]
+            },
+            "dither": {
+              "kind": "boolean"
+            }
+          },
+          "outputs": {
+            "schematic": {
+              "kind": "schematic"
+            }
+          }
+        },
+        "io": {
+          "inputs": {
+            "image": {
+              "type": "object"
+            },
+            "palette": {
+              "type": "object"
+            },
+            "orientation": {
+              "type": "string",
+              "options": [
+                "wall",
+                "floor"
+              ],
+              "default": "wall"
+            },
+            "dither": {
+              "type": "boolean"
+            }
+          },
+          "outputs": {
+            "schematic": {
+              "type": "schematic"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "measure",
+      "type": "code",
+      "position": {
+        "x": 2212,
+        "y": 779.3333333333333
+      },
+      "data": {
+        "label": "Describe result",
+        "code": "type Inputs = { schematic: Build };\ntype Outputs = { metadata: { dimensions: number[]; block_count: number; blocks_used: Record<string, number>; palette_size: number; placed: number } };\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.9, 'Measuring the result');\n  return { metadata: Blocks.measure(inputs.schematic) };\n}",
+        "contract": {
+          "inputs": {
+            "schematic": {
+              "kind": "schematic"
+            }
+          },
+          "outputs": {
+            "metadata": {
+              "kind": "object",
+              "fields": {
+                "dimensions": {
+                  "kind": "list",
+                  "of": {
+                    "kind": "number"
+                  }
+                },
+                "block_count": {
+                  "kind": "number"
+                },
+                "blocks_used": {
+                  "kind": "unknown"
+                },
+                "palette_size": {
+                  "kind": "number"
+                },
+                "placed": {
+                  "kind": "number"
+                }
+              }
+            }
+          }
+        },
+        "io": {
+          "inputs": {
+            "schematic": {
+              "type": "schematic"
+            }
+          },
+          "outputs": {
+            "metadata": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "output-schematic",
+      "type": "output",
+      "position": {
+        "x": 2212,
+        "y": 459.3333333333333
+      },
+      "data": {
+        "label": "schematic",
+        "dataType": "schematic"
+      }
+    },
+    {
+      "id": "output-metadata",
+      "type": "output",
+      "position": {
+        "x": 2952,
+        "y": 829.3333333333333
+      },
+      "data": {
+        "label": "metadata",
+        "dataType": "object"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "palette-palette-build-palette",
+      "source": "palette",
+      "target": "palette-build",
+      "sourceHandle": "output",
+      "targetHandle": "palette"
+    },
+    {
+      "id": "file-decode-file",
+      "source": "file",
+      "target": "decode",
+      "sourceHandle": "output",
+      "targetHandle": "file"
+    },
+    {
+      "id": "width-decode-width",
+      "source": "width",
+      "target": "decode",
+      "sourceHandle": "output",
+      "targetHandle": "width"
+    },
+    {
+      "id": "decode-convert-image",
+      "source": "decode",
+      "target": "convert",
+      "sourceHandle": "image",
+      "targetHandle": "image"
+    },
+    {
+      "id": "orientation-convert-orientation",
+      "source": "orientation",
+      "target": "convert",
+      "sourceHandle": "output",
+      "targetHandle": "orientation"
+    },
+    {
+      "id": "dither-convert-dither",
+      "source": "dither",
+      "target": "convert",
+      "sourceHandle": "output",
+      "targetHandle": "dither"
+    },
+    {
+      "id": "palette-build-convert-palette",
+      "source": "palette-build",
+      "target": "convert",
+      "sourceHandle": "palette",
+      "targetHandle": "palette"
+    },
+    {
+      "id": "convert-measure-schematic",
+      "source": "convert",
+      "target": "measure",
+      "sourceHandle": "schematic",
+      "targetHandle": "schematic"
+    },
+    {
+      "id": "convert-output-schematic-schematic",
+      "source": "convert",
+      "target": "output-schematic",
+      "sourceHandle": "schematic",
+      "targetHandle": "input"
+    },
+    {
+      "id": "measure-output-metadata-metadata",
+      "source": "measure",
+      "target": "output-metadata",
+      "sourceHandle": "metadata",
+      "targetHandle": "input"
+    }
+  ],
+  "interface": {
+    "version": 1,
+    "inputs": [
+      {
+        "section": {
+          "id": "section_1",
+          "label": "Source",
+          "items": [
+            {
+              "field": "file"
+            }
+          ]
+        }
+      },
+      {
+        "section": {
+          "id": "section_2",
+          "label": "Settings",
+          "items": [
+            {
+              "field": "width"
+            },
+            {
+              "field": "orientation"
+            },
+            {
+              "field": "dither"
+            }
+          ]
+        }
+      },
+      {
+        "section": {
+          "id": "section_3",
+          "label": "Materials",
+          "items": [
+            {
+              "field": "palette"
+            }
+          ]
+        }
+      },
+      {
+        "section": {
+          "id": "section_4",
+          "label": "Export",
+          "items": [
+            {
+              "field": "format"
+            }
+          ]
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "field": "output-schematic"
+      },
+      {
+        "field": "output-metadata"
+      }
+    ]
+  }
+}

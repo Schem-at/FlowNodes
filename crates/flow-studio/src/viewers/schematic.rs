@@ -15,7 +15,7 @@ use nucleation::meshing::MeshOutput;
 
 use crate::catalog::{BlockCatalog, canonical_block_id, catalog};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::theme::{VIEWPORT_3D_BG_LINEAR, VIEWPORT_3D_GRID_LINEAR};
+use crate::theme::{viewport_3d_bg_linear, viewport_3d_grid_linear};
 use crate::viewers::rgba_to_render_image;
 
 static MODEL_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -73,25 +73,29 @@ pub fn current_resource_pack() -> (u64, Arc<ResourcePackSource>) {
     (ver, arc)
 }
 
-/// Asynchronously fetch `/pack.zip` (Schemat.io's vanilla Minecraft resource pack) in the
-/// browser and install it over `builtin_procedural`, bumping `PACK_VERSION` so any open
-/// 3D viewer upgrades seamlessly to real vanilla Minecraft textures.
+/// Asynchronously fetch a Minecraft resource pack zip (default `/pack.zip`, configurable via
+/// `getInitialContext().resourcePackUrl`) in the browser and install it over `builtin_procedural`,
+/// bumping `PACK_VERSION` so any open 3D viewer upgrades seamlessly to real vanilla textures.
 #[cfg(target_arch = "wasm32")]
-pub async fn prefetch_web_resource_pack() -> bool {
+pub async fn prefetch_web_resource_pack(url: String) -> bool {
     use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::JsFuture;
 
+    let url = url.trim();
+    if url.is_empty() {
+        return false;
+    }
     let Some(win) = web_sys::window() else {
         return false;
     };
-    let Ok(resp_val) = JsFuture::from(win.fetch_with_str("/pack.zip")).await else {
+    let Ok(resp_val) = JsFuture::from(win.fetch_with_str(url)).await else {
         return false;
     };
     let Ok(resp) = resp_val.dyn_into::<web_sys::Response>() else {
         return false;
     };
     if !resp.ok() {
-        log::info!("flow-studio: /pack.zip returned status {}, using procedural pack", resp.status());
+        log::info!("flow-studio: {url} returned status {}, using procedural pack", resp.status());
         return false;
     }
     let Ok(buf_promise) = resp.array_buffer() else {
@@ -108,13 +112,13 @@ pub async fn prefetch_web_resource_pack() -> bool {
                 *guard = Some((next_ver, Arc::new(pack)));
             }
             log::info!(
-                "flow-studio: loaded /pack.zip ({:.1} MiB) -> pack v{next_ver}",
+                "flow-studio: loaded {url} ({:.1} MiB) -> pack v{next_ver}",
                 bytes.len() as f64 / (1024.0 * 1024.0)
             );
             true
         }
         Err(err) => {
-            log::warn!("flow-studio: failed to parse /pack.zip ({err}), keeping procedural pack");
+            log::warn!("flow-studio: failed to parse {url} ({err}), keeping procedural pack");
             false
         }
     }
@@ -313,7 +317,7 @@ impl CameraState {
                 fov_deg: 72.0,
                 target: Some(target),
                 projection: Projection::Perspective,
-                background: Some(VIEWPORT_3D_BG_LINEAR),
+                background: Some(viewport_3d_bg_linear()),
                 sphere_fit: true,
                 light_direction: [0.45, 1.0, 0.55],
                 directional_intensity: 1.15,
@@ -340,7 +344,7 @@ impl CameraState {
             } else {
                 Projection::Perspective
             },
-            background: Some(VIEWPORT_3D_BG_LINEAR),
+            background: Some(viewport_3d_bg_linear()),
             sphere_fit: true,
             light_direction: [0.45, 1.0, 0.55],
             directional_intensity: 1.15,
@@ -379,7 +383,7 @@ fn default_grid_config(min_y: i32) -> GridConfig {
         spacing: 2,
         plane_y: min_y as f32,
         show_axes: true,
-        line_rgba: VIEWPORT_3D_GRID_LINEAR,
+        line_rgba: viewport_3d_grid_linear(),
     }
 }
 

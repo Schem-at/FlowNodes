@@ -157,25 +157,30 @@ impl FlowStudioView {
             } else {
                 "Loaded starter flow (standalone mode)".to_owned()
             }),
+            resource_pack_url: None,
+            theme: None,
+            theme_colors: None,
         };
         let studio = Self::new_from_context(placeholder, window, cx);
-        // Prefetch Schemat.io's vanilla Minecraft /pack.zip in background so the 3D WebGL2
-        // schematic viewer uses authentic vanilla block textures (with instant procedural fallback).
-        cx.spawn(async move |this, cx| {
-            if crate::viewers::schematic::prefetch_web_resource_pack().await {
-                let _ = this.update(cx, |studio, cx| {
-                    studio.viewer_panel.update(cx, |_, cx| cx.notify());
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
         if crate::host::has_bridge() {
             cx.spawn_in(window, async move |this, cx| {
                 let ctx = crate::host::web_get_initial_context().await;
                 let _ = this.update_in(cx, |studio, window, cx| {
                     studio.apply_initial_context(ctx, window, cx);
                 });
+            })
+            .detach();
+        } else {
+            // Standalone mode: prefetch default `/pack.zip`.
+            cx.spawn(async move |this, cx| {
+                if crate::viewers::schematic::prefetch_web_resource_pack("/pack.zip".to_owned())
+                    .await
+                {
+                    let _ = this.update(cx, |studio, cx| {
+                        studio.viewer_panel.update(cx, |_, cx| cx.notify());
+                        cx.notify();
+                    });
+                }
             })
             .detach();
         }
@@ -725,6 +730,35 @@ impl FlowStudioView {
         studio
     }
 
+    /// Apply a dark or light theme (plus optional host hex color overrides) live across
+    /// `flow-studio` chrome, `gpui_component::Theme`, and the `gpui-graph` canvas.
+    pub fn apply_studio_theme(
+        &mut self,
+        mode: StudioThemeMode,
+        overrides: Option<&serde_json::Map<String, serde_json::Value>>,
+        cx: &mut Context<Self>,
+    ) {
+        let pal = crate::theme::set_theme(mode, overrides);
+        let gpui_mode = match pal.mode {
+            StudioThemeMode::Dark => gpui_component::ThemeMode::Dark,
+            StudioThemeMode::Light => gpui_component::ThemeMode::Light,
+        };
+        gpui_component::Theme::change(gpui_mode, None, cx);
+        gpui_component::Theme::update(cx, |theme| {
+            theme.font_family = FONT_SANS.into();
+            theme.mono_font_family = FONT_MONO.into();
+            theme.colors.border = gpui::rgba(pal.border_subtle).into();
+            theme.colors.drag_border = gpui::rgba(pal.tab_active_indicator).into();
+        });
+        let graph_theme = pal.to_graph_theme();
+        self.canvas.update(cx, |canvas, cx| {
+            canvas.theme = graph_theme;
+            cx.notify();
+        });
+        self.viewer_panel.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
     #[cfg(target_arch = "wasm32")]
     fn apply_initial_context(
         &mut self,
@@ -732,6 +766,31 @@ impl FlowStudioView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if ctx.theme.is_some() || ctx.theme_colors.is_some() {
+            let mode = ctx
+                .theme
+                .as_deref()
+                .map(StudioThemeMode::parse)
+                .unwrap_or(StudioThemeMode::Dark);
+            self.apply_studio_theme(mode, ctx.theme_colors.as_ref(), cx);
+        }
+
+        // Prefetch configured resource pack URL (defaults to "/pack.zip"; empty string disables).
+        let pack_url = ctx
+            .resource_pack_url
+            .unwrap_or_else(|| "/pack.zip".to_owned());
+        if !pack_url.trim().is_empty() {
+            cx.spawn(async move |this, cx| {
+                if crate::viewers::schematic::prefetch_web_resource_pack(pack_url).await {
+                    let _ = this.update(cx, |studio, cx| {
+                        studio.viewer_panel.update(cx, |_, cx| cx.notify());
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+
         self.flow_id = ctx.flow_id;
         self.can_edit = ctx.can_edit;
         self.samples = ctx.samples;
@@ -1928,7 +1987,7 @@ impl FlowStudioView {
                         div()
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgba(TEXT_PRIMARY))
+                            .text_color(rgba(text_primary()))
                             .truncate()
                             .child(field.display_label().to_owned()),
                     )
@@ -1942,12 +2001,12 @@ impl FlowStudioView {
                                     .w(px(5.0))
                                     .h(px(5.0))
                                     .rounded_full()
-                                    .bg(rgba(SEMANTIC_MODIFIED)),
+                                    .bg(rgba(semantic_modified())),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgba(TEXT_MUTED))
+                                    .text_color(rgba(text_muted()))
                                     .child("modified"),
                             )
                     })),
@@ -1969,12 +2028,12 @@ impl FlowStudioView {
                                     .py(px(1.0))
                                     .rounded(px(3.0))
                                     .cursor_pointer()
-                                    .bg(rgba(BG_SURFACE))
-                                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                    .bg(rgba(bg_surface()))
+                                    .hover(|s| s.bg(rgba(bg_surface_hover())))
                                     .border_1()
-                                    .border_color(rgba(BORDER_CONTROL))
+                                    .border_color(rgba(border_control()))
                                     .text_xs()
-                                    .text_color(rgba(TEXT_SECONDARY))
+                                    .text_color(rgba(text_secondary()))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.reset_node_to_default(&nid_reset, window, cx);
                                     }))
@@ -1987,12 +2046,12 @@ impl FlowStudioView {
                                     .py(px(1.0))
                                     .rounded(px(3.0))
                                     .cursor_pointer()
-                                    .bg(rgba(BG_SURFACE))
-                                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                    .bg(rgba(bg_surface()))
+                                    .hover(|s| s.bg(rgba(bg_surface_hover())))
                                     .border_1()
-                                    .border_color(rgba(BORDER_CONTROL))
+                                    .border_color(rgba(border_control()))
                                     .text_xs()
-                                    .text_color(rgba(TEXT_PRIMARY))
+                                    .text_color(rgba(text_primary()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.promote_node_value_to_default(&nid_promote, cx);
                                     }))
@@ -2007,12 +2066,12 @@ impl FlowStudioView {
                             .py(px(1.0))
                             .rounded(px(3.0))
                             .cursor_pointer()
-                            .bg(rgba(BG_SURFACE))
-                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                            .bg(rgba(bg_surface()))
+                            .hover(|s| s.bg(rgba(bg_surface_hover())))
                             .border_1()
-                            .border_color(rgba(BORDER_CONTROL))
+                            .border_color(rgba(border_control()))
                             .text_xs()
-                            .text_color(rgba(TEXT_SECONDARY))
+                            .text_color(rgba(text_secondary()))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.focus_field_in_inspector(&nid_cfg, window, cx);
                             }))
@@ -2021,7 +2080,7 @@ impl FlowStudioView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgba(TEXT_MUTED))
+                            .text_color(rgba(text_muted()))
                             .child(field.field_type.display_name()),
                     ),
             );
@@ -2079,12 +2138,12 @@ impl FlowStudioView {
                                 .py_0p5()
                                 .rounded(px(4.0))
                                 .cursor_pointer()
-                                .bg(rgba(BG_SURFACE))
-                                .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                .bg(rgba(bg_surface()))
+                                .hover(|s| s.bg(rgba(bg_surface_hover())))
                                 .border_1()
-                                .border_color(rgba(BORDER_CONTROL))
+                                .border_color(rgba(border_control()))
                                 .text_xs()
-                                .text_color(rgba(TEXT_PRIMARY))
+                                .text_color(rgba(text_primary()))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.set_node_value(&nid_dec, clamp_val(cur - step_v), cx);
                                 }))
@@ -2096,14 +2155,14 @@ impl FlowStudioView {
                                 .px_2()
                                 .py_0p5()
                                 .rounded(px(4.0))
-                                .bg(rgba(BG_INSET))
+                                .bg(rgba(bg_inset()))
                                 .border_1()
-                                .border_color(rgba(BORDER_CONTROL))
+                                .border_color(rgba(border_control()))
                                 .flex()
                                 .justify_center()
                                 .font_family(FONT_MONO)
                                 .text_xs()
-                                .text_color(rgba(TEXT_PRIMARY))
+                                .text_color(rgba(text_primary()))
                                 .child(if is_int {
                                     format!("{}", cur.round() as i64)
                                 } else {
@@ -2117,12 +2176,12 @@ impl FlowStudioView {
                                 .py_0p5()
                                 .rounded(px(4.0))
                                 .cursor_pointer()
-                                .bg(rgba(BG_SURFACE))
-                                .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                .bg(rgba(bg_surface()))
+                                .hover(|s| s.bg(rgba(bg_surface_hover())))
                                 .border_1()
-                                .border_color(rgba(BORDER_CONTROL))
+                                .border_color(rgba(border_control()))
                                 .text_xs()
-                                .text_color(rgba(TEXT_PRIMARY))
+                                .text_color(rgba(text_primary()))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.set_node_value(&nid_inc, clamp_val(cur + step_v), cx);
                                 }))
@@ -2145,9 +2204,9 @@ impl FlowStudioView {
                                 .h(px(5.0))
                                 .cursor_pointer()
                                 .bg(if filled {
-                                    rgba(SLIDER_FILL)
+                                    rgba(slider_fill())
                                 } else {
-                                    rgba(SLIDER_TRACK)
+                                    rgba(slider_track())
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.set_node_value(&nid_s, clamp_val(target), cx);
@@ -2188,29 +2247,29 @@ impl FlowStudioView {
                             .p(px(2.0))
                             .rounded_full()
                             .bg(if cur {
-                                rgba(SWITCH_ON_TRACK)
+                                rgba(switch_on_track())
                             } else {
-                                rgba(SWITCH_OFF_TRACK)
+                                rgba(switch_off_track())
                             })
                             .border_1()
                             .border_color(if cur {
-                                rgba(SWITCH_ON_TRACK)
+                                rgba(switch_on_track())
                             } else {
-                                rgba(BORDER_CONTROL)
+                                rgba(border_control())
                             })
                             .flex()
                             .items_center()
                             .justify_end()
                             .when(!cur, |el| el.justify_start())
-                            .child(div().w(px(12.0)).h(px(12.0)).rounded_full().bg(rgba(SWITCH_KNOB))),
+                            .child(div().w(px(12.0)).h(px(12.0)).rounded_full().bg(rgba(switch_knob()))),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(if cur {
-                                rgba(TEXT_PRIMARY)
+                                rgba(text_primary())
                             } else {
-                                rgba(TEXT_MUTED)
+                                rgba(text_muted())
                             })
                             .child(if cur { "Enabled (true)" } else { "Disabled (false)" }),
                     )
@@ -2241,21 +2300,21 @@ impl FlowStudioView {
                             .cursor_pointer()
                             .border_1()
                             .bg(if active {
-                                rgba(BG_SURFACE_ACTIVE)
+                                rgba(bg_surface_active())
                             } else {
-                                rgba(BG_SURFACE)
+                                rgba(bg_surface())
                             })
-                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                            .hover(|s| s.bg(rgba(bg_surface_hover())))
                             .border_color(if active {
-                                rgba(BORDER_ACTIVE)
+                                rgba(border_active())
                             } else {
-                                rgba(BORDER_CONTROL)
+                                rgba(border_control())
                             })
                             .text_xs()
                             .text_color(if active {
-                                rgba(TEXT_PRIMARY)
+                                rgba(text_primary())
                             } else {
-                                rgba(TEXT_SECONDARY)
+                                rgba(text_secondary())
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_node_value(&nid_e, opt_val.clone(), cx);
@@ -2300,21 +2359,21 @@ impl FlowStudioView {
                             .cursor_pointer()
                             .border_1()
                             .bg(if active {
-                                rgba(BG_SURFACE_ACTIVE)
+                                rgba(bg_surface_active())
                             } else {
-                                rgba(BG_SURFACE)
+                                rgba(bg_surface())
                             })
-                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                            .hover(|s| s.bg(rgba(bg_surface_hover())))
                             .border_color(if active {
-                                rgba(BORDER_ACTIVE)
+                                rgba(border_active())
                             } else {
-                                rgba(BORDER_CONTROL)
+                                rgba(border_control())
                             })
                             .text_xs()
                             .text_color(if active {
-                                rgba(TEXT_PRIMARY)
+                                rgba(text_primary())
                             } else {
-                                rgba(TEXT_SECONDARY)
+                                rgba(text_secondary())
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let arr: Vec<Value> =
@@ -2329,7 +2388,7 @@ impl FlowStudioView {
                                     .w(px(5.5))
                                     .h(px(5.5))
                                     .rounded_full()
-                                    .bg(rgba(SEMANTIC_OK))
+                                    .bg(rgba(semantic_ok()))
                             }))
                             .child(label)
                     })
@@ -2362,9 +2421,9 @@ impl FlowStudioView {
                             .flex_1()
                             .p_1()
                             .rounded(px(4.0))
-                            .bg(rgba(BG_INSET))
+                            .bg(rgba(bg_inset()))
                             .border_1()
-                            .border_color(rgba(BORDER_CONTROL))
+                            .border_color(rgba(border_control()))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -2375,7 +2434,7 @@ impl FlowStudioView {
                                         "{id_prefix}-v3d-{node_id}-{axis}"
                                     )))
                                     .cursor_pointer()
-                                    .text_color(rgba(TEXT_MUTED))
+                                    .text_color(rgba(text_muted()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.set_node_value(&nid_dec, serde_json::json!(dec_v), cx);
                                     }))
@@ -2384,7 +2443,7 @@ impl FlowStudioView {
                             .child(
                                 div()
                                     .font_family(FONT_MONO)
-                                    .text_color(rgba(TEXT_PRIMARY))
+                                    .text_color(rgba(text_primary()))
                                     .child(format!("{}:{:.0}", axes[axis], cur[axis])),
                             )
                             .child(
@@ -2393,7 +2452,7 @@ impl FlowStudioView {
                                         "{id_prefix}-v3i-{node_id}-{axis}"
                                     )))
                                     .cursor_pointer()
-                                    .text_color(rgba(TEXT_MUTED))
+                                    .text_color(rgba(text_muted()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.set_node_value(&nid_inc, serde_json::json!(inc_v), cx);
                                     }))
@@ -2435,15 +2494,15 @@ impl FlowStudioView {
                             .cursor_pointer()
                             .border_1()
                             .bg(if is_cur {
-                                rgba(BG_SURFACE_ACTIVE)
+                                rgba(bg_surface_active())
                             } else {
-                                rgba(BG_SURFACE)
+                                rgba(bg_surface())
                             })
-                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                            .hover(|s| s.bg(rgba(bg_surface_hover())))
                             .border_color(if is_cur {
-                                rgba(BORDER_ACTIVE)
+                                rgba(border_active())
                             } else {
-                                rgba(BORDER_SUBTLE)
+                                rgba(border_subtle())
                             })
                             .flex()
                             .items_center()
@@ -2462,9 +2521,9 @@ impl FlowStudioView {
                             .child(
                                 div()
                                     .text_color(if is_cur {
-                                        rgba(TEXT_PRIMARY)
+                                        rgba(text_primary())
                                     } else {
-                                        rgba(TEXT_SECONDARY)
+                                        rgba(text_secondary())
                                     })
                                     .truncate()
                                     .child(entry.display_name.clone()),
@@ -2481,9 +2540,9 @@ impl FlowStudioView {
                             .px_2()
                             .py_1()
                             .rounded(px(4.0))
-                            .bg(rgba(BG_INSET))
+                            .bg(rgba(bg_inset()))
                             .border_1()
-                            .border_color(rgba(BORDER_CONTROL))
+                            .border_color(rgba(border_control()))
                             .flex()
                             .items_center()
                             .gap_2()
@@ -2495,7 +2554,7 @@ impl FlowStudioView {
                                     .rounded(px(2.0))
                                     .bg(rgba(cur_swatch)),
                             )
-                            .child(div().text_color(rgba(TEXT_PRIMARY)).child(current_id)),
+                            .child(div().text_color(rgba(text_primary())).child(current_id)),
                     )
                     .child(Input::new(&self.block_search_input))
                     .child(div().flex().flex_wrap().gap_1().children(results))
@@ -2536,21 +2595,21 @@ impl FlowStudioView {
                             .cursor_pointer()
                             .border_1()
                             .bg(if active {
-                                rgba(BG_SURFACE_ACTIVE)
+                                rgba(bg_surface_active())
                             } else {
-                                rgba(BG_SURFACE)
+                                rgba(bg_surface())
                             })
-                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                            .hover(|s| s.bg(rgba(bg_surface_hover())))
                             .border_color(if active {
-                                rgba(BORDER_ACTIVE)
+                                rgba(border_active())
                             } else {
-                                rgba(BORDER_CONTROL)
+                                rgba(border_control())
                             })
                             .text_xs()
                             .text_color(if active {
-                                rgba(TEXT_PRIMARY)
+                                rgba(text_primary())
                             } else {
-                                rgba(TEXT_SECONDARY)
+                                rgba(text_secondary())
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Ok(v) = serde_json::to_value(&next) {
@@ -2591,7 +2650,7 @@ impl FlowStudioView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgba(TEXT_MUTED))
+                            .text_color(rgba(text_muted()))
                             .child(format!(
                                 "Preset: {} • {} blocks (+{} / -{})",
                                 choice.preset,
@@ -2633,12 +2692,12 @@ impl FlowStudioView {
                                     .py_1()
                                     .rounded(px(4.0))
                                     .cursor_pointer()
-                                    .bg(rgba(BG_SURFACE))
-                                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                    .bg(rgba(bg_surface()))
+                                    .hover(|s| s.bg(rgba(bg_surface_hover())))
                                     .border_1()
-                                    .border_color(rgba(BORDER_CONTROL))
+                                    .border_color(rgba(border_control()))
                                     .text_xs()
-                                    .text_color(rgba(TEXT_PRIMARY))
+                                    .text_color(rgba(text_primary()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.prompt_input_file(nid_pick.clone(), cx);
                                     }))
@@ -2651,11 +2710,11 @@ impl FlowStudioView {
                                     .py_1()
                                     .rounded(px(4.0))
                                     .cursor_pointer()
-                                    .bg(rgba(SEMANTIC_ERR_BG))
+                                    .bg(rgba(semantic_err_bg()))
                                     .border_1()
-                                    .border_color(rgba(SEMANTIC_ERR_BORDER))
+                                    .border_color(rgba(semantic_err_border()))
                                     .text_xs()
-                                    .text_color(rgba(SEMANTIC_ERR_TEXT))
+                                    .text_color(rgba(semantic_err_text()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.clear_input_file(&nid_clr, cx);
                                     }))
@@ -2665,7 +2724,7 @@ impl FlowStudioView {
                     .children(attached_label.map(|fname| {
                         div()
                             .text_xs()
-                            .text_color(rgba(TEXT_SECONDARY))
+                            .text_color(rgba(text_secondary()))
                             .child(format!(
                                 "{}{}",
                                 fname,
@@ -2697,10 +2756,10 @@ impl FlowStudioView {
                                 .py_1()
                                 .rounded(px(4.0))
                                 .cursor_pointer()
-                                .bg(rgba(ACCENT_INVERT_BG))
+                                .bg(rgba(accent_invert_bg()))
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgba(ACCENT_INVERT_TEXT))
+                                .text_color(rgba(accent_invert_text()))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let txt = this.value_input.read(cx).value().to_string();
                                     this.set_node_value(&nid_apply, Value::String(txt), cx);
@@ -2716,14 +2775,14 @@ impl FlowStudioView {
                         .py_1()
                         .rounded(px(4.0))
                         .cursor_pointer()
-                        .bg(rgba(BG_INSET))
+                        .bg(rgba(bg_inset()))
                         .border_1()
-                        .border_color(rgba(BORDER_CONTROL))
+                        .border_color(rgba(border_control()))
                         .text_xs()
                         .text_color(if cur.is_empty() {
-                            rgba(TEXT_MUTED)
+                            rgba(text_muted())
                         } else {
-                            rgba(TEXT_PRIMARY)
+                            rgba(text_primary())
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.focus_field_in_inspector(&nid_sel, window, cx);
@@ -2738,7 +2797,7 @@ impl FlowStudioView {
             }
             _ => div()
                 .text_xs()
-                .text_color(rgba(TEXT_MUTED))
+                .text_color(rgba(text_muted()))
                 .child(
                     effective_val
                         .map(|v| v.to_string())
@@ -2750,12 +2809,12 @@ impl FlowStudioView {
         div()
             .p_2()
             .rounded(px(6.0))
-            .bg(rgba(BG_SURFACE))
+            .bg(rgba(bg_surface()))
             .border_1()
             .border_color(if is_overridden {
-                rgba(BORDER_STRONG)
+                rgba(border_strong())
             } else {
-                rgba(BORDER_SUBTLE)
+                rgba(border_subtle())
             })
             .flex()
             .flex_col()
@@ -2764,7 +2823,7 @@ impl FlowStudioView {
             .children(field.description.as_ref().filter(|d| !d.is_empty()).map(|d| {
                 div()
                     .text_xs()
-                    .text_color(rgba(TEXT_MUTED))
+                    .text_color(rgba(text_muted()))
                     .child(d.clone())
             }))
             .child(control)
@@ -2803,15 +2862,15 @@ impl FlowStudioView {
                     .items_center()
                     .gap(px(4.5))
                     .bg(if active {
-                        rgba(BG_SURFACE_ACTIVE)
+                        rgba(bg_surface_active())
                     } else {
                         rgba(0x00000000)
                     })
                     .hover(move |s| {
                         if active {
-                            s.bg(rgba(BG_SURFACE_ACTIVE))
+                            s.bg(rgba(bg_surface_active()))
                         } else {
-                            s.bg(rgba(BG_SURFACE_HOVER)).text_color(rgba(TEXT_PRIMARY))
+                            s.bg(rgba(bg_surface_hover())).text_color(rgba(text_primary()))
                         }
                     })
                     .active(|s| s.opacity(0.82))
@@ -2822,12 +2881,12 @@ impl FlowStudioView {
                         gpui::FontWeight::NORMAL
                     })
                     .text_color(if active {
-                        rgba(TEXT_PRIMARY)
+                        rgba(text_primary())
                     } else {
-                        rgba(TEXT_MUTED)
+                        rgba(text_muted())
                     })
                     .on_click(move |ev, win, app| on_click(ev, win, app))
-                    .child(icon(ic, 12.5, if active { TEXT_PRIMARY } else { TEXT_MUTED }))
+                    .child(icon(ic, 12.5, if active { text_primary() } else { text_muted() }))
                     .child(label)
             };
 
@@ -2836,16 +2895,16 @@ impl FlowStudioView {
                 .flex_shrink_0()
                 .w(px(1.0))
                 .h(px(18.0))
-                .bg(rgba(BORDER_SUBTLE))
+                .bg(rgba(border_subtle()))
         };
 
         div()
             .h(px(48.0))
             .w_full()
             .px_3()
-            .bg(rgba(BG_PANEL))
+            .bg(rgba(bg_panel()))
             .border_b_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(border_subtle()))
             .flex()
             .items_center()
             .justify_between()
@@ -2882,19 +2941,19 @@ impl FlowStudioView {
                                     .h(px(24.0))
                                     .flex_shrink_0()
                                     .rounded(px(6.0))
-                                    .bg(rgba(BG_SURFACE))
+                                    .bg(rgba(bg_surface()))
                                     .border_1()
-                                    .border_color(rgba(BORDER_CONTROL))
+                                    .border_color(rgba(border_control()))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(icon(StudioIcon::Layers, 13.0, TEXT_PRIMARY)),
+                                    .child(icon(StudioIcon::Layers, 13.0, text_primary())),
                             )
                             .child(
                                 div()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_sm()
-                                    .text_color(rgba(TEXT_PRIMARY))
+                                    .text_color(rgba(text_primary()))
                                     .truncate()
                                     .child(if web_mode && !self.flow.name.is_empty() {
                                         self.flow.name.clone()
@@ -2908,7 +2967,7 @@ impl FlowStudioView {
                                     .h(px(6.0))
                                     .flex_shrink_0()
                                     .rounded_full()
-                                    .bg(rgba(SEMANTIC_MODIFIED))
+                                    .bg(rgba(semantic_modified()))
                             })),
                     )
                     .children(has_samples.then(divider))
@@ -2922,19 +2981,19 @@ impl FlowStudioView {
                             .cursor_pointer()
                             .border_1()
                             .bg(if examples_open {
-                                rgba(BG_SURFACE_ACTIVE)
+                                rgba(bg_surface_active())
                             } else {
-                                rgba(BG_SURFACE)
+                                rgba(bg_surface())
                             })
                             .border_color(if examples_open {
-                                rgba(BORDER_ACTIVE)
+                                rgba(border_active())
                             } else {
-                                rgba(BORDER_CONTROL)
+                                rgba(border_control())
                             })
                             .hover(|s| {
-                                s.bg(rgba(BG_SURFACE_HOVER))
-                                    .border_color(rgba(BORDER_STRONG))
-                                    .text_color(rgba(TEXT_PRIMARY))
+                                s.bg(rgba(bg_surface_hover()))
+                                    .border_color(rgba(border_strong()))
+                                    .text_color(rgba(text_primary()))
                             })
                             .active(|s| s.opacity(0.82))
                             .flex()
@@ -2942,9 +3001,9 @@ impl FlowStudioView {
                             .gap(px(5.0))
                             .text_xs()
                             .text_color(if examples_open {
-                                rgba(TEXT_PRIMARY)
+                                rgba(text_primary())
                             } else {
-                                rgba(TEXT_SECONDARY)
+                                rgba(text_secondary())
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.examples_menu_open = !this.examples_menu_open;
@@ -2962,9 +3021,9 @@ impl FlowStudioView {
                                 },
                                 12.0,
                                 if examples_open {
-                                    TEXT_PRIMARY
+                                    text_primary()
                                 } else {
-                                    TEXT_MUTED
+                                    text_muted()
                                 },
                             ))
                     })),
@@ -2997,20 +3056,20 @@ impl FlowStudioView {
                                     .cursor_pointer()
                                     .border_1()
                                     .bg(if self.add_menu.is_some() {
-                                        rgba(ACCENT_INVERT_BG)
+                                        rgba(accent_invert_bg())
                                     } else {
-                                        rgba(BG_SURFACE)
+                                        rgba(bg_surface())
                                     })
                                     .hover(|s| {
-                                        s.bg(rgba(BG_SURFACE_HOVER))
-                                            .border_color(rgba(BORDER_STRONG))
-                                            .text_color(rgba(TEXT_PRIMARY))
+                                        s.bg(rgba(bg_surface_hover()))
+                                            .border_color(rgba(border_strong()))
+                                            .text_color(rgba(text_primary()))
                                     })
                                     .active(|s| s.opacity(0.82))
                                     .border_color(if self.add_menu.is_some() {
-                                        rgba(ACCENT_INVERT_BG)
+                                        rgba(accent_invert_bg())
                                     } else {
-                                        rgba(BORDER_CONTROL)
+                                        rgba(border_control())
                                     })
                                     .flex()
                                     .items_center()
@@ -3018,9 +3077,9 @@ impl FlowStudioView {
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(if self.add_menu.is_some() {
-                                        rgba(ACCENT_INVERT_TEXT)
+                                        rgba(accent_invert_text())
                                     } else {
-                                        rgba(TEXT_PRIMARY)
+                                        rgba(text_primary())
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         if this.add_menu.is_some() {
@@ -3042,9 +3101,9 @@ impl FlowStudioView {
                                         StudioIcon::Plus,
                                         13.0,
                                         if self.add_menu.is_some() {
-                                            ACCENT_INVERT_TEXT
+                                            accent_invert_text()
                                         } else {
-                                            TEXT_PRIMARY
+                                            text_primary()
                                         },
                                     ))
                                     .child("Node"),
@@ -3056,9 +3115,9 @@ impl FlowStudioView {
                                     .h(px(28.0))
                                     .p(px(2.0))
                                     .rounded(px(6.0))
-                                    .bg(rgba(BG_INSET))
+                                    .bg(rgba(bg_inset()))
                                     .border_1()
-                                    .border_color(rgba(BORDER_SUBTLE))
+                                    .border_color(rgba(border_subtle()))
                                     .flex()
                                     .items_center()
                                     .gap(px(2.0))
@@ -3088,9 +3147,9 @@ impl FlowStudioView {
                                     .h(px(28.0))
                                     .p(px(2.0))
                                     .rounded(px(6.0))
-                                    .bg(rgba(BG_INSET))
+                                    .bg(rgba(bg_inset()))
                                     .border_1()
-                                    .border_color(rgba(BORDER_SUBTLE))
+                                    .border_color(rgba(border_subtle()))
                                     .flex()
                                     .items_center()
                                     .gap(px(2.0))
@@ -3137,9 +3196,9 @@ impl FlowStudioView {
                                     .items_center()
                                     .p(px(2.0))
                                     .rounded(px(6.0))
-                                    .bg(rgba(BG_INSET))
+                                    .bg(rgba(bg_inset()))
                                     .border_1()
-                                    .border_color(rgba(BORDER_SUBTLE))
+                                    .border_color(rgba(border_subtle()))
                                     .gap(px(2.0))
                                     .child(layout_seg_btn(
                                         "btn-layout-default",
@@ -3302,7 +3361,7 @@ impl FlowStudioView {
                                     .flex()
                                     .items_center()
                                     .gap(px(7.0))
-                                    .hover(|s| s.bg(rgba(BG_SURFACE)))
+                                    .hover(|s| s.bg(rgba(bg_surface())))
                                     .active(|s| s.opacity(0.85))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.auto_run = !this.auto_run;
@@ -3327,9 +3386,9 @@ impl FlowStudioView {
                                                 gpui::FontWeight::NORMAL
                                             })
                                             .text_color(if self.auto_run {
-                                                rgba(TEXT_PRIMARY)
+                                                rgba(text_primary())
                                             } else {
-                                                rgba(TEXT_MUTED)
+                                                rgba(text_muted())
                                             })
                                             .child("Auto"),
                                     )
@@ -3344,12 +3403,12 @@ impl FlowStudioView {
                                             .border_color(if self.auto_run {
                                                 rgba(0x4ade8066)
                                             } else {
-                                                rgba(BORDER_CONTROL)
+                                                rgba(border_control())
                                             })
                                             .bg(if self.auto_run {
                                                 rgba(0x16a34aff)
                                             } else {
-                                                rgba(SWITCH_OFF_TRACK)
+                                                rgba(switch_off_track())
                                             })
                                             .flex()
                                             .items_center()
@@ -3359,7 +3418,7 @@ impl FlowStudioView {
                                                     .w(px(10.0))
                                                     .h(px(10.0))
                                                     .rounded_full()
-                                                    .bg(rgba(SWITCH_KNOB))
+                                                    .bg(rgba(switch_knob()))
                                                     .shadow_sm(),
                                             ),
                                     ),
@@ -3381,7 +3440,7 @@ impl FlowStudioView {
                                         rgba(0x16a34aff)
                                     })
                                     .border_color(if self.is_running {
-                                        rgba(SEMANTIC_WARN)
+                                        rgba(semantic_warn())
                                     } else {
                                         rgba(0x4ade8077)
                                     })
@@ -3464,21 +3523,21 @@ impl FlowStudioView {
                     .cursor_pointer()
                     .border_1()
                     .bg(if active {
-                        rgba(BG_SURFACE_ACTIVE)
+                        rgba(bg_surface_active())
                     } else {
-                        rgba(BG_SURFACE)
+                        rgba(bg_surface())
                     })
-                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                    .hover(|s| s.bg(rgba(bg_surface_hover())))
                     .border_color(if active {
-                        rgba(BORDER_ACTIVE)
+                        rgba(border_active())
                     } else {
-                        rgba(BORDER_CONTROL)
+                        rgba(border_control())
                     })
                     .text_xs()
                     .text_color(if active {
-                        rgba(TEXT_PRIMARY)
+                        rgba(text_primary())
                     } else {
-                        rgba(TEXT_SECONDARY)
+                        rgba(text_secondary())
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(n) = this.flow.find_node_mut(&nid_k)
@@ -3557,9 +3616,9 @@ impl FlowStudioView {
         div()
             .p_2()
             .rounded(px(6.0))
-            .bg(rgba(BG_INSET))
+            .bg(rgba(bg_inset()))
             .border_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(border_subtle()))
             .flex()
             .flex_col()
             .gap_2()
@@ -3567,7 +3626,7 @@ impl FlowStudioView {
                 div()
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgba(TEXT_MUTED))
+                    .text_color(rgba(text_muted()))
                     .child("RANGE & FIELD SETTINGS"),
             )
             .children(match &field.field_type {
@@ -3596,7 +3655,7 @@ impl FlowStudioView {
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(rgba(TEXT_MUTED))
+                                                    .text_color(rgba(text_muted()))
                                                     .child("Min"),
                                             )
                                             .child(Input::new(&self.field_num_min_input)),
@@ -3610,7 +3669,7 @@ impl FlowStudioView {
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(rgba(TEXT_MUTED))
+                                                    .text_color(rgba(text_muted()))
                                                     .child("Max"),
                                             )
                                             .child(Input::new(&self.field_num_max_input)),
@@ -3629,7 +3688,7 @@ impl FlowStudioView {
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(rgba(TEXT_MUTED))
+                                                    .text_color(rgba(text_muted()))
                                                     .child("Step"),
                                             )
                                             .child(Input::new(&self.field_num_step_input)),
@@ -3643,7 +3702,7 @@ impl FlowStudioView {
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(rgba(TEXT_MUTED))
+                                                    .text_color(rgba(text_muted()))
                                                     .child("Default"),
                                             )
                                             .child(Input::new(&self.field_num_default_input)),
@@ -3664,21 +3723,21 @@ impl FlowStudioView {
                                             .cursor_pointer()
                                             .border_1()
                                             .bg(if is_int {
-                                                rgba(BG_SURFACE_ACTIVE)
+                                                rgba(bg_surface_active())
                                             } else {
-                                                rgba(BG_SURFACE)
+                                                rgba(bg_surface())
                                             })
-                                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                            .hover(|s| s.bg(rgba(bg_surface_hover())))
                                             .border_color(if is_int {
-                                                rgba(BORDER_ACTIVE)
+                                                rgba(border_active())
                                             } else {
-                                                rgba(BORDER_CONTROL)
+                                                rgba(border_control())
                                             })
                                             .text_xs()
                                             .text_color(if is_int {
-                                                rgba(TEXT_PRIMARY)
+                                                rgba(text_primary())
                                             } else {
-                                                rgba(TEXT_SECONDARY)
+                                                rgba(text_secondary())
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let Some(n) = this.flow.find_node_mut(&nid_int)
@@ -3709,21 +3768,21 @@ impl FlowStudioView {
                                             .cursor_pointer()
                                             .border_1()
                                             .bg(if is_slider {
-                                                rgba(BG_SURFACE_ACTIVE)
+                                                rgba(bg_surface_active())
                                             } else {
-                                                rgba(BG_SURFACE)
+                                                rgba(bg_surface())
                                             })
-                                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                            .hover(|s| s.bg(rgba(bg_surface_hover())))
                                             .border_color(if is_slider {
-                                                rgba(BORDER_ACTIVE)
+                                                rgba(border_active())
                                             } else {
-                                                rgba(BORDER_CONTROL)
+                                                rgba(border_control())
                                             })
                                             .text_xs()
                                             .text_color(if is_slider {
-                                                rgba(TEXT_PRIMARY)
+                                                rgba(text_primary())
                                             } else {
-                                                rgba(TEXT_SECONDARY)
+                                                rgba(text_secondary())
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let Some(n) = this.flow.find_node_mut(&nid_wid)
@@ -3758,7 +3817,7 @@ impl FlowStudioView {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgba(TEXT_MUTED))
+                                .text_color(rgba(text_muted()))
                                 .child("Options (comma-separated):"),
                         )
                         .child(Input::new(&self.field_options_input))
@@ -3776,21 +3835,21 @@ impl FlowStudioView {
                             .cursor_pointer()
                             .border_1()
                             .bg(if is_multi {
-                                rgba(BG_SURFACE_ACTIVE)
+                                rgba(bg_surface_active())
                             } else {
-                                rgba(BG_SURFACE)
+                                rgba(bg_surface())
                             })
-                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                            .hover(|s| s.bg(rgba(bg_surface_hover())))
                             .border_color(if is_multi {
-                                rgba(BORDER_ACTIVE)
+                                rgba(border_active())
                             } else {
-                                rgba(BORDER_CONTROL)
+                                rgba(border_control())
                             })
                             .text_xs()
                             .text_color(if is_multi {
-                                rgba(TEXT_PRIMARY)
+                                rgba(text_primary())
                             } else {
-                                rgba(TEXT_SECONDARY)
+                                rgba(text_secondary())
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(n) = this.flow.find_node_mut(&nid_ml)
@@ -3821,14 +3880,14 @@ impl FlowStudioView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgba(TEXT_MUTED))
+                            .text_color(rgba(text_muted()))
                             .child("Contract Key (name):"),
                     )
                     .child(Input::new(&self.field_name_input))
                     .children(self.field_name_error.as_ref().map(|e| {
                         div()
                             .text_xs()
-                            .text_color(rgba(SEMANTIC_ERR))
+                            .text_color(rgba(semantic_err()))
                             .child(e.clone())
                     })),
             )
@@ -3837,7 +3896,7 @@ impl FlowStudioView {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_xs().text_color(rgba(TEXT_MUTED)).child("Label:"))
+                    .child(div().text_xs().text_color(rgba(text_muted())).child("Label:"))
                     .child(Input::new(&self.field_label_input)),
             )
             .child(
@@ -3848,7 +3907,7 @@ impl FlowStudioView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgba(TEXT_MUTED))
+                            .text_color(rgba(text_muted()))
                             .child("Type Kind:"),
                     )
                     .child(div().flex().flex_wrap().gap_1().children(kind_pills)),
@@ -3866,21 +3925,21 @@ impl FlowStudioView {
                             .cursor_pointer()
                             .border_1()
                             .bg(if req_on {
-                                rgba(BG_SURFACE_ACTIVE)
+                                rgba(bg_surface_active())
                             } else {
-                                rgba(BG_SURFACE)
+                                rgba(bg_surface())
                             })
-                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                            .hover(|s| s.bg(rgba(bg_surface_hover())))
                             .border_color(if req_on {
-                                rgba(BORDER_ACTIVE)
+                                rgba(border_active())
                             } else {
-                                rgba(BORDER_CONTROL)
+                                rgba(border_control())
                             })
                             .text_xs()
                             .text_color(if req_on {
-                                rgba(TEXT_PRIMARY)
+                                rgba(text_primary())
                             } else {
-                                rgba(TEXT_SECONDARY)
+                                rgba(text_secondary())
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(n) = this.flow.find_node_mut(&nid_req)
@@ -3900,7 +3959,7 @@ impl FlowStudioView {
                                     .w(px(5.5))
                                     .h(px(5.5))
                                     .rounded_full()
-                                    .bg(rgba(SEMANTIC_OK))
+                                    .bg(rgba(semantic_ok()))
                             }))
                             .child("Required"),
                     )
@@ -3913,21 +3972,21 @@ impl FlowStudioView {
                             .cursor_pointer()
                             .border_1()
                             .bg(if adv_on {
-                                rgba(BG_SURFACE_ACTIVE)
+                                rgba(bg_surface_active())
                             } else {
-                                rgba(BG_SURFACE)
+                                rgba(bg_surface())
                             })
-                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                            .hover(|s| s.bg(rgba(bg_surface_hover())))
                             .border_color(if adv_on {
-                                rgba(BORDER_ACTIVE)
+                                rgba(border_active())
                             } else {
-                                rgba(BORDER_CONTROL)
+                                rgba(border_control())
                             })
                             .text_xs()
                             .text_color(if adv_on {
-                                rgba(TEXT_PRIMARY)
+                                rgba(text_primary())
                             } else {
-                                rgba(TEXT_SECONDARY)
+                                rgba(text_secondary())
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(n) = this.flow.find_node_mut(&nid_adv)
@@ -3947,7 +4006,7 @@ impl FlowStudioView {
                                     .w(px(5.5))
                                     .h(px(5.5))
                                     .rounded_full()
-                                    .bg(rgba(SEMANTIC_OK))
+                                    .bg(rgba(semantic_ok()))
                             }))
                             .child("Advanced"),
                     ),
@@ -3955,7 +4014,7 @@ impl FlowStudioView {
             .children(field.when.as_ref().map(|w| {
                 div()
                     .text_xs()
-                    .text_color(rgba(SEMANTIC_WARN))
+                    .text_color(rgba(semantic_warn()))
                     .child(format!(
                         "Condition: when {} {}{}",
                         w.field,
@@ -4053,9 +4112,9 @@ impl FlowStudioView {
                         .px_2()
                         .py_1()
                         .rounded(px(5.0))
-                        .bg(rgba(BG_INSET))
+                        .bg(rgba(bg_inset()))
                         .border_1()
-                        .border_color(rgba(BORDER_SUBTLE))
+                        .border_color(rgba(border_subtle()))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -4070,7 +4129,7 @@ impl FlowStudioView {
                                 .child(
                                     div()
                                         .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(rgba(TEXT_PRIMARY))
+                                        .text_color(rgba(text_primary()))
                                         .child(p.label.clone()),
                                 ),
                         )
@@ -4079,11 +4138,11 @@ impl FlowStudioView {
                                 .px_1p5()
                                 .py(px(1.0))
                                 .rounded(px(4.0))
-                                .bg(rgba(SEMANTIC_OK_BG))
+                                .bg(rgba(semantic_ok_bg()))
                                 .border_1()
-                                .border_color(rgba(SEMANTIC_OK_BORDER))
+                                .border_color(rgba(semantic_ok_border()))
                                 .font_family(FONT_MONO)
-                                .text_color(rgba(SEMANTIC_OK))
+                                .text_color(rgba(semantic_ok()))
                                 .truncate()
                                 .child(format!("← {src_label}")),
                         )
@@ -4166,9 +4225,9 @@ impl FlowStudioView {
                                         .h(px(6.0))
                                         .cursor_pointer()
                                         .bg(if filled {
-                                            rgba(SLIDER_FILL)
+                                            rgba(slider_fill())
                                         } else {
-                                            rgba(SLIDER_TRACK)
+                                            rgba(slider_track())
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.set_code_param_value(
@@ -4198,9 +4257,9 @@ impl FlowStudioView {
                         div()
                             .p_2()
                             .rounded(px(5.0))
-                            .bg(rgba(BG_INSET))
+                            .bg(rgba(bg_inset()))
                             .border_1()
-                            .border_color(rgba(BORDER_SUBTLE))
+                            .border_color(rgba(border_subtle()))
                             .flex()
                             .flex_col()
                             .gap_1p5()
@@ -4226,7 +4285,7 @@ impl FlowStudioView {
                                             .child(
                                                 div()
                                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(rgba(TEXT_PRIMARY))
+                                                    .text_color(rgba(text_primary()))
                                                     .child(p.label.clone()),
                                             ),
                                     )
@@ -4245,14 +4304,14 @@ impl FlowStudioView {
                                                     .h(px(20.0))
                                                     .rounded(px(4.0))
                                                     .cursor_pointer()
-                                                    .bg(rgba(BG_SURFACE))
-                                                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                                    .bg(rgba(bg_surface()))
+                                                    .hover(|s| s.bg(rgba(bg_surface_hover())))
                                                     .border_1()
-                                                    .border_color(rgba(BORDER_CONTROL))
+                                                    .border_color(rgba(border_control()))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .text_color(rgba(TEXT_PRIMARY))
+                                                    .text_color(rgba(text_primary()))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.set_code_param_value(
                                                             &nid_dec,
@@ -4268,7 +4327,7 @@ impl FlowStudioView {
                                                     .min_w(px(36.0))
                                                     .text_center()
                                                     .font_family(FONT_MONO)
-                                                    .text_color(rgba(TEXT_PRIMARY))
+                                                    .text_color(rgba(text_primary()))
                                                     .child(fmt_num(cur)),
                                             )
                                             .child(
@@ -4281,14 +4340,14 @@ impl FlowStudioView {
                                                     .h(px(20.0))
                                                     .rounded(px(4.0))
                                                     .cursor_pointer()
-                                                    .bg(rgba(BG_SURFACE))
-                                                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                                    .bg(rgba(bg_surface()))
+                                                    .hover(|s| s.bg(rgba(bg_surface_hover())))
                                                     .border_1()
-                                                    .border_color(rgba(BORDER_CONTROL))
+                                                    .border_color(rgba(border_control()))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .text_color(rgba(TEXT_PRIMARY))
+                                                    .text_color(rgba(text_primary()))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.set_code_param_value(
                                                             &nid_inc,
@@ -4320,10 +4379,10 @@ impl FlowStudioView {
                             .py_1p5()
                             .rounded(px(5.0))
                             .cursor_pointer()
-                            .bg(rgba(BG_INSET))
-                            .hover(|s| s.bg(rgba(BG_SURFACE)))
+                            .bg(rgba(bg_inset()))
+                            .hover(|s| s.bg(rgba(bg_surface())))
                             .border_1()
-                            .border_color(rgba(BORDER_SUBTLE))
+                            .border_color(rgba(border_subtle()))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -4343,7 +4402,7 @@ impl FlowStudioView {
                                     .child(
                                         div()
                                             .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(rgba(TEXT_PRIMARY))
+                                            .text_color(rgba(text_primary()))
                                             .child(p.label.clone()),
                                     ),
                             )
@@ -4356,7 +4415,7 @@ impl FlowStudioView {
                                     .bg(if cur {
                                         rgba(0x16a34aff)
                                     } else {
-                                        rgba(SWITCH_OFF_TRACK)
+                                        rgba(switch_off_track())
                                     })
                                     .flex()
                                     .items_center()
@@ -4366,7 +4425,7 @@ impl FlowStudioView {
                                             .w(px(10.0))
                                             .h(px(10.0))
                                             .rounded_full()
-                                            .bg(rgba(SWITCH_KNOB)),
+                                            .bg(rgba(switch_knob())),
                                     ),
                             )
                             .into_any_element(),
@@ -4412,27 +4471,27 @@ impl FlowStudioView {
                                 .cursor_pointer()
                                 .border_1()
                                 .bg(if is_sel {
-                                    rgba(ACCENT_INVERT_BG)
+                                    rgba(accent_invert_bg())
                                 } else {
-                                    rgba(BG_SURFACE)
+                                    rgba(bg_surface())
                                 })
                                 .hover(|s| {
                                     if is_sel {
-                                        s.bg(rgba(ACCENT_INVERT_BG))
+                                        s.bg(rgba(accent_invert_bg()))
                                     } else {
-                                        s.bg(rgba(BG_SURFACE_HOVER))
+                                        s.bg(rgba(bg_surface_hover()))
                                     }
                                 })
                                 .border_color(if is_sel {
-                                    rgba(ACCENT_INVERT_BG)
+                                    rgba(accent_invert_bg())
                                 } else {
-                                    rgba(BORDER_CONTROL)
+                                    rgba(border_control())
                                 })
                                 .text_xs()
                                 .text_color(if is_sel {
-                                    rgba(ACCENT_INVERT_TEXT)
+                                    rgba(accent_invert_text())
                                 } else {
-                                    rgba(TEXT_SECONDARY)
+                                    rgba(text_secondary())
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.set_code_param_value(&nid, &pid, opt_val.clone(), cx);
@@ -4444,9 +4503,9 @@ impl FlowStudioView {
                         div()
                             .p_2()
                             .rounded(px(5.0))
-                            .bg(rgba(BG_INSET))
+                            .bg(rgba(bg_inset()))
                             .border_1()
-                            .border_color(rgba(BORDER_SUBTLE))
+                            .border_color(rgba(border_subtle()))
                             .flex()
                             .flex_col()
                             .gap_1p5()
@@ -4462,7 +4521,7 @@ impl FlowStudioView {
                                     .child(
                                         div()
                                             .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(rgba(TEXT_PRIMARY))
+                                            .text_color(rgba(text_primary()))
                                             .child(p.label.clone()),
                                     ),
                             )
@@ -4517,22 +4576,22 @@ impl FlowStudioView {
                                     .rounded(px(4.0))
                                     .cursor_pointer()
                                     .bg(if is_cur {
-                                        rgba(BG_SURFACE_ACTIVE)
+                                        rgba(bg_surface_active())
                                     } else {
-                                        rgba(BG_SURFACE)
+                                        rgba(bg_surface())
                                     })
-                                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                    .hover(|s| s.bg(rgba(bg_surface_hover())))
                                     .border_1()
                                     .border_color(if is_cur {
-                                        rgba(BORDER_ACTIVE)
+                                        rgba(border_active())
                                     } else {
-                                        rgba(BORDER_SUBTLE)
+                                        rgba(border_subtle())
                                     })
                                     .flex()
                                     .items_center()
                                     .gap_1()
                                     .text_xs()
-                                    .text_color(rgba(TEXT_PRIMARY))
+                                    .text_color(rgba(text_primary()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.editing_param_block = None;
                                         this.set_code_param_value(
@@ -4558,9 +4617,9 @@ impl FlowStudioView {
                         div()
                             .p_2()
                             .rounded(px(5.0))
-                            .bg(rgba(BG_INSET))
+                            .bg(rgba(bg_inset()))
                             .border_1()
-                            .border_color(rgba(BORDER_SUBTLE))
+                            .border_color(rgba(border_subtle()))
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -4586,7 +4645,7 @@ impl FlowStudioView {
                                             .child(
                                                 div()
                                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(rgba(TEXT_PRIMARY))
+                                                    .text_color(rgba(text_primary()))
                                                     .child(p.label.clone()),
                                             ),
                                     )
@@ -4600,18 +4659,18 @@ impl FlowStudioView {
                                             .py_0p5()
                                             .rounded(px(4.0))
                                             .cursor_pointer()
-                                            .bg(rgba(BG_SURFACE))
-                                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                            .bg(rgba(bg_surface()))
+                                            .hover(|s| s.bg(rgba(bg_surface_hover())))
                                             .border_1()
                                             .border_color(if is_open {
-                                                rgba(BORDER_ACTIVE)
+                                                rgba(border_active())
                                             } else {
-                                                rgba(BORDER_CONTROL)
+                                                rgba(border_control())
                                             })
                                             .flex()
                                             .items_center()
                                             .gap_1p5()
-                                            .text_color(rgba(TEXT_PRIMARY))
+                                            .text_color(rgba(text_primary()))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 let key = (nid_tog.clone(), pid_tog.clone());
                                                 if this.editing_param_block.as_ref() == Some(&key) {
@@ -4686,9 +4745,9 @@ impl FlowStudioView {
                         div()
                             .p_2()
                             .rounded(px(5.0))
-                            .bg(rgba(BG_INSET))
+                            .bg(rgba(bg_inset()))
                             .border_1()
-                            .border_color(rgba(BORDER_SUBTLE))
+                            .border_color(rgba(border_subtle()))
                             .flex()
                             .flex_col()
                             .gap_1p5()
@@ -4713,7 +4772,7 @@ impl FlowStudioView {
                                             .child(
                                                 div()
                                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(rgba(TEXT_PRIMARY))
+                                                    .text_color(rgba(text_primary()))
                                                     .child(p.label.clone()),
                                             ),
                                     )
@@ -4732,7 +4791,7 @@ impl FlowStudioView {
                                             .child(
                                                 div()
                                                     .font_family(FONT_MONO)
-                                                    .text_color(rgba(TEXT_SECONDARY))
+                                                    .text_color(rgba(text_secondary()))
                                                     .child(cur),
                                             ),
                                     ),
@@ -4747,9 +4806,9 @@ impl FlowStudioView {
                             .px_2()
                             .py_1()
                             .rounded(px(5.0))
-                            .bg(rgba(BG_INSET))
+                            .bg(rgba(bg_inset()))
                             .border_1()
-                            .border_color(rgba(BORDER_SUBTLE))
+                            .border_color(rgba(border_subtle()))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -4764,14 +4823,14 @@ impl FlowStudioView {
                                     )
                                     .child(
                                         div()
-                                            .text_color(rgba(TEXT_SECONDARY))
+                                            .text_color(rgba(text_secondary()))
                                             .child(p.label.clone()),
                                     ),
                             )
                             .child(
                                 div()
                                     .font_family(FONT_MONO)
-                                    .text_color(rgba(TEXT_DISABLED))
+                                    .text_color(rgba(text_disabled()))
                                     .child(format!("wire {}", p.flow_type.display_name())),
                             )
                             .into_any_element(),
@@ -4789,7 +4848,7 @@ impl FlowStudioView {
                     div()
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgba(TEXT_MUTED))
+                        .text_color(rgba(text_muted()))
                         .child("PARAMETERS"),
                 )
                 .children(rows)
@@ -4827,14 +4886,14 @@ impl FlowStudioView {
                     .py_1()
                     .rounded(px(5.0))
                     .cursor_pointer()
-                    .bg(rgba(BG_SURFACE))
+                    .bg(rgba(bg_surface()))
                     .hover(|s| {
-                        s.bg(rgba(BG_SURFACE_HOVER))
-                            .border_color(rgba(BORDER_STRONG))
+                        s.bg(rgba(bg_surface_hover()))
+                            .border_color(rgba(border_strong()))
                     })
                     .active(|s| s.opacity(0.82))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(border_subtle()))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -4859,7 +4918,7 @@ impl FlowStudioView {
                             )
                             .child(
                                 div()
-                                    .text_color(rgba(TEXT_PRIMARY))
+                                    .text_color(rgba(text_primary()))
                                     .truncate()
                                     .child(label),
                             ),
@@ -4867,7 +4926,7 @@ impl FlowStudioView {
                     .child(
                         div()
                             .font_family(FONT_MONO)
-                            .text_color(rgba(TEXT_MUTED))
+                            .text_color(rgba(text_muted()))
                             .child(sub),
                     )
             };
@@ -4936,10 +4995,10 @@ impl FlowStudioView {
                             div()
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgba(TEXT_PRIMARY))
+                                .text_color(rgba(text_primary()))
                                 .child(self.flow.name.clone()),
                         )
-                        .child(div().text_xs().text_color(rgba(TEXT_SECONDARY)).child(desc)),
+                        .child(div().text_xs().text_color(rgba(text_secondary())).child(desc)),
                 )
                 .children((!input_chips.is_empty()).then(|| {
                     div()
@@ -4950,7 +5009,7 @@ impl FlowStudioView {
                             div()
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgba(TEXT_MUTED))
+                                .text_color(rgba(text_muted()))
                                 .child(format!("INPUTS ({})", input_chips.len())),
                         )
                         .children(input_chips)
@@ -4964,7 +5023,7 @@ impl FlowStudioView {
                             div()
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgba(TEXT_MUTED))
+                                .text_color(rgba(text_muted()))
                                 .child(format!("SCRIPTS ({})", code_chips.len())),
                         )
                         .children(code_chips)
@@ -4978,7 +5037,7 @@ impl FlowStudioView {
                             div()
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgba(TEXT_MUTED))
+                                .text_color(rgba(text_muted()))
                                 .child(format!("OUTPUTS ({})", output_chips.len())),
                         )
                         .children(output_chips)
@@ -4997,7 +5056,7 @@ impl FlowStudioView {
                     div()
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgba(TEXT_PRIMARY))
+                        .text_color(rgba(text_primary()))
                         .child(format!("{} nodes selected", selected.len())),
                 )
                 .child(
@@ -5007,10 +5066,10 @@ impl FlowStudioView {
                         .py_2()
                         .rounded(px(4.0))
                         .cursor_pointer()
-                        .bg(rgba(ACCENT_INVERT_BG))
+                        .bg(rgba(accent_invert_bg()))
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgba(ACCENT_INVERT_TEXT))
+                        .text_color(rgba(accent_invert_text()))
                         .on_click(cx.listener(|this, _, _, cx| this.merge_selected_nodes(cx)))
                         .child("Merge Selected Fields into Section Card"),
                 )
@@ -5087,22 +5146,22 @@ impl FlowStudioView {
                                                     .rounded(px(3.0))
                                                     .cursor_pointer()
                                                     .bg(if is_editing_member {
-                                                        rgba(BG_SURFACE_ACTIVE)
+                                                        rgba(bg_surface_active())
                                                     } else {
-                                                        rgba(BG_SURFACE)
+                                                        rgba(bg_surface())
                                                     })
-                                                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                                    .hover(|s| s.bg(rgba(bg_surface_hover())))
                                                     .border_1()
                                                     .border_color(if is_editing_member {
-                                                        rgba(BORDER_ACTIVE)
+                                                        rgba(border_active())
                                                     } else {
-                                                        rgba(BORDER_CONTROL)
+                                                        rgba(border_control())
                                                     })
                                                     .text_xs()
                                                     .text_color(if is_editing_member {
-                                                        rgba(TEXT_PRIMARY)
+                                                        rgba(text_primary())
                                                     } else {
-                                                        rgba(TEXT_SECONDARY)
+                                                        rgba(text_secondary())
                                                     })
                                                     .on_click(cx.listener(move |this, _, window, cx| {
                                                         if this.editing_value_node.as_deref()
@@ -5136,12 +5195,12 @@ impl FlowStudioView {
                                                             .px_1p5()
                                                             .rounded(px(3.0))
                                                             .cursor_pointer()
-                                                            .bg(rgba(BG_SURFACE))
-                                                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                                            .bg(rgba(bg_surface()))
+                                                            .hover(|s| s.bg(rgba(bg_surface_hover())))
                                                             .border_1()
-                                                            .border_color(rgba(BORDER_CONTROL))
+                                                            .border_color(rgba(border_control()))
                                                             .text_xs()
-                                                            .text_color(rgba(TEXT_SECONDARY))
+                                                            .text_color(rgba(text_secondary()))
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
                                                                     if reorder_section_member(
@@ -5167,12 +5226,12 @@ impl FlowStudioView {
                                                             .px_1p5()
                                                             .rounded(px(3.0))
                                                             .cursor_pointer()
-                                                            .bg(rgba(BG_SURFACE))
-                                                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                                            .bg(rgba(bg_surface()))
+                                                            .hover(|s| s.bg(rgba(bg_surface_hover())))
                                                             .border_1()
-                                                            .border_color(rgba(BORDER_CONTROL))
+                                                            .border_color(rgba(border_control()))
                                                             .text_xs()
-                                                            .text_color(rgba(TEXT_SECONDARY))
+                                                            .text_color(rgba(text_secondary()))
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
                                                                     if reorder_section_member(
@@ -5200,11 +5259,11 @@ impl FlowStudioView {
                                 div()
                                     .p_2()
                                     .rounded(px(6.0))
-                                    .bg(rgba(BG_INSET))
+                                    .bg(rgba(bg_inset()))
                                     .border_1()
-                                    .border_color(rgba(BORDER_SUBTLE))
+                                    .border_color(rgba(border_subtle()))
                                     .text_xs()
-                                    .text_color(rgba(TEXT_PRIMARY))
+                                    .text_color(rgba(text_primary()))
                                     .child(node.label()),
                             )
                         }
@@ -5228,7 +5287,7 @@ impl FlowStudioView {
                                 div()
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgba(TEXT_SECONDARY))
+                                    .text_color(rgba(text_secondary()))
                                     .child(format!("SECTION ({})", sec.id)),
                             ),
                     )
@@ -5247,21 +5306,21 @@ impl FlowStudioView {
                                     .cursor_pointer()
                                     .border_1()
                                     .bg(if emit_on {
-                                        rgba(BG_SURFACE_ACTIVE)
+                                        rgba(bg_surface_active())
                                     } else {
-                                        rgba(BG_SURFACE)
+                                        rgba(bg_surface())
                                     })
-                                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                    .hover(|s| s.bg(rgba(bg_surface_hover())))
                                     .border_color(if emit_on {
-                                        rgba(BORDER_ACTIVE)
+                                        rgba(border_active())
                                     } else {
-                                        rgba(BORDER_CONTROL)
+                                        rgba(border_control())
                                     })
                                     .text_xs()
                                     .text_color(if emit_on {
-                                        rgba(TEXT_PRIMARY)
+                                        rgba(text_primary())
                                     } else {
-                                        rgba(TEXT_SECONDARY)
+                                        rgba(text_secondary())
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.toggle_section_emit_object(&sec_id_toggle, cx);
@@ -5281,21 +5340,21 @@ impl FlowStudioView {
                                     .cursor_pointer()
                                     .border_1()
                                     .bg(if bundle_on {
-                                        rgba(BG_SURFACE_ACTIVE)
+                                        rgba(bg_surface_active())
                                     } else {
-                                        rgba(BG_SURFACE)
+                                        rgba(bg_surface())
                                     })
-                                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                    .hover(|s| s.bg(rgba(bg_surface_hover())))
                                     .border_color(if bundle_on {
-                                        rgba(BORDER_ACTIVE)
+                                        rgba(border_active())
                                     } else {
-                                        rgba(BORDER_CONTROL)
+                                        rgba(border_control())
                                     })
                                     .text_xs()
                                     .text_color(if bundle_on {
-                                        rgba(TEXT_PRIMARY)
+                                        rgba(text_primary())
                                     } else {
-                                        rgba(TEXT_SECONDARY)
+                                        rgba(text_secondary())
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(st) = toggle_output_section_bundle(
@@ -5323,11 +5382,11 @@ impl FlowStudioView {
                                     .py_1()
                                     .rounded(px(4.0))
                                     .cursor_pointer()
-                                    .bg(rgba(SEMANTIC_ERR_BG))
+                                    .bg(rgba(semantic_err_bg()))
                                     .border_1()
-                                    .border_color(rgba(SEMANTIC_ERR_BORDER))
+                                    .border_color(rgba(semantic_err_border()))
                                     .text_xs()
-                                    .text_color(rgba(SEMANTIC_ERR_TEXT))
+                                    .text_color(rgba(semantic_err_text()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.unmerge_section_by_id(&sec_id_unmerge, cx);
                                     }))
@@ -5351,7 +5410,7 @@ impl FlowStudioView {
                 .flex_1()
                 .p_3()
                 .text_xs()
-                .text_color(rgba(TEXT_MUTED))
+                .text_color(rgba(text_muted()))
                 .child(format!("Graph node: {sel_id} (reroute / helper)"))
                 .into_any_element();
         };
@@ -5405,7 +5464,7 @@ impl FlowStudioView {
                         div()
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgba(TEXT_PRIMARY))
+                            .text_color(rgba(text_primary()))
                             .truncate()
                             .child(node.label())
                             .into_any_element()
@@ -5421,11 +5480,11 @@ impl FlowStudioView {
                             .px_1p5()
                             .py_0p5()
                             .rounded(px(3.0))
-                            .bg(rgba(BG_SURFACE))
+                            .bg(rgba(bg_surface()))
                             .border_1()
-                            .border_color(rgba(BORDER_CONTROL))
+                            .border_color(rgba(border_control()))
                             .text_xs()
-                            .text_color(rgba(TEXT_SECONDARY))
+                            .text_color(rgba(text_secondary()))
                             .child(
                                 node.preset_category()
                                     .unwrap_or(&node.node_type)
@@ -5437,7 +5496,7 @@ impl FlowStudioView {
                 el.child(
                     div()
                         .text_xs()
-                        .text_color(rgba(TEXT_MUTED))
+                        .text_color(rgba(text_muted()))
                         .child(port_summary.clone()),
                 )
             });
@@ -5459,10 +5518,10 @@ impl FlowStudioView {
                         .py_1p5()
                         .rounded(px(6.0))
                         .cursor_pointer()
-                        .bg(rgba(BG_SURFACE))
-                        .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)).border_color(rgba(BORDER_STRONG)))
+                        .bg(rgba(bg_surface()))
+                        .hover(|s| s.bg(rgba(bg_surface_hover())).border_color(rgba(border_strong())))
                         .border_1()
-                        .border_color(rgba(BORDER_CONTROL))
+                        .border_color(rgba(border_control()))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -5478,8 +5537,8 @@ impl FlowStudioView {
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
-                                .text_color(rgba(TEXT_PRIMARY))
-                                .child(icon(StudioIcon::Code, 13.0, TEXT_SECONDARY))
+                                .text_color(rgba(text_primary()))
+                                .child(icon(StudioIcon::Code, 13.0, text_secondary()))
                                 .child(if show_code {
                                     "Hide Source Code"
                                 } else {
@@ -5493,7 +5552,7 @@ impl FlowStudioView {
                                 StudioIcon::ChevronDown
                             },
                             12.0,
-                            TEXT_MUTED,
+                            text_muted(),
                         )),
                 );
             }
@@ -5522,12 +5581,12 @@ impl FlowStudioView {
                             .px_1p5()
                             .py_0p5()
                             .rounded(px(4.0))
-                            .bg(rgba(BG_SURFACE))
+                            .bg(rgba(bg_surface()))
                             .border_1()
                             .border_color(if is_picking {
-                                rgba(BORDER_ACTIVE)
+                                rgba(border_active())
                             } else {
-                                rgba(BORDER_CONTROL)
+                                rgba(border_control())
                             })
                             .flex()
                             .items_center()
@@ -5543,7 +5602,7 @@ impl FlowStudioView {
                             .child(
                                 div()
                                     .font_family(FONT_MONO)
-                                    .text_color(rgba(TEXT_PRIMARY))
+                                    .text_color(rgba(text_primary()))
                                     .child(p.id.clone()),
                             )
                             .child(
@@ -5553,16 +5612,16 @@ impl FlowStudioView {
                                     .rounded(px(3.0))
                                     .cursor_pointer()
                                     .bg(if is_picking {
-                                        rgba(BG_SURFACE_ACTIVE)
+                                        rgba(bg_surface_active())
                                     } else {
-                                        rgba(BG_INSET)
+                                        rgba(bg_inset())
                                     })
-                                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                    .hover(|s| s.bg(rgba(bg_surface_hover())))
                                     .font_family(FONT_MONO)
                                     .text_color(if is_picking {
-                                        rgba(TEXT_PRIMARY)
+                                        rgba(text_primary())
                                     } else {
-                                        rgba(TEXT_SECONDARY)
+                                        rgba(text_secondary())
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let target = (is_output, pname_pick.clone());
@@ -5579,8 +5638,8 @@ impl FlowStudioView {
                                 div()
                                     .id(SharedString::from(format!("port-del-{dir_tag}-{idx}-{}", p.id)))
                                     .cursor_pointer()
-                                    .text_color(rgba(TEXT_MUTED))
-                                    .hover(|s| s.text_color(rgba(SEMANTIC_ERR)))
+                                    .text_color(rgba(text_muted()))
+                                    .hover(|s| s.text_color(rgba(semantic_err())))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if this
                                             .editing_port_type
@@ -5622,18 +5681,18 @@ impl FlowStudioView {
                             .cursor_pointer()
                             .border_1()
                             .bg(if selected {
-                                rgba(BG_SURFACE_ACTIVE)
+                                rgba(bg_surface_active())
                             } else {
-                                rgba(BG_SURFACE)
+                                rgba(bg_surface())
                             })
                             .border_color(if selected {
-                                rgba(BORDER_ACTIVE)
+                                rgba(border_active())
                             } else {
-                                rgba(BORDER_SUBTLE)
+                                rgba(border_subtle())
                             })
                             .hover(|s| {
-                                s.bg(rgba(BG_SURFACE_HOVER))
-                                    .border_color(rgba(BORDER_STRONG))
+                                s.bg(rgba(bg_surface_hover()))
+                                    .border_color(rgba(border_strong()))
                             })
                             .flex()
                             .items_center()
@@ -5641,9 +5700,9 @@ impl FlowStudioView {
                             .text_xs()
                             .font_family(FONT_MONO)
                             .text_color(if selected {
-                                rgba(TEXT_PRIMARY)
+                                rgba(text_primary())
                             } else {
-                                rgba(TEXT_SECONDARY)
+                                rgba(text_secondary())
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(n) = this.flow.find_node_mut(&nid_set) {
@@ -5673,16 +5732,16 @@ impl FlowStudioView {
                     div()
                         .p_1p5()
                         .rounded(px(5.0))
-                        .bg(rgba(BG_APP))
+                        .bg(rgba(bg_app()))
                         .border_1()
-                        .border_color(rgba(BORDER_CONTROL))
+                        .border_color(rgba(border_control()))
                         .flex()
                         .flex_col()
                         .gap_1()
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgba(TEXT_MUTED))
+                                .text_color(rgba(text_muted()))
                                 .child(format!("Type for `{active_name}`:")),
                         )
                         .child(div().flex().flex_wrap().gap_1().children(pills))
@@ -5703,9 +5762,9 @@ impl FlowStudioView {
                     .min_w(px(0.0))
                     .p_2()
                     .rounded(px(6.0))
-                    .bg(rgba(BG_INSET))
+                    .bg(rgba(bg_inset()))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(border_subtle()))
                     .flex()
                     .flex_col()
                     .gap_1p5()
@@ -5726,7 +5785,7 @@ impl FlowStudioView {
                                     .items_center()
                                     .gap_1p5()
                                     .text_xs()
-                                    .text_color(rgba(TEXT_PRIMARY))
+                                    .text_color(rgba(text_primary()))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.ports_editor_open = !this.ports_editor_open;
                                         if !this.ports_editor_open {
@@ -5746,16 +5805,16 @@ impl FlowStudioView {
                                     .py_0p5()
                                     .rounded(px(4.0))
                                     .cursor_pointer()
-                                    .bg(rgba(BG_SURFACE))
+                                    .bg(rgba(bg_surface()))
                                     .hover(|s| {
-                                        s.bg(rgba(BG_SURFACE_HOVER))
-                                            .border_color(rgba(BORDER_STRONG))
+                                        s.bg(rgba(bg_surface_hover()))
+                                            .border_color(rgba(border_strong()))
                                     })
                                     .active(|s| s.opacity(0.8))
                                     .border_1()
-                                    .border_color(rgba(BORDER_CONTROL))
+                                    .border_color(rgba(border_control()))
                                     .text_xs()
-                                    .text_color(rgba(TEXT_SECONDARY))
+                                    .text_color(rgba(text_secondary()))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if let Some(n) = this.flow.find_node_mut(&nid_sync) {
                                             let (si, so) = sync_code_node_ports_from_source(n);
@@ -5780,7 +5839,7 @@ impl FlowStudioView {
                         el.child(
                             div()
                                 .text_xs()
-                                .text_color(rgba(TEXT_MUTED))
+                                .text_color(rgba(text_muted()))
                                 .truncate()
                                 .child(port_summary.clone()),
                         )
@@ -5796,13 +5855,13 @@ impl FlowStudioView {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgba(TEXT_MUTED))
+                                        .text_color(rgba(text_muted()))
                                         .child("Inputs (click type to pick):"),
                                 )
                                 .child(if in_chips.is_empty() {
                                     div()
                                         .text_xs()
-                                        .text_color(rgba(TEXT_DISABLED))
+                                        .text_color(rgba(text_disabled()))
                                         .child("No inputs")
                                         .into_any_element()
                                 } else {
@@ -5825,13 +5884,13 @@ impl FlowStudioView {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgba(TEXT_MUTED))
+                                        .text_color(rgba(text_muted()))
                                         .child("Outputs (click type to pick):"),
                                 )
                                 .child(if out_chips.is_empty() {
                                     div()
                                         .text_xs()
-                                        .text_color(rgba(TEXT_DISABLED))
+                                        .text_color(rgba(text_disabled()))
                                         .child("No outputs")
                                         .into_any_element()
                                 } else {
@@ -5867,12 +5926,12 @@ impl FlowStudioView {
                                         .py_1()
                                         .rounded(px(4.0))
                                         .cursor_pointer()
-                                        .bg(rgba(BG_SURFACE))
-                                        .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                        .bg(rgba(bg_surface()))
+                                        .hover(|s| s.bg(rgba(bg_surface_hover())))
                                         .border_1()
-                                        .border_color(rgba(BORDER_CONTROL))
+                                        .border_color(rgba(border_control()))
                                         .text_xs()
-                                        .text_color(rgba(TEXT_PRIMARY))
+                                        .text_color(rgba(text_primary()))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             let raw = this
                                                 .new_port_name_input
@@ -5913,12 +5972,12 @@ impl FlowStudioView {
                                         .py_1()
                                         .rounded(px(4.0))
                                         .cursor_pointer()
-                                        .bg(rgba(BG_SURFACE))
-                                        .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                        .bg(rgba(bg_surface()))
+                                        .hover(|s| s.bg(rgba(bg_surface_hover())))
                                         .border_1()
-                                        .border_color(rgba(BORDER_CONTROL))
+                                        .border_color(rgba(border_control()))
                                         .text_xs()
-                                        .text_color(rgba(TEXT_PRIMARY))
+                                        .text_color(rgba(text_primary()))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             let raw = this
                                                 .new_port_name_input
@@ -5966,12 +6025,12 @@ impl FlowStudioView {
                             String::new()
                         }
                     ),
-                    SEMANTIC_ERR,
+                    semantic_err(),
                 )
             } else if diag.warnings > 0 {
-                (format!("{} warn", diag.warnings), SEMANTIC_WARN)
+                (format!("{} warn", diag.warnings), semantic_warn())
             } else {
-                ("OK".to_owned(), SEMANTIC_OK)
+                ("OK".to_owned(), semantic_ok())
             };
 
             let (sig_hint, cursor_pos) = {
@@ -5996,16 +6055,16 @@ impl FlowStudioView {
                 .h(px(22.0))
                 .px(px(7.0))
                 .rounded(px(5.0))
-                .bg(rgba(BG_SURFACE))
+                .bg(rgba(bg_surface()))
                 .border_1()
                 .border_color(if has_diags {
-                    rgba(BORDER_CONTROL)
+                    rgba(border_control())
                 } else {
-                    rgba(BORDER_SUBTLE)
+                    rgba(border_subtle())
                 })
                 .when(has_diags, |s| {
                     s.cursor_pointer()
-                        .hover(|h| h.bg(rgba(BG_SURFACE_HOVER)).border_color(rgba(BORDER_STRONG)))
+                        .hover(|h| h.bg(rgba(bg_surface_hover())).border_color(rgba(border_strong())))
                         .active(|a| a.opacity(0.8))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.jump_to_next_diagnostic(window, cx);
@@ -6038,12 +6097,12 @@ impl FlowStudioView {
                             .px(px(7.0))
                             .rounded(px(5.0))
                             .cursor_pointer()
-                            .bg(rgba(BG_INSET))
+                            .bg(rgba(bg_inset()))
                             .border_1()
-                            .border_color(rgba(BORDER_SUBTLE))
+                            .border_color(rgba(border_subtle()))
                             .hover(|s| {
-                                s.bg(rgba(BG_SURFACE_HOVER))
-                                    .border_color(rgba(BORDER_CONTROL))
+                                s.bg(rgba(bg_surface_hover()))
+                                    .border_color(rgba(border_control()))
                             })
                             .active(|s| s.opacity(0.8))
                             .flex()
@@ -6054,15 +6113,15 @@ impl FlowStudioView {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.insert_input_port_snippet(&port_for_click, window, cx);
                             }))
-                            .child(icon(StudioIcon::Plus, 10.0, TEXT_MUTED))
+                            .child(icon(StudioIcon::Plus, 10.0, text_muted()))
                             .child(
                                 div()
-                                    .text_color(rgba(TEXT_PRIMARY))
+                                    .text_color(rgba(text_primary()))
                                     .child(port.id.clone()),
                             )
                             .child(
                                 div()
-                                    .text_color(rgba(TEXT_MUTED))
+                                    .text_color(rgba(text_muted()))
                                     .child(format!(":{}", port.type_name)),
                             )
                     })
@@ -6075,7 +6134,7 @@ impl FlowStudioView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgba(TEXT_MUTED))
+                            .text_color(rgba(text_muted()))
                             .pr_1()
                             .child("Inputs:"),
                     )
@@ -6103,8 +6162,8 @@ impl FlowStudioView {
                                         .gap(px(5.0))
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(rgba(TEXT_SECONDARY))
-                                        .child(icon(StudioIcon::Code, 13.0, TEXT_MUTED))
+                                        .text_color(rgba(text_secondary()))
+                                        .child(icon(StudioIcon::Code, 13.0, text_muted()))
                                         .child("TypeScript"),
                                 )
                                 .child(diag_pill),
@@ -6124,18 +6183,18 @@ impl FlowStudioView {
                                         .cursor_pointer()
                                         .border_1()
                                         .border_color(if has_diags {
-                                            rgba(BORDER_CONTROL)
+                                            rgba(border_control())
                                         } else {
                                             rgba(0x00000000)
                                         })
                                         .bg(if has_diags {
-                                            rgba(BG_SURFACE)
+                                            rgba(bg_surface())
                                         } else {
                                             rgba(0x00000000)
                                         })
                                         .hover(|s| {
-                                            s.bg(rgba(BG_SURFACE_HOVER))
-                                                .border_color(rgba(BORDER_STRONG))
+                                            s.bg(rgba(bg_surface_hover()))
+                                                .border_color(rgba(border_strong()))
                                         })
                                         .active(|s| s.opacity(0.8))
                                         .flex()
@@ -6154,9 +6213,9 @@ impl FlowStudioView {
                                             StudioIcon::Lightbulb,
                                             13.0,
                                             if has_diags {
-                                                SEMANTIC_WARN
+                                                semantic_warn()
                                             } else {
-                                                TEXT_MUTED
+                                                text_muted()
                                             },
                                         )),
                                 )
@@ -6168,23 +6227,23 @@ impl FlowStudioView {
                                         .px(px(7.0))
                                         .rounded(px(5.0))
                                         .cursor_pointer()
-                                        .bg(rgba(BG_SURFACE))
+                                        .bg(rgba(bg_surface()))
                                         .hover(|s| {
-                                            s.bg(rgba(BG_SURFACE_HOVER))
-                                                .border_color(rgba(BORDER_STRONG))
+                                            s.bg(rgba(bg_surface_hover()))
+                                                .border_color(rgba(border_strong()))
                                         })
                                         .active(|s| s.opacity(0.8))
                                         .border_1()
-                                        .border_color(rgba(BORDER_CONTROL))
+                                        .border_color(rgba(border_control()))
                                         .flex()
                                         .items_center()
                                         .gap(px(4.0))
                                         .text_xs()
-                                        .text_color(rgba(TEXT_SECONDARY))
+                                        .text_color(rgba(text_secondary()))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.format_active_code_editor(window, cx);
                                         }))
-                                        .child(icon(StudioIcon::Wand, 12.0, TEXT_SECONDARY))
+                                        .child(icon(StudioIcon::Wand, 12.0, text_secondary()))
                                         .child("Format"),
                                 )
                                 .child(
@@ -6196,20 +6255,20 @@ impl FlowStudioView {
                                         .rounded(px(5.0))
                                         .cursor_pointer()
                                         .bg(if wrap_on {
-                                            rgba(BG_SURFACE_ACTIVE)
+                                            rgba(bg_surface_active())
                                         } else {
-                                            rgba(BG_SURFACE)
+                                            rgba(bg_surface())
                                         })
                                         .hover(|s| {
-                                            s.bg(rgba(BG_SURFACE_HOVER))
-                                                .border_color(rgba(BORDER_STRONG))
+                                            s.bg(rgba(bg_surface_hover()))
+                                                .border_color(rgba(border_strong()))
                                         })
                                         .active(|s| s.opacity(0.8))
                                         .border_1()
                                         .border_color(if wrap_on {
-                                            rgba(BORDER_ACTIVE)
+                                            rgba(border_active())
                                         } else {
-                                            rgba(BORDER_CONTROL)
+                                            rgba(border_control())
                                         })
                                         .flex()
                                         .items_center()
@@ -6226,9 +6285,9 @@ impl FlowStudioView {
                                             StudioIcon::WrapText,
                                             13.0,
                                             if wrap_on {
-                                                TEXT_PRIMARY
+                                                text_primary()
                                             } else {
-                                                TEXT_MUTED
+                                                text_muted()
                                             },
                                         )),
                                 )
@@ -6241,20 +6300,20 @@ impl FlowStudioView {
                                         .rounded(px(5.0))
                                         .cursor_pointer()
                                         .bg(if is_zoomed {
-                                            rgba(BG_SURFACE_ACTIVE)
+                                            rgba(bg_surface_active())
                                         } else {
-                                            rgba(BG_SURFACE)
+                                            rgba(bg_surface())
                                         })
                                         .hover(|s| {
-                                            s.bg(rgba(BG_SURFACE_HOVER))
-                                                .border_color(rgba(BORDER_STRONG))
+                                            s.bg(rgba(bg_surface_hover()))
+                                                .border_color(rgba(border_strong()))
                                         })
                                         .active(|s| s.opacity(0.8))
                                         .border_1()
                                         .border_color(if is_zoomed {
-                                            rgba(BORDER_ACTIVE)
+                                            rgba(border_active())
                                         } else {
-                                            rgba(BORDER_CONTROL)
+                                            rgba(border_control())
                                         })
                                         .flex()
                                         .items_center()
@@ -6274,9 +6333,9 @@ impl FlowStudioView {
                                             },
                                             12.5,
                                             if is_zoomed {
-                                                TEXT_PRIMARY
+                                                text_primary()
                                             } else {
-                                                TEXT_SECONDARY
+                                                text_secondary()
                                             },
                                         )),
                                 ),
@@ -6316,9 +6375,9 @@ impl FlowStudioView {
                         .px_2()
                         .py_1()
                         .rounded(px(4.0))
-                        .bg(rgba(BG_INSET))
+                        .bg(rgba(bg_inset()))
                         .border_1()
-                        .border_color(rgba(BORDER_SUBTLE))
+                        .border_color(rgba(border_subtle()))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -6330,9 +6389,9 @@ impl FlowStudioView {
                                 .text_xs()
                                 .when(sig_hint.is_some(), |el| el.font_family(FONT_MONO))
                                 .text_color(if sig_hint.is_some() {
-                                    rgba(TEXT_PRIMARY)
+                                    rgba(text_primary())
                                 } else {
-                                    rgba(TEXT_MUTED)
+                                    rgba(text_muted())
                                 })
                                 .truncate()
                                 .child(sig_hint.unwrap_or_else(|| {
@@ -6345,7 +6404,7 @@ impl FlowStudioView {
                                 .flex_shrink_0()
                                 .text_xs()
                                 .font_family(FONT_MONO)
-                                .text_color(rgba(TEXT_MUTED))
+                                .text_color(rgba(text_muted()))
                                 .child(format!(
                                     "Ln {}, Col {}",
                                     cursor_pos.line + 1,
@@ -6380,11 +6439,11 @@ impl FlowStudioView {
                         .rounded(px(4.0))
                         .cursor_pointer()
                         .border_1()
-                        .bg(if active { rgba(BG_SURFACE_ACTIVE) } else { rgba(BG_SURFACE) })
-                        .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
-                        .border_color(if active { rgba(BORDER_ACTIVE) } else { rgba(BORDER_CONTROL) })
+                        .bg(if active { rgba(bg_surface_active()) } else { rgba(bg_surface()) })
+                        .hover(|s| s.bg(rgba(bg_surface_hover())))
+                        .border_color(if active { rgba(border_active()) } else { rgba(border_control()) })
                         .text_xs()
-                        .text_color(if active { rgba(TEXT_PRIMARY) } else { rgba(TEXT_SECONDARY) })
+                        .text_color(if active { rgba(text_primary()) } else { rgba(text_secondary()) })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(n) = this.flow.find_node_mut(&nid_t) {
                                 set_node_data_type(n, tag);
@@ -6401,7 +6460,7 @@ impl FlowStudioView {
                         .flex_wrap()
                         .items_center()
                         .gap_1()
-                        .child(div().text_xs().text_color(rgba(TEXT_MUTED)).child("Type:"))
+                        .child(div().text_xs().text_color(rgba(text_muted())).child("Type:"))
                         .children(out_type_pills),
                 );
             }
@@ -6417,9 +6476,9 @@ impl FlowStudioView {
                     div()
                         .p_3()
                         .rounded(px(6.0))
-                        .bg(rgba(BG_INSET))
+                        .bg(rgba(bg_inset()))
                         .border_1()
-                        .border_color(rgba(BORDER_SUBTLE))
+                        .border_color(rgba(border_subtle()))
                         .flex()
                         .flex_col()
                         .gap_2()
@@ -6427,13 +6486,13 @@ impl FlowStudioView {
                             div()
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(rgba(TEXT_PRIMARY))
+                                .text_color(rgba(text_primary()))
                                 .child("Live preview active in Run & Outputs"),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgba(TEXT_MUTED))
+                                .text_color(rgba(text_muted()))
                                 .child("Both Inspect and Run & Outputs are visible — selecting any output node syncs it straight into the Run & Outputs viewer."),
                         ),
                 );
@@ -6442,16 +6501,16 @@ impl FlowStudioView {
                     div()
                         .p_3()
                         .rounded(px(6.0))
-                        .bg(rgba(BG_INSET))
+                        .bg(rgba(bg_inset()))
                         .border_1()
-                        .border_color(rgba(BORDER_SUBTLE))
+                        .border_color(rgba(border_subtle()))
                         .flex()
                         .flex_col()
                         .gap_2()
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgba(TEXT_MUTED))
+                                .text_color(rgba(text_muted()))
                                 .child("Run the flow to preview this output live (3D schematic, image, heightmap, table, or JSON)."),
                         )
                         .child(
@@ -6462,12 +6521,12 @@ impl FlowStudioView {
                                 .py_1()
                                 .rounded(px(6.0))
                                 .cursor_pointer()
-                                .bg(rgba(SEMANTIC_RUN_BG))
-                                .hover(|s| s.bg(rgba(SEMANTIC_RUN_HOVER)))
+                                .bg(rgba(semantic_run_bg()))
+                                .hover(|s| s.bg(rgba(semantic_run_hover())))
                                 .active(|s| s.opacity(0.85))
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgba(SEMANTIC_RUN_TEXT))
+                                .text_color(rgba(semantic_run_text()))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.run_current_flow(window, cx)
                                 }))
@@ -6514,9 +6573,9 @@ impl FlowStudioView {
                         .px_2()
                         .py_1()
                         .rounded(px(4.0))
-                        .bg(rgba(BG_SURFACE))
+                        .bg(rgba(bg_surface()))
                         .border_1()
-                        .border_color(rgba(BORDER_CONTROL))
+                        .border_color(rgba(border_control()))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -6524,15 +6583,15 @@ impl FlowStudioView {
                         .child(
                             div()
                                 .font_family(FONT_MONO)
-                                .text_color(rgba(TEXT_PRIMARY))
+                                .text_color(rgba(text_primary()))
                                 .child(fname.clone()),
                         )
                         .child(
                             div()
                                 .id(SharedString::from(format!("bundle-del-{i}-{fname}")))
                                 .cursor_pointer()
-                                .text_color(rgba(TEXT_MUTED))
-                                .hover(|s| s.text_color(rgba(SEMANTIC_ERR)))
+                                .text_color(rgba(text_muted()))
+                                .hover(|s| s.text_color(rgba(semantic_err())))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     remove_bundle_field(&mut this.flow, &nid_del, &fname_del);
                                     this.mark_dirty();
@@ -6549,9 +6608,9 @@ impl FlowStudioView {
                 div()
                     .p_2()
                     .rounded(px(6.0))
-                    .bg(rgba(BG_INSET))
+                    .bg(rgba(bg_inset()))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(border_subtle()))
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -6559,7 +6618,7 @@ impl FlowStudioView {
                         div()
                             .text_xs()
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(rgba(TEXT_SECONDARY))
+                            .text_color(rgba(text_secondary()))
                             .child("Object Fields"),
                     )
                     .child(div().flex().flex_col().gap_1().children(field_rows))
@@ -6576,12 +6635,12 @@ impl FlowStudioView {
                                     .py_1()
                                     .rounded(px(4.0))
                                     .cursor_pointer()
-                                    .bg(rgba(BG_SURFACE))
-                                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                    .bg(rgba(bg_surface()))
+                                    .hover(|s| s.bg(rgba(bg_surface_hover())))
                                     .border_1()
-                                    .border_color(rgba(BORDER_CONTROL))
+                                    .border_color(rgba(border_control()))
                                     .text_xs()
-                                    .text_color(rgba(TEXT_PRIMARY))
+                                    .text_color(rgba(text_primary()))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let raw = this
                                             .new_port_name_input
@@ -6632,11 +6691,11 @@ impl FlowStudioView {
                     .rounded(px(4.0))
                     .cursor_pointer()
                     .border_1()
-                    .bg(if active { rgba(BG_SURFACE_ACTIVE) } else { rgba(BG_SURFACE) })
-                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
-                    .border_color(if active { rgba(BORDER_ACTIVE) } else { rgba(BORDER_CONTROL) })
+                    .bg(if active { rgba(bg_surface_active()) } else { rgba(bg_surface()) })
+                    .hover(|s| s.bg(rgba(bg_surface_hover())))
+                    .border_color(if active { rgba(border_active()) } else { rgba(border_control()) })
                     .text_xs()
-                    .text_color(if active { rgba(TEXT_PRIMARY) } else { rgba(TEXT_SECONDARY) })
+                    .text_color(if active { rgba(text_primary()) } else { rgba(text_secondary()) })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(n) = this.flow.find_node_mut(&nid_t) {
                             set_node_data_type(n, tag);
@@ -6653,15 +6712,15 @@ impl FlowStudioView {
                 div()
                     .p_2()
                     .rounded(px(6.0))
-                    .bg(rgba(BG_INSET))
+                    .bg(rgba(bg_inset()))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(border_subtle()))
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(div().text_xs().text_color(rgba(TEXT_MUTED)).child("Constant Type:"))
+                    .child(div().text_xs().text_color(rgba(text_muted())).child("Constant Type:"))
                     .child(div().flex().flex_wrap().gap_1().children(type_pills))
-                    .child(div().text_xs().text_color(rgba(TEXT_MUTED)).child("Constant Value:"))
+                    .child(div().text_xs().text_color(rgba(text_muted())).child("Constant Value:"))
                     .child(
                         div()
                             .flex()
@@ -6675,12 +6734,12 @@ impl FlowStudioView {
                                     .py_1()
                                     .rounded(px(4.0))
                                     .cursor_pointer()
-                                    .bg(rgba(BG_SURFACE))
-                                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                    .bg(rgba(bg_surface()))
+                                    .hover(|s| s.bg(rgba(bg_surface_hover())))
                                     .border_1()
-                                    .border_color(rgba(BORDER_CONTROL))
+                                    .border_color(rgba(border_control()))
                                     .text_xs()
-                                    .text_color(rgba(TEXT_PRIMARY))
+                                    .text_color(rgba(text_primary()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let txt = this.value_input.read(cx).value().to_string();
                                         let parsed = match cur_tag_owned.as_str() {
@@ -6716,12 +6775,12 @@ impl FlowStudioView {
                     .flex_1()
                     .p_2()
                     .rounded(px(6.0))
-                    .bg(rgba(BG_INSET))
+                    .bg(rgba(bg_inset()))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(border_subtle()))
                     .font_family(FONT_MONO)
                     .text_xs()
-                    .text_color(rgba(TEXT_SECONDARY))
+                    .text_color(rgba(text_secondary()))
                     .overflow_hidden()
                     .child(pretty),
             );
@@ -6794,9 +6853,9 @@ impl FlowStudioView {
                         div()
                             .p_2()
                             .rounded(px(6.0))
-                            .bg(rgba(BG_INSET))
+                            .bg(rgba(bg_inset()))
                             .border_1()
-                            .border_color(rgba(BORDER_SUBTLE))
+                            .border_color(rgba(border_subtle()))
                             .flex()
                             .flex_col()
                             .gap_2()
@@ -6809,7 +6868,7 @@ impl FlowStudioView {
                                         div()
                                             .text_xs()
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgba(TEXT_PRIMARY))
+                                            .text_color(rgba(text_primary()))
                                             .child(section.label.clone()),
                                     )
                                     .when(show_edit_group, |el| {
@@ -6822,12 +6881,12 @@ impl FlowStudioView {
                                                 .py(px(1.0))
                                                 .rounded(px(3.0))
                                                 .cursor_pointer()
-                                                .bg(rgba(BG_SURFACE))
-                                                .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                                                .bg(rgba(bg_surface()))
+                                                .hover(|s| s.bg(rgba(bg_surface_hover())))
                                                 .border_1()
-                                                .border_color(rgba(BORDER_CONTROL))
+                                                .border_color(rgba(border_control()))
                                                 .text_xs()
-                                                .text_color(rgba(TEXT_SECONDARY))
+                                                .text_color(rgba(text_secondary()))
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         this.canvas.update(cx, |c, cx| {
@@ -6898,21 +6957,21 @@ impl FlowStudioView {
                             .cursor_pointer()
                             .border_1()
                             .bg(if is_sel {
-                                rgba(ACCENT_INVERT_BG)
+                                rgba(accent_invert_bg())
                             } else {
-                                rgba(BG_SURFACE)
+                                rgba(bg_surface())
                             })
                             .hover(|s| {
                                 if is_sel {
-                                    s.bg(rgba(ACCENT_INVERT_BG))
+                                    s.bg(rgba(accent_invert_bg()))
                                 } else {
-                                    s.bg(rgba(BG_SURFACE_HOVER))
+                                    s.bg(rgba(bg_surface_hover()))
                                 }
                             })
                             .border_color(if is_sel {
-                                rgba(ACCENT_INVERT_BG)
+                                rgba(accent_invert_bg())
                             } else {
-                                rgba(BORDER_CONTROL)
+                                rgba(border_control())
                             })
                             .text_xs()
                             .font_weight(if is_sel {
@@ -6921,9 +6980,9 @@ impl FlowStudioView {
                                 gpui::FontWeight::NORMAL
                             })
                             .text_color(if is_sel {
-                                rgba(ACCENT_INVERT_TEXT)
+                                rgba(accent_invert_text())
                             } else {
-                                rgba(TEXT_SECONDARY)
+                                rgba(text_secondary())
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.selected_output_key = Some(k_clone.clone());
@@ -6949,9 +7008,9 @@ impl FlowStudioView {
         let top_bar = div()
             .h(px(44.0))
             .px_3()
-            .bg(rgba(BG_PANEL))
+            .bg(rgba(bg_panel()))
             .border_b_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(border_subtle()))
             .flex()
             .items_center()
             .justify_between()
@@ -6982,7 +7041,7 @@ impl FlowStudioView {
                                 div()
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgba(TEXT_PRIMARY))
+                                    .text_color(rgba(text_primary()))
                                     .truncate()
                                     .child(active_title),
                             )
@@ -6992,12 +7051,12 @@ impl FlowStudioView {
                                         .px_2()
                                         .py(px(2.0))
                                         .rounded(px(4.0))
-                                        .bg(rgba(BG_INSET))
+                                        .bg(rgba(bg_inset()))
                                         .border_1()
-                                        .border_color(rgba(BORDER_SUBTLE))
+                                        .border_color(rgba(border_subtle()))
                                         .font_family(FONT_MONO)
                                         .text_xs()
-                                        .text_color(rgba(TEXT_MUTED))
+                                        .text_color(rgba(text_muted()))
                                         .child(active_summary),
                                 )
                             }),
@@ -7029,7 +7088,7 @@ impl FlowStudioView {
                             .flex()
                             .items_center()
                             .gap(px(7.0))
-                            .hover(|s| s.bg(rgba(BG_SURFACE)))
+                            .hover(|s| s.bg(rgba(bg_surface())))
                             .active(|s| s.opacity(0.85))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.auto_run = !this.auto_run;
@@ -7048,9 +7107,9 @@ impl FlowStudioView {
                                         gpui::FontWeight::NORMAL
                                     })
                                     .text_color(if self.auto_run {
-                                        rgba(TEXT_PRIMARY)
+                                        rgba(text_primary())
                                     } else {
-                                        rgba(TEXT_MUTED)
+                                        rgba(text_muted())
                                     })
                                     .child("Live Auto"),
                             )
@@ -7064,12 +7123,12 @@ impl FlowStudioView {
                                     .border_color(if self.auto_run {
                                         rgba(0x4ade8066)
                                     } else {
-                                        rgba(BORDER_CONTROL)
+                                        rgba(border_control())
                                     })
                                     .bg(if self.auto_run {
                                         rgba(0x16a34aff)
                                     } else {
-                                        rgba(SWITCH_OFF_TRACK)
+                                        rgba(switch_off_track())
                                     })
                                     .flex()
                                     .items_center()
@@ -7079,7 +7138,7 @@ impl FlowStudioView {
                                             .w(px(10.0))
                                             .h(px(10.0))
                                             .rounded_full()
-                                            .bg(rgba(SWITCH_KNOB))
+                                            .bg(rgba(switch_knob()))
                                             .shadow_sm(),
                                     ),
                             ),
@@ -7098,7 +7157,7 @@ impl FlowStudioView {
                                 rgba(0x16a34aff)
                             })
                             .border_color(if self.is_running {
-                                rgba(SEMANTIC_WARN)
+                                rgba(semantic_warn())
                             } else {
                                 rgba(0x4ade8077)
                             })
@@ -7143,9 +7202,9 @@ impl FlowStudioView {
                 .w(px(330.0))
                 .flex_shrink_0()
                 .h_full()
-                .bg(rgba(BG_PANEL))
+                .bg(rgba(bg_panel()))
                 .border_l_1()
-                .border_color(rgba(BORDER_SUBTLE))
+                .border_color(rgba(border_subtle()))
                 .flex()
                 .flex_col()
                 .overflow_hidden()
@@ -7154,7 +7213,7 @@ impl FlowStudioView {
                         .h(px(36.0))
                         .px_3()
                         .border_b_1()
-                        .border_color(rgba(BORDER_SUBTLE))
+                        .border_color(rgba(border_subtle()))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -7163,12 +7222,12 @@ impl FlowStudioView {
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
-                                .child(icon(StudioIcon::Sliders, 12.5, TEXT_MUTED))
+                                .child(icon(StudioIcon::Sliders, 12.5, text_muted()))
                                 .child(
                                     div()
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(rgba(TEXT_PRIMARY))
+                                        .text_color(rgba(text_primary()))
                                         .child(format!("LIVE INPUTS ({total_inputs})")),
                                 ),
                         )
@@ -7185,16 +7244,16 @@ impl FlowStudioView {
                                         .h(px(6.0))
                                         .rounded_full()
                                         .bg(if self.is_running {
-                                            rgba(SEMANTIC_WARN)
+                                            rgba(semantic_warn())
                                         } else if self.auto_run {
-                                            rgba(SEMANTIC_OK)
+                                            rgba(semantic_ok())
                                         } else {
-                                            rgba(TEXT_DISABLED)
+                                            rgba(text_disabled())
                                         }),
                                 )
                                 .child(
                                     div()
-                                        .text_color(rgba(TEXT_MUTED))
+                                        .text_color(rgba(text_muted()))
                                         .child(if self.is_running {
                                             "Rebuilding...".to_owned()
                                         } else if let Some(ms) = run_ms_label {
@@ -7213,11 +7272,11 @@ impl FlowStudioView {
                         .mt_2()
                         .p_2()
                         .rounded(px(6.0))
-                        .bg(rgba(SEMANTIC_ERR_BG))
+                        .bg(rgba(semantic_err_bg()))
                         .border_1()
-                        .border_color(rgba(SEMANTIC_ERR_BORDER))
+                        .border_color(rgba(semantic_err_border()))
                         .text_xs()
-                        .text_color(rgba(SEMANTIC_ERR_TEXT))
+                        .text_color(rgba(semantic_err_text()))
                         .child(err)
                 }))
                 .child(
@@ -7235,11 +7294,11 @@ impl FlowStudioView {
                                 div()
                                     .p_3()
                                     .rounded(px(6.0))
-                                    .bg(rgba(BG_INSET))
+                                    .bg(rgba(bg_inset()))
                                     .border_1()
-                                    .border_color(rgba(BORDER_SUBTLE))
+                                    .border_color(rgba(border_subtle()))
                                     .text_xs()
-                                    .text_color(rgba(TEXT_MUTED))
+                                    .text_color(rgba(text_muted()))
                                     .child(
                                         "No Flow input fields in this graph yet. Add Input nodes to tweak parameters live while flying through your schematic.",
                                     ),
@@ -7254,8 +7313,8 @@ impl FlowStudioView {
             .flex()
             .flex_col()
             .font_family(FONT_SANS)
-            .bg(rgba(BG_APP))
-            .text_color(rgba(TEXT_PRIMARY))
+            .bg(rgba(bg_app()))
+            .text_color(rgba(text_primary()))
             .overflow_hidden()
             .child(top_bar)
             .child(
@@ -7311,24 +7370,24 @@ impl FlowStudioView {
                         .py_1p5()
                         .rounded(px(6.0))
                         .bg(if res.success {
-                            rgba(SEMANTIC_OK_BG)
+                            rgba(semantic_ok_bg())
                         } else {
-                            rgba(SEMANTIC_ERR_BG)
+                            rgba(semantic_err_bg())
                         })
                         .border_1()
                         .border_color(if self.is_running {
-                            rgba(SEMANTIC_WARN)
+                            rgba(semantic_warn())
                         } else if res.success {
-                            rgba(SEMANTIC_OK_BORDER)
+                            rgba(semantic_ok_border())
                         } else {
-                            rgba(SEMANTIC_ERR_BORDER)
+                            rgba(semantic_err_border())
                         })
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap_2()
                         .text_xs()
-                        .text_color(rgba(TEXT_PRIMARY))
+                        .text_color(rgba(text_primary()))
                         .child(
                             div()
                                 .font_family(FONT_MONO)
@@ -7340,11 +7399,11 @@ impl FlowStudioView {
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded(px(3.0))
-                                .bg(rgba(BG_SURFACE_ACTIVE))
+                                .bg(rgba(bg_surface_active()))
                                 .border_1()
-                                .border_color(rgba(SEMANTIC_WARN))
+                                .border_color(rgba(semantic_warn()))
                                 .text_xs()
-                                .text_color(rgba(TEXT_PRIMARY))
+                                .text_color(rgba(text_primary()))
                                 .child("Updating...")
                         })),
                 )
@@ -7352,11 +7411,11 @@ impl FlowStudioView {
                     div()
                         .p_2()
                         .rounded(px(6.0))
-                        .bg(rgba(SEMANTIC_ERR_BG))
+                        .bg(rgba(semantic_err_bg()))
                         .border_1()
-                        .border_color(rgba(SEMANTIC_ERR_BORDER))
+                        .border_color(rgba(semantic_err_border()))
                         .text_xs()
-                        .text_color(rgba(SEMANTIC_ERR_TEXT))
+                        .text_color(rgba(semantic_err_text()))
                         .child(err.clone())
                 }));
         }
@@ -7387,14 +7446,14 @@ impl FlowStudioView {
                                     .gap_1p5()
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgba(TEXT_MUTED))
+                                    .text_color(rgba(text_muted()))
                                     .child(if inputs_collapsed { "›" } else { "↓" })
                                     .child(format!("INPUTS ({total_inputs})")),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgba(TEXT_DISABLED))
+                                    .text_color(rgba(text_disabled()))
                                     .child(if inputs_collapsed { "Show" } else { "Hide" }),
                             ),
                     )
@@ -7421,22 +7480,22 @@ impl FlowStudioView {
                         .cursor_pointer()
                         .border_1()
                         .bg(if is_sel {
-                            rgba(ACCENT_INVERT_BG)
+                            rgba(accent_invert_bg())
                         } else {
-                            rgba(BG_SURFACE)
+                            rgba(bg_surface())
                         })
                         .hover(|s| {
                             if is_sel {
-                                s.bg(rgba(ACCENT_INVERT_BG))
+                                s.bg(rgba(accent_invert_bg()))
                             } else {
-                                s.bg(rgba(BG_SURFACE_HOVER))
+                                s.bg(rgba(bg_surface_hover()))
                             }
                         })
                         .active(|s| s.opacity(0.82))
                         .border_color(if is_sel {
-                            rgba(ACCENT_INVERT_BG)
+                            rgba(accent_invert_bg())
                         } else {
-                            rgba(BORDER_CONTROL)
+                            rgba(border_control())
                         })
                         .text_xs()
                         .font_weight(if is_sel {
@@ -7445,9 +7504,9 @@ impl FlowStudioView {
                             gpui::FontWeight::NORMAL
                         })
                         .text_color(if is_sel {
-                            rgba(ACCENT_INVERT_TEXT)
+                            rgba(accent_invert_text())
                         } else {
-                            rgba(TEXT_SECONDARY)
+                            rgba(text_secondary())
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.selected_output_key = Some(k_clone.clone());
@@ -7465,7 +7524,7 @@ impl FlowStudioView {
                     div()
                         .pt_2()
                         .border_t_1()
-                        .border_color(rgba(BORDER_SUBTLE))
+                        .border_color(rgba(border_subtle()))
                         .flex()
                         .flex_col()
                         .gap_2()
@@ -7473,7 +7532,7 @@ impl FlowStudioView {
                             div()
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgba(TEXT_MUTED))
+                                .text_color(rgba(text_muted()))
                                 .child(format!("OUTPUTS ({})", res.output_viewers.len())),
                         )
                         .child(div().flex().flex_wrap().gap_1().children(output_pills))
@@ -7483,12 +7542,12 @@ impl FlowStudioView {
                     div()
                         .p_2()
                         .rounded(px(6.0))
-                        .bg(rgba(BG_INSET))
+                        .bg(rgba(bg_inset()))
                         .border_1()
-                        .border_color(rgba(BORDER_SUBTLE))
+                        .border_color(rgba(border_subtle()))
                         .font_family(FONT_MONO)
                         .text_xs()
-                        .text_color(rgba(TEXT_SECONDARY))
+                        .text_color(rgba(text_secondary()))
                         .child(res.logs.join("\n"))
                 }));
         } else {
@@ -7508,13 +7567,13 @@ impl FlowStudioView {
                             .p_2()
                             .rounded(px(5.0))
                             .cursor_pointer()
-                            .bg(rgba(BG_SURFACE))
+                            .bg(rgba(bg_surface()))
                             .hover(|s| {
-                                s.bg(rgba(BG_SURFACE_HOVER))
-                                    .border_color(rgba(BORDER_STRONG))
+                                s.bg(rgba(bg_surface_hover()))
+                                    .border_color(rgba(border_strong()))
                             })
                             .border_1()
-                            .border_color(rgba(BORDER_SUBTLE))
+                            .border_color(rgba(border_subtle()))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -7522,26 +7581,26 @@ impl FlowStudioView {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.focus_field_in_inspector(&target_id, window, cx);
                             }))
-                            .child(div().text_color(rgba(TEXT_PRIMARY)).child(lbl))
-                            .child(div().text_color(rgba(TEXT_MUTED)).child("Inspect ›"))
+                            .child(div().text_color(rgba(text_primary())).child(lbl))
+                            .child(div().text_color(rgba(text_muted())).child("Inspect ›"))
                     }
                     InterfaceItem::Section { section } => div()
                         .id(SharedString::from(format!("run-out-sec-{}", section.id)))
                         .p_2()
                         .rounded(px(5.0))
-                        .bg(rgba(BG_SURFACE))
+                        .bg(rgba(bg_surface()))
                         .border_1()
-                        .border_color(rgba(BORDER_SUBTLE))
+                        .border_color(rgba(border_subtle()))
                         .flex()
                         .items_center()
                         .justify_between()
                         .text_xs()
                         .child(
                             div()
-                                .text_color(rgba(TEXT_PRIMARY))
+                                .text_color(rgba(text_primary()))
                                 .child(format!("{} ({} outputs)", section.label, section.items.len())),
                         )
-                        .child(div().text_color(rgba(TEXT_MUTED)).child("section")),
+                        .child(div().text_color(rgba(text_muted())).child("section")),
                 })
                 .collect();
 
@@ -7549,7 +7608,7 @@ impl FlowStudioView {
                 div()
                     .pt_2()
                     .border_t_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(border_subtle()))
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -7557,7 +7616,7 @@ impl FlowStudioView {
                         div()
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgba(TEXT_MUTED))
+                            .text_color(rgba(text_muted()))
                             .child(format!("OUTPUTS ({})", output_nodes.len())),
                     )
                     .children(output_nodes)
@@ -7565,9 +7624,9 @@ impl FlowStudioView {
                         div()
                             .p_3()
                             .rounded(px(6.0))
-                            .bg(rgba(BG_INSET))
+                            .bg(rgba(bg_inset()))
                             .border_1()
-                            .border_color(rgba(BORDER_SUBTLE))
+                            .border_color(rgba(border_subtle()))
                             .flex()
                             .flex_col()
                             .gap_2()
@@ -7575,9 +7634,9 @@ impl FlowStudioView {
                                 div()
                                     .text_xs()
                                     .text_color(if self.is_running {
-                                        rgba(SEMANTIC_WARN)
+                                        rgba(semantic_warn())
                                     } else {
-                                        rgba(TEXT_MUTED)
+                                        rgba(text_muted())
                                     })
                                     .child(if self.is_running {
                                         "Executing flow..."
@@ -7593,12 +7652,12 @@ impl FlowStudioView {
                                     .py_1()
                                     .rounded(px(6.0))
                                     .cursor_pointer()
-                                    .bg(rgba(SEMANTIC_RUN_BG))
-                                    .hover(|s| s.bg(rgba(SEMANTIC_RUN_HOVER)))
+                                    .bg(rgba(semantic_run_bg()))
+                                    .hover(|s| s.bg(rgba(semantic_run_hover())))
                                     .active(|s| s.opacity(0.85))
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgba(SEMANTIC_RUN_TEXT))
+                                    .text_color(rgba(semantic_run_text()))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.run_current_flow(window, cx)
                                     }))
@@ -7627,12 +7686,12 @@ impl FlowStudioView {
                     .py_0p5()
                     .rounded(px(3.0))
                     .cursor_pointer()
-                    .bg(if is_all { rgba(BG_SURFACE_ACTIVE) } else { rgba(BG_SURFACE) })
-                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                    .bg(if is_all { rgba(bg_surface_active()) } else { rgba(bg_surface()) })
+                    .hover(|s| s.bg(rgba(bg_surface_hover())))
                     .border_1()
-                    .border_color(if is_all { rgba(BORDER_ACTIVE) } else { rgba(BORDER_SUBTLE) })
+                    .border_color(if is_all { rgba(border_active()) } else { rgba(border_subtle()) })
                     .text_xs()
-                    .text_color(if is_all { rgba(TEXT_PRIMARY) } else { rgba(TEXT_SECONDARY) })
+                    .text_color(if is_all { rgba(text_primary()) } else { rgba(text_secondary()) })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.add_node_category = None;
                         cx.notify();
@@ -7650,12 +7709,12 @@ impl FlowStudioView {
                     .py_0p5()
                     .rounded(px(3.0))
                     .cursor_pointer()
-                    .bg(if is_active { rgba(BG_SURFACE_ACTIVE) } else { rgba(BG_SURFACE) })
-                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                    .bg(if is_active { rgba(bg_surface_active()) } else { rgba(bg_surface()) })
+                    .hover(|s| s.bg(rgba(bg_surface_hover())))
                     .border_1()
-                    .border_color(if is_active { rgba(BORDER_ACTIVE) } else { rgba(BORDER_SUBTLE) })
+                    .border_color(if is_active { rgba(border_active()) } else { rgba(border_subtle()) })
                     .text_xs()
-                    .text_color(if is_active { rgba(TEXT_PRIMARY) } else { rgba(TEXT_SECONDARY) })
+                    .text_color(if is_active { rgba(text_primary()) } else { rgba(text_secondary()) })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.add_node_category = Some(cat);
                         cx.notify();
@@ -7691,7 +7750,7 @@ impl FlowStudioView {
                     .px_1()
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgba(TEXT_MUTED))
+                    .text_color(rgba(text_muted()))
                     .child(cat.label().to_uppercase())
                     .into_any_element(),
             );
@@ -7706,7 +7765,7 @@ impl FlowStudioView {
                         .py_1p5()
                         .rounded(px(4.0))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                        .hover(|s| s.bg(rgba(bg_surface_hover())))
                         .flex()
                         .items_start()
                         .gap_2()
@@ -7732,13 +7791,13 @@ impl FlowStudioView {
                                     div()
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(rgba(TEXT_PRIMARY))
+                                        .text_color(rgba(text_primary()))
                                         .child(meta.label),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgba(TEXT_MUTED))
+                                        .text_color(rgba(text_muted()))
                                         .truncate()
                                         .child(meta.description),
                                 ),
@@ -7753,7 +7812,7 @@ impl FlowStudioView {
                 div()
                     .p_3()
                     .text_xs()
-                    .text_color(rgba(TEXT_MUTED))
+                    .text_color(rgba(text_muted()))
                     .child("No matching node templates.")
                     .into_any_element(),
             );
@@ -7791,9 +7850,9 @@ impl FlowStudioView {
                         .max_h(px(500.0))
                         .p_2()
                         .rounded(px(8.0))
-                        .bg(rgba(BG_OVERLAY))
+                        .bg(rgba(bg_overlay()))
                         .border_1()
-                        .border_color(rgba(BORDER_STRONG))
+                        .border_color(rgba(border_strong()))
                         .flex()
                         .flex_col()
                         .gap_1p5()
@@ -7809,14 +7868,14 @@ impl FlowStudioView {
                                 .child(
                                     div()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(rgba(TEXT_PRIMARY))
+                                        .text_color(rgba(text_primary()))
                                         .child("Add Flow Node"),
                                 )
                                 .child(
                                     div()
                                         .id("close-add-menu")
                                         .cursor_pointer()
-                                        .text_color(rgba(TEXT_MUTED))
+                                        .text_color(rgba(text_muted()))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.add_menu = None;
                                             cx.notify();
@@ -7860,11 +7919,11 @@ impl FlowStudioView {
                     .rounded(px(4.0))
                     .cursor_pointer()
                     .bg(if is_active {
-                        rgba(BG_SURFACE_ACTIVE)
+                        rgba(bg_surface_active())
                     } else {
                         rgba(0x00000000)
                     })
-                    .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                    .hover(|s| s.bg(rgba(bg_surface_hover())))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -7877,9 +7936,9 @@ impl FlowStudioView {
                     .child(
                         div()
                             .text_color(if is_active {
-                                rgba(TEXT_PRIMARY)
+                                rgba(text_primary())
                             } else {
-                                rgba(TEXT_SECONDARY)
+                                rgba(text_secondary())
                             })
                             .truncate()
                             .child(entry.name.clone()),
@@ -7889,7 +7948,7 @@ impl FlowStudioView {
                             .w(px(6.0))
                             .h(px(6.0))
                             .rounded_full()
-                            .bg(rgba(SEMANTIC_OK))
+                            .bg(rgba(semantic_ok()))
                     }))
             })
             .collect();
@@ -7927,9 +7986,9 @@ impl FlowStudioView {
                         .max_h(px(360.0))
                         .p_2()
                         .rounded(px(6.0))
-                        .bg(rgba(BG_OVERLAY))
+                        .bg(rgba(bg_overlay()))
                         .border_1()
-                        .border_color(rgba(BORDER_STRONG))
+                        .border_color(rgba(border_strong()))
                         .flex()
                         .flex_col()
                         .gap_0p5()
@@ -7942,7 +8001,7 @@ impl FlowStudioView {
                                 .pb_1()
                                 .mb_1()
                                 .border_b_1()
-                                .border_color(rgba(BORDER_SUBTLE))
+                                .border_color(rgba(border_subtle()))
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -7950,14 +8009,14 @@ impl FlowStudioView {
                                 .child(
                                     div()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(rgba(TEXT_PRIMARY))
+                                        .text_color(rgba(text_primary()))
                                         .child(format!("Examples ({})", self.samples.len())),
                                 )
                                 .child(
                                     div()
                                         .id("close-examples-menu")
                                         .cursor_pointer()
-                                        .text_color(rgba(TEXT_MUTED))
+                                        .text_color(rgba(text_muted()))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.examples_menu_open = false;
                                             cx.notify();
@@ -8033,8 +8092,8 @@ impl Render for FlowStudioView {
             .flex()
             .flex_col()
             .font_family(FONT_SANS)
-            .bg(rgba(BG_APP))
-            .text_color(rgba(TEXT_PRIMARY))
+            .bg(rgba(bg_app()))
+            .text_color(rgba(text_primary()))
             .child(self.render_toolbar(cx))
             .child(
                 div()
@@ -8048,14 +8107,14 @@ impl Render for FlowStudioView {
                 div()
                     .h(px(28.0))
                     .px_3()
-                    .bg(rgba(BG_PANEL))
+                    .bg(rgba(bg_panel()))
                     .border_t_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(border_subtle()))
                     .flex()
                     .items_center()
                     .justify_between()
                     .text_xs()
-                    .text_color(rgba(TEXT_MUTED))
+                    .text_color(rgba(text_muted()))
                     .child(SharedString::from(self.status.clone()))
                     .child("Right-drag / Space+drag: pan • Right-click: add node • Drag tabs: split/dock • Alt+drag: cut wires • Scroll: zoom"),
             )
@@ -8072,11 +8131,11 @@ fn toolbar_seg_icon(
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     let fg = if !enabled {
-        TEXT_DISABLED
+        text_disabled()
     } else if active {
-        SEMANTIC_OK
+        semantic_ok()
     } else {
-        TEXT_SECONDARY
+        text_secondary()
     };
     let el = div()
         .id(id)
@@ -8087,14 +8146,14 @@ fn toolbar_seg_icon(
         .items_center()
         .justify_center()
         .bg(if active {
-            rgba(BG_SURFACE_ACTIVE)
+            rgba(bg_surface_active())
         } else {
             rgba(0x00000000)
         })
         .child(icon(which, 13.5, fg));
     if enabled {
         el.cursor_pointer()
-            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+            .hover(|s| s.bg(rgba(bg_surface_hover())))
             .active(|s| s.opacity(0.78))
             .on_click(on_click)
     } else {
@@ -8110,11 +8169,11 @@ fn toolbar_icon_btn(
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     let fg = if !enabled {
-        TEXT_DISABLED
+        text_disabled()
     } else if active {
-        TEXT_PRIMARY
+        text_primary()
     } else {
-        TEXT_SECONDARY
+        text_secondary()
     };
     let el = div()
         .id(id)
@@ -8124,12 +8183,12 @@ fn toolbar_icon_btn(
         .rounded(px(6.0))
         .border_1()
         .border_color(if active {
-            rgba(BORDER_ACTIVE)
+            rgba(border_active())
         } else {
             rgba(0x00000000)
         })
         .bg(if active {
-            rgba(BG_SURFACE_ACTIVE)
+            rgba(bg_surface_active())
         } else {
             rgba(0x00000000)
         })
@@ -8139,7 +8198,7 @@ fn toolbar_icon_btn(
         .child(icon(which, 14.0, fg));
     if enabled {
         el.cursor_pointer()
-            .hover(|s| s.bg(rgba(BG_SURFACE)).border_color(rgba(BORDER_CONTROL)))
+            .hover(|s| s.bg(rgba(bg_surface())).border_color(rgba(border_control())))
             .active(|s| s.opacity(0.8))
             .on_click(on_click)
     } else {
@@ -8156,25 +8215,25 @@ fn toolbar_btn_with_icon(
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
-        rgba(BG_SURFACE_ACTIVE)
+        rgba(bg_surface_active())
     } else if enabled {
-        rgba(BG_SURFACE)
+        rgba(bg_surface())
     } else {
-        rgba(BG_PANEL)
+        rgba(bg_panel())
     };
     let border = if active {
-        rgba(BORDER_ACTIVE)
+        rgba(border_active())
     } else if enabled {
-        rgba(BORDER_CONTROL)
+        rgba(border_control())
     } else {
-        rgba(BORDER_SUBTLE)
+        rgba(border_subtle())
     };
     let fg = if active {
-        TEXT_PRIMARY
+        text_primary()
     } else if enabled {
-        TEXT_SECONDARY
+        text_secondary()
     } else {
-        TEXT_DISABLED
+        text_disabled()
     };
     let el = div()
         .id(id)
@@ -8196,9 +8255,9 @@ fn toolbar_btn_with_icon(
     if enabled {
         el.cursor_pointer()
             .hover(|s| {
-                s.bg(rgba(BG_SURFACE_HOVER))
-                    .border_color(rgba(BORDER_STRONG))
-                    .text_color(rgba(TEXT_PRIMARY))
+                s.bg(rgba(bg_surface_hover()))
+                    .border_color(rgba(border_strong()))
+                    .text_color(rgba(text_primary()))
             })
             .active(|s| s.opacity(0.82))
             .on_click(on_click)

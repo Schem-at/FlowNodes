@@ -84,7 +84,7 @@ fn run_cli() -> Result<(), String> {
     let inputs: Map<String, Value> = serde_json::from_str(&inputs_json)
         .map_err(|e| format!("parsing --inputs JSON: {e}"))?;
 
-    let mut engine = FlowEngine::with_options(opts.clone())?;
+    let mut engine = FlowEngine::with_options(opts.clone()).map_err(|e| e.to_string())?;
     let mut last_result = None;
     let mut timings = Vec::with_capacity(bench_iters);
 
@@ -92,7 +92,7 @@ fn run_cli() -> Result<(), String> {
         if bench_iters > 1 && !opts.use_cache {
             engine.clear_cache();
         }
-        let res = engine.run(&doc, &inputs)?;
+        let res = engine.run(&doc, &inputs).map_err(|e| e.to_string())?;
         timings.push(res.stats.total_ms);
         if iter + 1 == bench_iters {
             last_result = Some(res);

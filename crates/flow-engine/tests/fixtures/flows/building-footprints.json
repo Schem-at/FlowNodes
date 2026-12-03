@@ -1,0 +1,165 @@
+{
+  "id": "building-footprints",
+  "name": "Building footprints",
+  "version": "1.0.0",
+  "metadata": {
+    "description": "Turn projected building footprints into blocks with Geo. Replace the synthetic sample with projected OpenStreetMap data; fetching and latitude/longitude projection remain under your control.",
+    "tool": {
+      "schemaVersion": 1,
+      "slug": "building-footprints",
+      "icon": "cube",
+      "tags": [
+        "minecraft",
+        "shape"
+      ],
+      "timeout": 60,
+      "output": "generic",
+      "runtime": "any"
+    },
+    "examples": [
+      {
+        "name": "Default example",
+        "inputs": {
+          "footprints": "[{\"polygon\": [[0, 0], [8, 0], [8, 10], [0, 10]], \"height\": 16, \"block\": \"minecraft:bricks\"}, {\"polygon\": [[12, 2], [22, 2], [22, 14], [12, 14]], \"height\": 28, \"block\": \"minecraft:quartz_block\"}]"
+        }
+      }
+    ]
+  },
+  "format": 3,
+  "nodes": [
+    {
+      "id": "footprints",
+      "type": "input",
+      "position": {
+        "x": 12,
+        "y": 68.66666666666667
+      },
+      "data": {
+        "field": {
+          "name": "footprints",
+          "label": "Footprints (JSON)",
+          "description": "A JSON array of buildings: { \"polygon\": [[x, z], …], \"height\": blocks, \"block\": \"minecraft:bricks\" }, in projected block coordinates.",
+          "type": {
+            "kind": "string",
+            "multiline": true,
+            "default": "[{\"polygon\": [[0, 0], [8, 0], [8, 10], [0, 10]], \"height\": 16, \"block\": \"minecraft:bricks\"}, {\"polygon\": [[12, 2], [22, 2], [22, 14], [12, 14]], \"height\": 28, \"block\": \"minecraft:quartz_block\"}]"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "extrude",
+      "type": "code",
+      "position": {
+        "x": 412,
+        "y": 18.66666666666667
+      },
+      "data": {
+        "label": "Extrude projected footprints",
+        "code": "type Outputs = { schematic: Build; buildings: number }; type Inputs = { footprints: string };\ntype Footprint = { polygon: number[][]; height: number; block?: string };\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.3, 'Extruding buildings');\n  const buildings: Footprint[] = JSON.parse(inputs.footprints);\n  if (!Array.isArray(buildings)) throw new Error('Footprints must be a JSON array of { polygon, height, block }.');\n  return { schematic: Blocks.extrudeFootprints(buildings, 'minecraft:grass_block', 'Building footprints'), buildings: buildings.length };\n}",
+        "contract": {
+          "inputs": {
+            "footprints": {
+              "kind": "string"
+            }
+          },
+          "outputs": {
+            "schematic": {
+              "kind": "schematic"
+            },
+            "buildings": {
+              "kind": "number"
+            }
+          }
+        },
+        "io": {
+          "inputs": {
+            "footprints": {
+              "type": "string"
+            }
+          },
+          "outputs": {
+            "schematic": {
+              "type": "schematic"
+            },
+            "buildings": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "out-schematic",
+      "type": "output",
+      "position": {
+        "x": 1152,
+        "y": 12
+      },
+      "data": {
+        "label": "schematic",
+        "dataType": "schematic"
+      }
+    },
+    {
+      "id": "out-buildings",
+      "type": "output",
+      "position": {
+        "x": 1152,
+        "y": 332
+      },
+      "data": {
+        "label": "buildings",
+        "dataType": "number"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "footprints-extrude-footprints",
+      "source": "footprints",
+      "target": "extrude",
+      "sourceHandle": "output",
+      "targetHandle": "footprints"
+    },
+    {
+      "id": "out-schematic",
+      "source": "extrude",
+      "target": "out-schematic",
+      "sourceHandle": "schematic",
+      "targetHandle": "input"
+    },
+    {
+      "id": "out-buildings",
+      "source": "extrude",
+      "target": "out-buildings",
+      "sourceHandle": "buildings",
+      "targetHandle": "input"
+    }
+  ],
+  "interface": {
+    "version": 1,
+    "inputs": [
+      {
+        "section": {
+          "id": "section_1",
+          "label": "Settings",
+          "items": [
+            {
+              "field": "footprints"
+            }
+          ]
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "field": "out-schematic"
+      },
+      {
+        "field": "out-buildings"
+      }
+    ]
+  }
+}

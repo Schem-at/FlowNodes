@@ -1,0 +1,412 @@
+//! Typed execution errors (`FlowError`, `ErrorCode`) and shared whole-run safety guard (`RunGuard`).
+
+use crate::validate::ValidationIssue;
+use nucleation::formats::limits::DecodeLimits;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Machine-readable error category returned on every failed flow execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// Whole-run wall-clock deadline was exceeded.
+    Timeout,
+    /// Execution was cooperatively cancelled via `EngineOptions::cancel`.
+    Cancelled,
+    /// JS heap limit or Rust-side host allocation cap (blocks, grid cells, total host bytes) exceeded.
+    MemoryLimit,
+    /// Single exported artifact or output exceeded `max_artifact_bytes`.
+    OutputTooLarge,
+    /// Input validation failed before execution started.
+    ValidationError,
+    /// Runtime error thrown by a JavaScript/TypeScript code node or host API call.
+    ScriptError,
+    /// TypeScript parse or transform error in a code node.
+    CompileError,
+    /// Flow DAG contains a cycle.
+    CycleDetected,
+    /// Execution count limit (`max_node_executions` or subgraph nesting depth) exceeded.
+    LimitExceeded,
+    /// Embedded asset decoding failed or exceeded `max_asset_bytes`.
+    AssetError,
+    /// Artifact encoding / export failed.
+    ExportError,
+    /// Malformed Flow document or unsupported node type.
+    InvalidGraph,
+}
+
+impl ErrorCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+            Self::MemoryLimit => "memory_limit",
+            Self::OutputTooLarge => "output_too_large",
+            Self::ValidationError => "validation_error",
+            Self::ScriptError => "script_error",
+            Self::CompileError => "compile_error",
+            Self::CycleDetected => "cycle_detected",
+            Self::LimitExceeded => "limit_exceeded",
+            Self::AssetError => "asset_error",
+            Self::ExportError => "export_error",
+            Self::InvalidGraph => "invalid_graph",
+        }
+    }
+}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Structured error returned by `FlowEngine` operations.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FlowError {
+    pub code: ErrorCode,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub validation_issues: Vec<ValidationIssue>,
+}
+
+impl FlowError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            node_id: None,
+            validation_issues: Vec::new(),
+        }
+    }
+
+    pub fn timeout(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Timeout, message)
+    }
+
+    pub fn cancelled() -> Self {
+        Self::new(ErrorCode::Cancelled, "Flow execution cancelled")
+    }
+
+    pub fn memory_limit(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::MemoryLimit, message)
+    }
+
+    pub fn output_too_large(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::OutputTooLarge, message)
+    }
+
+    pub fn validation(issues: Vec<ValidationIssue>) -> Self {
+        let summary = issues
+            .iter()
+            .map(|i| format!("{}: {}", i.field, i.message))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Self {
+            code: ErrorCode::ValidationError,
+            message: format!("Input validation failed: {summary}"),
+            node_id: None,
+            validation_issues: issues,
+        }
+    }
+
+    pub fn script(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::ScriptError, message)
+    }
+
+    pub fn compile(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::CompileError, message)
+    }
+
+    pub fn cycle(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::CycleDetected, message)
+    }
+
+    pub fn limit_exceeded(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::LimitExceeded, message)
+    }
+
+    pub fn asset(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::AssetError, message)
+    }
+
+    pub fn export(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::ExportError, message)
+    }
+
+    pub fn invalid_graph(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidGraph, message)
+    }
+
+    pub fn with_node(mut self, node_id: &str, label: &str) -> Self {
+        if self.node_id.is_none() {
+            self.node_id = Some(node_id.to_owned());
+            if !self.message.starts_with("Node '") {
+                self.message = format!("Node '{label}' ({node_id}): {}", self.message);
+            }
+        }
+        self
+    }
+}
+
+impl fmt::Display for FlowError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{}] {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for FlowError {}
+
+/// Shared whole-run deadline, cooperative cancellation, and Rust-side allocation guard.
+///
+/// Checked across every stage of execution: DAG wave dispatch, `repeat`/`map`/`branch`/`group`,
+/// native preset loops, `mc-tick` simulation stepping, QuickJS interrupt handler, and all
+/// Rust-side host allocations (`Build`, `Grid`, `Image`, `VoxelPipeline`, `asset`, `export`).
+#[derive(Debug)]
+pub struct RunGuard {
+    deadline: Option<Instant>,
+    cancel: Option<Arc<AtomicBool>>,
+    pub max_blocks_per_build: usize,
+    pub max_grid_cells: usize,
+    pub max_artifact_bytes: usize,
+    pub max_total_host_bytes: usize,
+    pub max_asset_bytes: usize,
+    pub max_node_executions: usize,
+    host_bytes_used: AtomicUsize,
+    node_executions: AtomicUsize,
+    tripped: Mutex<Option<FlowError>>,
+}
+
+impl RunGuard {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        timeout_ms: u64,
+        cancel: Option<Arc<AtomicBool>>,
+        max_blocks_per_build: usize,
+        max_grid_cells: usize,
+        max_artifact_bytes: usize,
+        max_total_host_bytes: usize,
+        max_asset_bytes: usize,
+        max_node_executions: usize,
+    ) -> Self {
+        let deadline = if timeout_ms > 0 {
+            Some(Instant::now() + Duration::from_millis(timeout_ms))
+        } else {
+            None
+        };
+        Self {
+            deadline,
+            cancel,
+            max_blocks_per_build,
+            max_grid_cells,
+            max_artifact_bytes,
+            max_total_host_bytes,
+            max_asset_bytes,
+            max_node_executions,
+            host_bytes_used: AtomicUsize::new(0),
+            node_executions: AtomicUsize::new(0),
+            tripped: Mutex::new(None),
+        }
+    }
+
+    pub fn unlimited() -> Self {
+        Self::new(
+            0,
+            None,
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+        )
+    }
+
+    /// Record a fatal typed error so callers unwinding through JS exceptions recover the exact `ErrorCode`.
+    pub fn trip(&self, err: FlowError) -> FlowError {
+        if let Ok(mut g) = self.tripped.lock()
+            && g.is_none()
+        {
+            *g = Some(err.clone());
+        }
+        err
+    }
+
+    pub fn take_tripped(&self) -> Option<FlowError> {
+        self.tripped.lock().ok().and_then(|mut g| g.take())
+    }
+
+    pub fn clear_tripped(&self) {
+        if let Ok(mut g) = self.tripped.lock() {
+            *g = None;
+        }
+    }
+
+    /// Check cooperative cancellation and whole-run deadline.
+    #[inline]
+    pub fn check(&self) -> Result<(), FlowError> {
+        if let Some(ref flag) = self.cancel
+            && flag.load(Ordering::Relaxed)
+        {
+            return Err(self.trip(FlowError::cancelled()));
+        }
+        if let Some(end) = self.deadline
+            && Instant::now() >= end
+        {
+            return Err(self.trip(FlowError::timeout("Flow execution exceeded whole-run deadline")));
+        }
+        Ok(())
+    }
+
+    /// Fast predicate for the QuickJS interrupt handler.
+    #[inline]
+    pub fn should_interrupt(&self) -> bool {
+        if let Some(ref flag) = self.cancel
+            && flag.load(Ordering::Relaxed)
+        {
+            let _ = self.trip(FlowError::cancelled());
+            return true;
+        }
+        if let Some(end) = self.deadline
+            && Instant::now() >= end
+        {
+            let _ = self.trip(FlowError::timeout("Flow execution exceeded whole-run deadline"));
+            return true;
+        }
+        false
+    }
+
+    /// Return remaining wall-clock budget, or `Err(Timeout)` / `Err(Cancelled)` if already expired.
+    pub fn remaining_timeout(&self) -> Result<Option<Duration>, FlowError> {
+        self.check()?;
+        Ok(self
+            .deadline
+            .map(|end| end.saturating_duration_since(Instant::now())))
+    }
+
+    /// Increment and enforce `max_node_executions` (covers DAG nodes and `repeat`/`map` subgraph iterations).
+    pub fn record_node_execution(&self) -> Result<(), FlowError> {
+        self.check()?;
+        let next = self.node_executions.fetch_add(1, Ordering::Relaxed) + 1;
+        if next > self.max_node_executions {
+            return Err(self.trip(FlowError::limit_exceeded(format!(
+                "Node execution limit ({}) exceeded",
+                self.max_node_executions
+            ))));
+        }
+        Ok(())
+    }
+
+    /// Account for a Rust-side host allocation against `max_total_host_bytes`.
+    pub fn reserve_host_bytes(&self, bytes: usize) -> Result<(), FlowError> {
+        self.check()?;
+        if bytes > self.max_total_host_bytes {
+            return Err(self.trip(FlowError::memory_limit(format!(
+                "Host allocation ({bytes} bytes) exceeds max_total_host_bytes ({})",
+                self.max_total_host_bytes
+            ))));
+        }
+        let prev = self.host_bytes_used.fetch_add(bytes, Ordering::Relaxed);
+        if prev.saturating_add(bytes) > self.max_total_host_bytes {
+            return Err(self.trip(FlowError::memory_limit(format!(
+                "Total host allocations exceeded max_total_host_bytes ({} bytes)",
+                self.max_total_host_bytes
+            ))));
+        }
+        Ok(())
+    }
+
+    /// Enforce `max_blocks_per_build` before or after creating/mutating a `UniversalSchematic`.
+    pub fn check_blocks(&self, block_count: usize) -> Result<(), FlowError> {
+        self.check()?;
+        if block_count > self.max_blocks_per_build {
+            return Err(self.trip(FlowError::memory_limit(format!(
+                "Build block count ({block_count}) exceeds max_blocks_per_build ({})",
+                self.max_blocks_per_build
+            ))));
+        }
+        Ok(())
+    }
+
+    /// Check cuboid volume before filling blocks (`box`, `hollowBox`, `walls`, `fillExpr`, `sphere`).
+    pub fn check_box_volume(
+        &self,
+        min: (i32, i32, i32),
+        max: (i32, i32, i32),
+    ) -> Result<usize, FlowError> {
+        let dx = (max.0 as i64 - min.0 as i64).abs().saturating_add(1) as u128;
+        let dy = (max.1 as i64 - min.1 as i64).abs().saturating_add(1) as u128;
+        let dz = (max.2 as i64 - min.2 as i64).abs().saturating_add(1) as u128;
+        let vol = dx.saturating_mul(dy).saturating_mul(dz);
+        if vol > self.max_blocks_per_build as u128 {
+            return Err(self.trip(FlowError::memory_limit(format!(
+                "Requested build volume ({vol} blocks) exceeds max_blocks_per_build ({})",
+                self.max_blocks_per_build
+            ))));
+        }
+        let vol_usize = vol as usize;
+        // Rough 4 bytes/voxel host memory accounting
+        self.reserve_host_bytes(vol_usize.saturating_mul(4))?;
+        Ok(vol_usize)
+    }
+
+    /// Enforce `max_grid_cells` and host bytes before allocating a `Grid2D`.
+    pub fn check_grid_dims(&self, width: usize, height: usize) -> Result<usize, FlowError> {
+        self.check()?;
+        let cells = width.checked_mul(height).ok_or_else(|| {
+            self.trip(FlowError::memory_limit("Grid dimensions overflow"))
+        })?;
+        if cells > self.max_grid_cells {
+            return Err(self.trip(FlowError::memory_limit(format!(
+                "Grid size {width}x{height} ({cells} cells) exceeds max_grid_cells ({})",
+                self.max_grid_cells
+            ))));
+        }
+        self.reserve_host_bytes(cells.saturating_mul(4))?;
+        Ok(cells)
+    }
+
+    /// Enforce `max_artifact_bytes` on an exported file or encoded image/schematic.
+    pub fn check_artifact_bytes(&self, bytes: usize) -> Result<(), FlowError> {
+        self.check()?;
+        if bytes > self.max_artifact_bytes {
+            return Err(self.trip(FlowError::output_too_large(format!(
+                "Artifact size ({bytes} bytes) exceeds max_artifact_bytes ({})",
+                self.max_artifact_bytes
+            ))));
+        }
+        Ok(())
+    }
+
+    /// Enforce `max_asset_bytes` on embedded or decoded input assets.
+    pub fn check_asset_bytes(&self, bytes: usize) -> Result<(), FlowError> {
+        self.check()?;
+        if bytes > self.max_asset_bytes {
+            return Err(self.trip(FlowError::asset(format!(
+                "Asset size ({bytes} bytes) exceeds max_asset_bytes ({})",
+                self.max_asset_bytes
+            ))));
+        }
+        self.reserve_host_bytes(bytes)?;
+        Ok(())
+    }
+
+    /// Construct Nucleation `DecodeLimits` derived from this guard's configured caps.
+    pub fn decode_limits(&self) -> DecodeLimits {
+        let mut limits = DecodeLimits::default();
+        limits.max_input_bytes = limits.max_input_bytes.min(self.max_asset_bytes);
+        limits.max_decompressed_bytes = limits
+            .max_decompressed_bytes
+            .min(self.max_total_host_bytes);
+        limits.max_volume = limits.max_volume.min(self.max_blocks_per_build.max(1));
+        limits
+    }
+
+    pub fn host_bytes_used(&self) -> usize {
+        self.host_bytes_used.load(Ordering::Relaxed)
+    }
+}

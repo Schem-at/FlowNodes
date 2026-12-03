@@ -1,5 +1,6 @@
 //! Pure-Rust `mc-tick` redstone simulation wrapper mirroring Nucleation's bridge wiring recipe.
 
+use crate::error::{FlowError, RunGuard};
 use crate::value::normalize_block_id;
 use nucleation::formats::gametest::to_gametest_snbt;
 use nucleation::UniversalSchematic;
@@ -73,22 +74,38 @@ impl TickSim {
         Ok(self.get_block(x, y, z))
     }
 
-    pub fn step(&mut self, ticks: u64) -> SimStepReport {
-        self.sim.run(ticks);
-        SimStepReport {
+    pub fn step(&mut self, ticks: u64, guard: &RunGuard) -> Result<SimStepReport, FlowError> {
+        const SLICE: u64 = 16;
+        let mut remaining = ticks;
+        while remaining > 0 {
+            guard.check()?;
+            let chunk = remaining.min(SLICE);
+            self.sim.run(chunk);
+            remaining -= chunk;
+        }
+        guard.check()?;
+        Ok(SimStepReport {
             tick: self.sim.tick_count(),
             changes: self.sim.recorded().len(),
             quiescent: self.sim.is_quiescent(),
-        }
+        })
     }
 
-    pub fn settle(&mut self, budget: u64) -> SimStepReport {
-        self.sim.run_until_quiescent(budget);
-        SimStepReport {
+    pub fn settle(&mut self, budget: u64, guard: &RunGuard) -> Result<SimStepReport, FlowError> {
+        const SLICE: u64 = 16;
+        let mut remaining = budget;
+        while remaining > 0 && !self.sim.is_quiescent() {
+            guard.check()?;
+            let chunk = remaining.min(SLICE);
+            self.sim.run_until_quiescent(chunk);
+            remaining -= chunk;
+        }
+        guard.check()?;
+        Ok(SimStepReport {
             tick: self.sim.tick_count(),
             changes: self.sim.recorded().len(),
             quiescent: self.sim.is_quiescent(),
-        }
+        })
     }
 
     pub fn get_block(&self, x: i32, y: i32, z: i32) -> String {

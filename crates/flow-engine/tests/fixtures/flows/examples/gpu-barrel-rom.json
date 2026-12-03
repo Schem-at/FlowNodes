@@ -1,0 +1,753 @@
+{
+  "id": "gpu-barrel-rom",
+  "name": "Redstone GPU Barrel ROM (Hex & File)",
+  "version": "1.0.0",
+  "metadata": {
+    "description": "Compile raw hex bytes or an uploaded .bin/.rom file into a Minecraft comparator Barrel ROM for redstone GPUs — with a live Hex + ASCII viewer, ROM die-shot heatmap, address table, and .schem/.litematic exports.",
+    "tags": [
+      "redstone",
+      "rom",
+      "hex",
+      "gpu",
+      "showcase"
+    ],
+    "tool": {
+      "schemaVersion": 1,
+      "slug": "gpu-barrel-rom",
+      "timeout": 60,
+      "runtime": "any",
+      "output": "generic"
+    }
+  },
+  "format": 3,
+  "nodes": [
+    {
+      "id": "binary_file",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "data": {
+        "field": {
+          "name": "binary_file",
+          "label": "ROM file (.bin / .rom / .hex)",
+          "description": "Optional binary or hex file upload. Overrides the hex text below when attached.",
+          "type": {
+            "kind": "file",
+            "accept": [
+              "bin",
+              "rom",
+              "hex",
+              "dat"
+            ],
+            "maxBytes": 65536
+          },
+          "required": false
+        }
+      }
+    },
+    {
+      "id": "hex_data",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 120
+      },
+      "data": {
+        "field": {
+          "name": "hex_data",
+          "label": "Hex payload",
+          "description": "Hex bytes (whitespace and ; or // comments ignored). Used when no ROM file is attached.",
+          "type": {
+            "kind": "string",
+            "multiline": true,
+            "default": "; Redstone GPU v1 — header + 8x8 shader LUT & sprite ROM\n47 50 55 31  08 08 0F 00  ; 'GPU1' + 8x8 dims + flags\n00 12 34 56  78 9A BC DE  ; Gradient ramp LUT\nFE DC BA 98  76 54 32 10  ; Reverse ramp LUT\n00 3C 7E DB  FF FF 66 24  ; Sprite frame A (invader)\n00 3C 7E DB  FF 7E 24 42  ; Sprite frame B (invader)\n10 20 40 80  F0 0F A5 5A  ; Bitplane masks\nDE AD BE EF  CA FE BA BE  ; Microcode sentinel\n52 4F 4D 21  01 02 04 08  ; 'ROM!' + bank shifts"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "word_bits",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 240
+      },
+      "data": {
+        "field": {
+          "name": "word_bits",
+          "label": "Word width",
+          "description": "Bits per addressed GPU word (each barrel stores one 4-bit hex nibble).",
+          "type": {
+            "kind": "enum",
+            "options": [
+              "8",
+              "16",
+              "32"
+            ],
+            "labels": {
+              "8": "8-bit (2 barrels / word)",
+              "16": "16-bit (4 barrels / word)",
+              "32": "32-bit (8 barrels / word)"
+            },
+            "default": "16"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "words_per_row",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 360
+      },
+      "data": {
+        "field": {
+          "name": "words_per_row",
+          "label": "Words per bank row",
+          "description": "Number of ROM words laid out along X before starting the next bank row.",
+          "type": {
+            "kind": "number",
+            "min": 2,
+            "max": 16,
+            "step": 1,
+            "integer": true,
+            "widget": "slider",
+            "default": 8
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "bank_spacing",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 480
+      },
+      "data": {
+        "field": {
+          "name": "bank_spacing",
+          "label": "Row Z-pitch",
+          "description": "Z spacing between barrel rows (3 leaves room for comparators + output bus).",
+          "type": {
+            "kind": "number",
+            "min": 2,
+            "max": 5,
+            "step": 1,
+            "integer": true,
+            "widget": "slider",
+            "default": 3
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "barrel_facing",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 600
+      },
+      "data": {
+        "field": {
+          "name": "barrel_facing",
+          "label": "Barrel facing",
+          "description": "Orientation of every ROM barrel.",
+          "type": {
+            "kind": "enum",
+            "options": [
+              "south",
+              "north",
+              "east",
+              "west",
+              "up"
+            ],
+            "labels": {
+              "south": "South (+Z)",
+              "north": "North (-Z)",
+              "east": "East (+X)",
+              "west": "West (-X)",
+              "up": "Up (+Y)"
+            },
+            "default": "south"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "zero_mode",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 720
+      },
+      "data": {
+        "field": {
+          "name": "zero_mode",
+          "label": "0x0 nibble encoding",
+          "description": "How zero nibbles are placed to save block entities.",
+          "type": {
+            "kind": "enum",
+            "options": [
+              "solid_block",
+              "empty_barrel",
+              "air"
+            ],
+            "labels": {
+              "solid_block": "Solid frame block (no tile entity)",
+              "empty_barrel": "Empty barrel (signal 0)",
+              "air": "Air gap"
+            },
+            "default": "solid_block"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "fifteen_mode",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 840
+      },
+      "data": {
+        "field": {
+          "name": "fifteen_mode",
+          "label": "0xF nibble encoding",
+          "description": "Swap full 15-signal barrels to redstone blocks for zero tile-entity lag.",
+          "type": {
+            "kind": "enum",
+            "options": [
+              "redstone_block",
+              "full_barrel"
+            ],
+            "labels": {
+              "redstone_block": "Redstone block (instant signal 15)",
+              "full_barrel": "Full barrel (27x64 redstone)"
+            },
+            "default": "redstone_block"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "include_comparators",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 960
+      },
+      "data": {
+        "field": {
+          "name": "include_comparators",
+          "label": "Place readout comparators",
+          "description": "Adds comparator readout rails in front of every barrel column.",
+          "type": {
+            "kind": "boolean",
+            "default": true
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "frame_block",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 1080
+      },
+      "data": {
+        "field": {
+          "name": "frame_block",
+          "label": "Frame / zero block",
+          "description": "Block used for ROM chassis and 0x0 solid fillers.",
+          "type": {
+            "kind": "block",
+            "default": "minecraft:polished_deepslate"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "decode_rom",
+      "type": "code",
+      "position": {
+        "x": 400,
+        "y": 240
+      },
+      "data": {
+        "label": "Parse Hex / Binary ROM",
+        "code": "type Inputs = {\n  binary_file?: ToolFile;\n  hex_data: string;\n  word_bits: '8' | '16' | '32';\n};\ntype WordRow = { addr: string; hex: string; nibbles: string; barrels: number; ascii: string };\ntype Outputs = {\n  romBytes: Uint8Array;\n  nibbles: number[];\n  nibbleMap: Image;\n  addressTable: WordRow[];\n  sourceKind: string;\n};\n\nfunction parseHexLines(text: string): Uint8Array {\n  const cleaned = String(text || '')\n    .split(/\\r?\\n/)\n    .map((line) => line.replace(/(;|\\/\\/|#).*$/, ''))\n    .join(' ');\n  return Bytes.fromHex(cleaned);\n}\n\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.2, 'Decoding ROM bytes');\n  let romBytes: Uint8Array;\n  let sourceKind = 'hex_input';\n  if (inputs.binary_file && (inputs.binary_file.data || (inputs.binary_file as { base64?: string }).base64)) {\n    const raw = Bytes.read(inputs.binary_file);\n    const fname = String(inputs.binary_file.metadata?.name ?? inputs.binary_file.format ?? '').toLowerCase();\n    if (fname.endsWith('hex')) {\n      romBytes = parseHexLines(Bytes.text(raw));\n      sourceKind = 'hex_file';\n    } else {\n      romBytes = raw;\n      sourceKind = 'binary_file';\n    }\n  } else {\n    romBytes = parseHexLines(inputs.hex_data);\n  }\n  if (!romBytes.length) throw new Error('ROM payload is empty — enter hex bytes or upload a .bin/.rom file.');\n\n  // Unpack each byte into high + low 4-bit nibbles (0..15) for comparator barrels\n  const nibbles: number[] = [];\n  for (let i = 0; i < romBytes.length; i++) {\n    const b = romBytes[i];\n    nibbles.push((b >> 4) & 0xF, b & 0xF);\n  }\n  const nibblesPerWord = Math.max(2, Math.floor(Number(inputs.word_bits) / 4));\n  const bytesPerWord = Math.max(1, Math.floor(nibblesPerWord / 2));\n  const wordCount = Math.ceil(nibbles.length / nibblesPerWord);\n  const addressTable: WordRow[] = [];\n  for (let w = 0; w < wordCount; w++) {\n    const startByte = w * bytesPerWord;\n    const slice = Array.from(romBytes.slice(startByte, startByte + bytesPerWord));\n    const wordNibs = nibbles.slice(w * nibblesPerWord, (w + 1) * nibblesPerWord);\n    const addr = '0x' + startByte.toString(16).toUpperCase().padStart(4, '0');\n    const hex = slice.map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join(' ');\n    const ascii = slice.map((b) => (b >= 32 && b <= 126 ? String.fromCharCode(b) : '.')).join('');\n    addressTable.push({\n      addr,\n      hex,\n      nibbles: wordNibs.map((n) => n.toString(16).toUpperCase()).join(' '),\n      barrels: wordNibs.filter((n) => n > 0 && n < 15).length,\n      ascii,\n    });\n  }\n\n  // Render GPU ROM die-shot: 16 nibbles wide (8 bytes/row) with glowing signal-strength cells\n  const cols = 16;\n  const rows = Math.max(1, Math.ceil(nibbles.length / cols));\n  const cell = 12;\n  const pad = 10;\n  const img = Image.create(pad * 2 + cols * cell, pad * 2 + rows * cell);\n  img.fill(16, 18, 22, 255);\n  const stops: [number, number, number][] = [\n    [28, 32, 40],\n    [64, 52, 92],\n    [180, 83, 9],\n    [245, 158, 11],\n    [254, 240, 138],\n  ];\n  for (let idx = 0; idx < nibbles.length; idx++) {\n    const r = Math.floor(idx / cols);\n    const c = idx % cols;\n    const sig = nibbles[idx];\n    const rgb = sig === 15 ? [239, 68, 68] : Image.ramp(stops, sig / 15);\n    const x0 = pad + c * cell + 1;\n    const y0 = pad + r * cell + 1;\n    for (let dy = 0; dy < cell - 2; dy++) {\n      for (let dx = 0; dx < cell - 2; dx++) {\n        img.setPixel(x0 + dx, y0 + dy, rgb[0], rgb[1], rgb[2], 255);\n      }\n    }\n  }\n\n  return { romBytes, nibbles, nibbleMap: img, addressTable, sourceKind };\n}",
+        "contract": {
+          "inputs": {
+            "binary_file": {
+              "kind": "file"
+            },
+            "hex_data": {
+              "kind": "string"
+            },
+            "word_bits": {
+              "kind": "enum",
+              "options": [
+                "8",
+                "16",
+                "32"
+              ]
+            }
+          },
+          "outputs": {
+            "romBytes": {
+              "kind": "file"
+            },
+            "nibbles": {
+              "kind": "list",
+              "of": {
+                "kind": "number"
+              }
+            },
+            "nibbleMap": {
+              "kind": "image"
+            },
+            "addressTable": {
+              "kind": "list",
+              "of": {
+                "kind": "object",
+                "fields": {
+                  "addr": {
+                    "kind": "string"
+                  },
+                  "hex": {
+                    "kind": "string"
+                  },
+                  "nibbles": {
+                    "kind": "string"
+                  },
+                  "barrels": {
+                    "kind": "number"
+                  },
+                  "ascii": {
+                    "kind": "string"
+                  }
+                }
+              }
+            },
+            "sourceKind": {
+              "kind": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "prev-hex",
+      "type": "preview",
+      "position": {
+        "x": 400,
+        "y": -60
+      },
+      "data": {
+        "label": "ROM Hex Viewer",
+        "dataType": "file"
+      }
+    },
+    {
+      "id": "prev-dieshot",
+      "type": "preview",
+      "position": {
+        "x": 400,
+        "y": 540
+      },
+      "data": {
+        "label": "ROM Nibble Die-Shot",
+        "dataType": "image"
+      }
+    },
+    {
+      "id": "build_rom",
+      "type": "code",
+      "position": {
+        "x": 860,
+        "y": 240
+      },
+      "data": {
+        "label": "Build Barrel ROM Schematic",
+        "code": "type Inputs = {\n  nibbles: number[];\n  word_bits: '8' | '16' | '32';\n  words_per_row: number;\n  bank_spacing: number;\n  barrel_facing: 'south' | 'north' | 'east' | 'west' | 'up';\n  zero_mode: 'solid_block' | 'empty_barrel' | 'air';\n  fifteen_mode: 'redstone_block' | 'full_barrel';\n  include_comparators: boolean;\n  frame_block: string;\n  sourceKind: string;\n};\ntype Outputs = { schematic: Build; summary: {} };\n\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.55, 'Placing comparator barrel ROM with NBT');\n  const nibblesPerWord = Math.max(2, Math.floor(Number(inputs.word_bits) / 4));\n  const wordsPerRow = Math.max(2, Math.round(inputs.words_per_row));\n  const zPitch = Math.max(2, Math.round(inputs.bank_spacing));\n  const wordCount = Math.ceil(inputs.nibbles.length / nibblesPerWord);\n  const bankRows = Math.ceil(wordCount / wordsPerRow);\n\n  const b = Build.create('Redstone GPU Barrel ROM');\n  const maxX = wordsPerRow * 2;\n  const maxZ = bankRows * zPitch + 2;\n  b.box(0, 0, 0, maxX, 0, maxZ, inputs.frame_block);\n\n  let barrelCount = 0;\n  let zeroCount = 0;\n  let fifteenCount = 0;\n  const signalHist = new Array(16).fill(0);\n\n  for (let w = 0; w < wordCount; w++) {\n    const row = Math.floor(w / wordsPerRow);\n    const col = w % wordsPerRow;\n    const x = 1 + col * 2;\n    const z = 1 + row * zPitch;\n\n    for (let bitLane = 0; bitLane < nibblesPerWord; bitLane++) {\n      const sig = inputs.nibbles[w * nibblesPerWord + bitLane] ?? 0;\n      const y = 1 + bitLane * 2;\n      signalHist[sig]++;\n\n      if (sig === 0) {\n        zeroCount++;\n        if (inputs.zero_mode === 'solid_block') {\n          b.set(x, y, z, inputs.frame_block);\n        } else if (inputs.zero_mode === 'empty_barrel') {\n          b.setBarrelSignal(x, y, z, 0, inputs.barrel_facing);\n          barrelCount++;\n        }\n      } else if (sig === 15 && inputs.fifteen_mode === 'redstone_block') {\n        fifteenCount++;\n        b.set(x, y, z, 'minecraft:redstone_block');\n      } else {\n        b.setBarrelSignal(x, y, z, sig, inputs.barrel_facing);\n        barrelCount++;\n      }\n\n      if (inputs.include_comparators && z + 1 <= maxZ) {\n        b.set(x, y - 1, z + 1, inputs.frame_block);\n        b.set(x, y, z + 1, 'minecraft:comparator[facing=north,mode=compare,powered=false]');\n      }\n    }\n  }\n\n  const m = Blocks.measure(b);\n  const summary = {\n    source: inputs.sourceKind,\n    bytes: Math.ceil(inputs.nibbles.length / 2),\n    nibbles: inputs.nibbles.length,\n    words: wordCount,\n    word_bits: Number(inputs.word_bits),\n    bank_rows: bankRows,\n    barrels_with_nbt: barrelCount,\n    zero_nibbles: zeroCount,\n    fifteen_nibbles: fifteenCount,\n    dimensions: m.dimensions,\n    total_blocks: m.block_count,\n    signal_distribution: Object.fromEntries(signalHist.map((c, i) => ['0x' + i.toString(16).toUpperCase(), c])),\n  };\n  return { schematic: b, summary };\n}",
+        "contract": {
+          "inputs": {
+            "nibbles": {
+              "kind": "list",
+              "of": {
+                "kind": "number"
+              }
+            },
+            "word_bits": {
+              "kind": "enum",
+              "options": [
+                "8",
+                "16",
+                "32"
+              ]
+            },
+            "words_per_row": {
+              "kind": "number"
+            },
+            "bank_spacing": {
+              "kind": "number"
+            },
+            "barrel_facing": {
+              "kind": "enum",
+              "options": [
+                "south",
+                "north",
+                "east",
+                "west",
+                "up"
+              ]
+            },
+            "zero_mode": {
+              "kind": "enum",
+              "options": [
+                "solid_block",
+                "empty_barrel",
+                "air"
+              ]
+            },
+            "fifteen_mode": {
+              "kind": "enum",
+              "options": [
+                "redstone_block",
+                "full_barrel"
+              ]
+            },
+            "include_comparators": {
+              "kind": "boolean"
+            },
+            "frame_block": {
+              "kind": "string"
+            },
+            "sourceKind": {
+              "kind": "string"
+            }
+          },
+          "outputs": {
+            "schematic": {
+              "kind": "schematic"
+            },
+            "summary": {
+              "kind": "object",
+              "fields": {}
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "out-schematic",
+      "type": "output",
+      "position": {
+        "x": 1300,
+        "y": 0
+      },
+      "data": {
+        "label": "schematic",
+        "dataType": "schematic"
+      }
+    },
+    {
+      "id": "exp-rom-bin",
+      "type": "export",
+      "position": {
+        "x": 1300,
+        "y": 220
+      },
+      "data": {
+        "label": "gpu_rom.bin",
+        "format": "bin",
+        "filename": "gpu_rom"
+      }
+    },
+    {
+      "id": "out-dieshot",
+      "type": "output",
+      "position": {
+        "x": 1300,
+        "y": 400
+      },
+      "data": {
+        "label": "nibble_map",
+        "dataType": "image"
+      }
+    },
+    {
+      "id": "out-table",
+      "type": "output",
+      "position": {
+        "x": 1300,
+        "y": 600
+      },
+      "data": {
+        "label": "address_table",
+        "dataType": "array"
+      }
+    },
+    {
+      "id": "out-summary",
+      "type": "output",
+      "position": {
+        "x": 1300,
+        "y": 760
+      },
+      "data": {
+        "label": "rom_summary",
+        "dataType": "object"
+      }
+    },
+    {
+      "id": "exp-litematic",
+      "type": "export",
+      "position": {
+        "x": 1300,
+        "y": 920
+      },
+      "data": {
+        "label": "gpu_rom.litematic",
+        "format": "litematic",
+        "filename": "gpu_barrel_rom"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "source": "binary_file",
+      "sourceHandle": "output",
+      "target": "decode_rom",
+      "targetHandle": "binary_file"
+    },
+    {
+      "id": "e2",
+      "source": "hex_data",
+      "sourceHandle": "output",
+      "target": "decode_rom",
+      "targetHandle": "hex_data"
+    },
+    {
+      "id": "e3",
+      "source": "word_bits",
+      "sourceHandle": "output",
+      "target": "decode_rom",
+      "targetHandle": "word_bits"
+    },
+    {
+      "id": "e4",
+      "source": "decode_rom",
+      "sourceHandle": "romBytes",
+      "target": "prev-hex",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e5",
+      "source": "decode_rom",
+      "sourceHandle": "nibbleMap",
+      "target": "prev-dieshot",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e6",
+      "source": "decode_rom",
+      "sourceHandle": "nibbles",
+      "target": "build_rom",
+      "targetHandle": "nibbles"
+    },
+    {
+      "id": "e7",
+      "source": "word_bits",
+      "sourceHandle": "output",
+      "target": "build_rom",
+      "targetHandle": "word_bits"
+    },
+    {
+      "id": "e8",
+      "source": "words_per_row",
+      "sourceHandle": "output",
+      "target": "build_rom",
+      "targetHandle": "words_per_row"
+    },
+    {
+      "id": "e9",
+      "source": "bank_spacing",
+      "sourceHandle": "output",
+      "target": "build_rom",
+      "targetHandle": "bank_spacing"
+    },
+    {
+      "id": "e10",
+      "source": "barrel_facing",
+      "sourceHandle": "output",
+      "target": "build_rom",
+      "targetHandle": "barrel_facing"
+    },
+    {
+      "id": "e11",
+      "source": "zero_mode",
+      "sourceHandle": "output",
+      "target": "build_rom",
+      "targetHandle": "zero_mode"
+    },
+    {
+      "id": "e12",
+      "source": "fifteen_mode",
+      "sourceHandle": "output",
+      "target": "build_rom",
+      "targetHandle": "fifteen_mode"
+    },
+    {
+      "id": "e13",
+      "source": "include_comparators",
+      "sourceHandle": "output",
+      "target": "build_rom",
+      "targetHandle": "include_comparators"
+    },
+    {
+      "id": "e14",
+      "source": "frame_block",
+      "sourceHandle": "output",
+      "target": "build_rom",
+      "targetHandle": "frame_block"
+    },
+    {
+      "id": "e15",
+      "source": "decode_rom",
+      "sourceHandle": "sourceKind",
+      "target": "build_rom",
+      "targetHandle": "sourceKind"
+    },
+    {
+      "id": "e16",
+      "source": "build_rom",
+      "sourceHandle": "schematic",
+      "target": "out-schematic",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e17",
+      "source": "decode_rom",
+      "sourceHandle": "romBytes",
+      "target": "exp-rom-bin",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e18",
+      "source": "decode_rom",
+      "sourceHandle": "nibbleMap",
+      "target": "out-dieshot",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e19",
+      "source": "decode_rom",
+      "sourceHandle": "addressTable",
+      "target": "out-table",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e20",
+      "source": "build_rom",
+      "sourceHandle": "summary",
+      "target": "out-summary",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e21",
+      "source": "build_rom",
+      "sourceHandle": "schematic",
+      "target": "exp-litematic",
+      "targetHandle": "input"
+    }
+  ],
+  "interface": {
+    "version": 1,
+    "inputs": [
+      {
+        "section": {
+          "id": "sec-source",
+          "label": "ROM Source (File or Hex)",
+          "items": [
+            {
+              "field": "binary_file"
+            },
+            {
+              "field": "hex_data"
+            }
+          ]
+        }
+      },
+      {
+        "section": {
+          "id": "sec-layout",
+          "label": "Memory Geometry",
+          "items": [
+            {
+              "field": "word_bits"
+            },
+            {
+              "field": "words_per_row"
+            },
+            {
+              "field": "bank_spacing"
+            }
+          ]
+        }
+      },
+      {
+        "section": {
+          "id": "sec-encoding",
+          "label": "Hardware Encoding",
+          "items": [
+            {
+              "field": "barrel_facing"
+            },
+            {
+              "field": "zero_mode"
+            },
+            {
+              "field": "fifteen_mode"
+            },
+            {
+              "field": "include_comparators"
+            },
+            {
+              "field": "frame_block"
+            }
+          ]
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "field": "out-schematic"
+      },
+      {
+        "field": "out-dieshot"
+      },
+      {
+        "field": "out-table"
+      },
+      {
+        "field": "out-summary"
+      }
+    ]
+  }
+}

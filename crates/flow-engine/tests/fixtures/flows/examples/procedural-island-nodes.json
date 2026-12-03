@@ -1,0 +1,702 @@
+{
+  "id": "procedural-island-nodes",
+  "name": "Procedural Island (Nodes)",
+  "version": "1.0.0",
+  "metadata": {
+    "description": "Complete multi-biome procedural island pipeline assembled purely from visual Terrain nodes (Noise → Landform → Erosion → Terrace → Biomes) with live heightmap & map previews.",
+    "tags": [
+      "no-code",
+      "terrain",
+      "island",
+      "erosion"
+    ],
+    "tool": {
+      "schemaVersion": 1,
+      "slug": "procedural-island-nodes",
+      "timeout": 60,
+      "runtime": "any",
+      "output": "schematic"
+    }
+  },
+  "format": 3,
+  "nodes": [
+    {
+      "id": "size",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 20
+      },
+      "data": {
+        "field": {
+          "name": "size",
+          "label": "Map size",
+          "description": "Width and depth of the island in blocks.",
+          "type": {
+            "kind": "number",
+            "min": 32,
+            "max": 192,
+            "step": 8,
+            "integer": true,
+            "widget": "slider",
+            "default": 64
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "seed",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 130
+      },
+      "data": {
+        "field": {
+          "name": "seed",
+          "label": "Seed",
+          "description": "Procedural noise seed.",
+          "type": {
+            "kind": "number",
+            "min": 1,
+            "max": 9999,
+            "step": 1,
+            "integer": true,
+            "default": 108
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "landform",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 240
+      },
+      "data": {
+        "field": {
+          "name": "landform",
+          "label": "Landform",
+          "description": "Macro terrain silhouette.",
+          "type": {
+            "kind": "enum",
+            "options": [
+              "island",
+              "alpine",
+              "volcano",
+              "canyon"
+            ],
+            "default": "island"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "erosion",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 350
+      },
+      "data": {
+        "field": {
+          "name": "erosion",
+          "label": "Erosion passes",
+          "description": "Thermal erosion iterations for ridge detail.",
+          "type": {
+            "kind": "number",
+            "min": 0,
+            "max": 40,
+            "step": 2,
+            "integer": true,
+            "widget": "slider",
+            "default": 18
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "terracing",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 460
+      },
+      "data": {
+        "field": {
+          "name": "terracing",
+          "label": "Terrace steps",
+          "description": "0 for smooth hills, or 4–16 for stepped cliffs.",
+          "type": {
+            "kind": "number",
+            "min": 0,
+            "max": 16,
+            "step": 1,
+            "integer": true,
+            "widget": "slider",
+            "default": 0
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "sea_level",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 570
+      },
+      "data": {
+        "field": {
+          "name": "sea_level",
+          "label": "Sea level",
+          "description": "Normalized elevation of the shoreline.",
+          "type": {
+            "kind": "number",
+            "min": 0.1,
+            "max": 0.65,
+            "step": 0.02,
+            "widget": "slider",
+            "default": 0.32
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "surface",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 680
+      },
+      "data": {
+        "field": {
+          "name": "surface",
+          "label": "Surface block",
+          "description": "Main biome grass or ground block.",
+          "type": {
+            "kind": "block",
+            "default": "minecraft:grass_block"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "elev_noise",
+      "type": "code",
+      "position": {
+        "x": 340,
+        "y": 40
+      },
+      "data": {
+        "label": "Elevation Noise",
+        "preset": "grid-noise",
+        "presetCategory": "Terrain",
+        "code": "type Inputs = { size: Slider<{ min: 16; max: 256; step: 8; default: 64 }>; scale: Slider<{ min: 0.01; max: 0.15; step: 0.005; default: 0.05 }>; octaves: Slider<{ min: 1; max: 6; step: 1; default: 4 }>; seed: NumberField<{ min: 1; max: 9999; step: 1; default: 108 }> };\ntype Outputs = { grid: RustGrid };\nfunction generate(inputs: Inputs): Outputs {\n  const s = Math.max(16, Math.round(inputs.size));\n  const grid = Grid.fromField(Field.perlin2(Math.max(0.005, inputs.scale), Math.round(inputs.seed), Math.max(1, Math.round(inputs.octaves))), s, s).normalize();\n  return { grid };\n}",
+        "contract": {
+          "inputs": {
+            "size": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 16,
+              "max": 256,
+              "step": 8,
+              "default": 64
+            },
+            "scale": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 0.01,
+              "max": 0.15,
+              "step": 0.005,
+              "default": 0.05
+            },
+            "octaves": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 1,
+              "max": 6,
+              "step": 1,
+              "default": 4
+            },
+            "seed": {
+              "kind": "number",
+              "widget": "input",
+              "min": 1,
+              "max": 9999,
+              "step": 1,
+              "default": 108
+            }
+          },
+          "outputs": {
+            "grid": {
+              "kind": "native",
+              "className": "Grid2D"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "moist_noise",
+      "type": "code",
+      "position": {
+        "x": 340,
+        "y": 320
+      },
+      "data": {
+        "label": "Moisture Noise",
+        "preset": "grid-noise",
+        "presetCategory": "Terrain",
+        "code": "type Inputs = { size: Slider<{ min: 16; max: 256; step: 8; default: 64 }>; scale: Slider<{ min: 0.01; max: 0.15; step: 0.005; default: 0.04 }>; octaves: Slider<{ min: 1; max: 6; step: 1; default: 3 }>; seed: NumberField<{ min: 1; max: 9999; step: 1; default: 777 }> };\ntype Outputs = { grid: RustGrid };\nfunction generate(inputs: Inputs): Outputs {\n  const s = Math.max(16, Math.round(inputs.size));\n  const grid = Grid.fromField(Field.perlin2(Math.max(0.005, inputs.scale), Math.round(inputs.seed), Math.max(1, Math.round(inputs.octaves))), s, s).normalize();\n  return { grid };\n}",
+        "contract": {
+          "inputs": {
+            "size": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 16,
+              "max": 256,
+              "step": 8,
+              "default": 64
+            },
+            "scale": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 0.01,
+              "max": 0.15,
+              "step": 0.005,
+              "default": 0.04
+            },
+            "octaves": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 1,
+              "max": 6,
+              "step": 1,
+              "default": 3
+            },
+            "seed": {
+              "kind": "number",
+              "widget": "input",
+              "min": 1,
+              "max": 9999,
+              "step": 1,
+              "default": 777
+            }
+          },
+          "outputs": {
+            "grid": {
+              "kind": "native",
+              "className": "Grid2D"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "shape_land",
+      "type": "code",
+      "position": {
+        "x": 660,
+        "y": 40
+      },
+      "data": {
+        "label": "Shape Landform",
+        "preset": "grid-landform",
+        "presetCategory": "Terrain",
+        "code": "type Inputs = { grid: RustGrid; shape: 'island' | 'alpine' | 'volcano' | 'canyon'; strength: Slider<{ min: 0; max: 1; step: 0.05; default: 0.9 }> };\ntype Outputs = { grid: RustGrid };\nfunction generate(inputs: Inputs): Outputs {\n  const w = inputs.grid.width, h = inputs.grid.height;\n  const out = Grid.create(w, h, 0);\n  const hx = (w - 1) / 2, hz = (h - 1) / 2;\n  const k = Math.max(0, Math.min(1, inputs.strength));\n  for (let z = 0; z < h; z++) {\n    for (let x = 0; x < w; x++) {\n      const nx = (x - hx) / hx, nz = (z - hz) / hz;\n      const r = Math.hypot(nx, nz);\n      const v = inputs.grid.get(x, z);\n      let s = v;\n      if (inputs.shape === 'island') s = Math.max(0, v * (1.15 - r * 0.9));\n      else if (inputs.shape === 'volcano') {\n        const cone = Math.max(0, 1 - r * 0.95);\n        const crater = r < 0.28 ? (0.28 - r) * 2.1 : 0;\n        s = Math.max(0, Math.min(1, cone * 0.85 + v * 0.25 - crater));\n      } else if (inputs.shape === 'canyon') {\n        const ridge = Math.abs(Math.sin(nx * 2.2 + v * 1.4));\n        s = Math.max(0, Math.min(1, 0.22 + ridge * 0.65 + v * 0.2));\n      } else {\n        s = Math.max(0, Math.min(1, v * 0.78 + Math.max(0, 1 - r * 0.65) * 0.34));\n      }\n      out.set(x, z, v * (1 - k) + s * k);\n    }\n  }\n  return { grid: out.normalize() };\n}",
+        "contract": {
+          "inputs": {
+            "grid": {
+              "kind": "native",
+              "className": "Grid2D"
+            },
+            "shape": {
+              "kind": "enum",
+              "options": [
+                "island",
+                "alpine",
+                "volcano",
+                "canyon"
+              ]
+            },
+            "strength": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 0,
+              "max": 1,
+              "step": 0.05,
+              "default": 0.9
+            }
+          },
+          "outputs": {
+            "grid": {
+              "kind": "native",
+              "className": "Grid2D"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "erode_grid",
+      "type": "code",
+      "position": {
+        "x": 980,
+        "y": 40
+      },
+      "data": {
+        "label": "Thermal Erosion",
+        "preset": "grid-erode",
+        "presetCategory": "Terrain",
+        "code": "type Inputs = { grid: RustGrid; iterations: Slider<{ min: 0; max: 50; step: 1; default: 18 }>; talus: Slider<{ min: 0.01; max: 0.12; step: 0.005; default: 0.03 }>; rate: Slider<{ min: 0.05; max: 0.6; step: 0.05; default: 0.25 }> };\ntype Outputs = { grid: RustGrid };\nfunction generate(inputs: Inputs): Outputs {\n  const iters = Math.max(0, Math.round(inputs.iterations));\n  if (iters === 0) return { grid: inputs.grid };\n  return { grid: inputs.grid.erode(iters, inputs.talus, inputs.rate).normalize() };\n}",
+        "contract": {
+          "inputs": {
+            "grid": {
+              "kind": "native",
+              "className": "Grid2D"
+            },
+            "iterations": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 0,
+              "max": 50,
+              "step": 1,
+              "default": 18
+            },
+            "talus": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 0.01,
+              "max": 0.12,
+              "step": 0.005,
+              "default": 0.03
+            },
+            "rate": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 0.05,
+              "max": 0.6,
+              "step": 0.05,
+              "default": 0.25
+            }
+          },
+          "outputs": {
+            "grid": {
+              "kind": "native",
+              "className": "Grid2D"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "filter_grid",
+      "type": "code",
+      "position": {
+        "x": 1300,
+        "y": 40
+      },
+      "data": {
+        "label": "Terrace & Smooth",
+        "preset": "grid-filter",
+        "presetCategory": "Terrain",
+        "code": "type Inputs = { grid: RustGrid; terrace_steps: Slider<{ min: 0; max: 24; step: 1; default: 0 }>; blur: Slider<{ min: 0; max: 6; step: 1; default: 0 }> };\ntype Outputs = { grid: RustGrid };\nfunction generate(inputs: Inputs): Outputs {\n  let g = inputs.grid;\n  if (inputs.blur > 0) g = g.blur(Math.round(inputs.blur));\n  if (inputs.terrace_steps > 1) g = g.terrace(Math.round(inputs.terrace_steps));\n  return { grid: g.normalize() };\n}",
+        "contract": {
+          "inputs": {
+            "grid": {
+              "kind": "native",
+              "className": "Grid2D"
+            },
+            "terrace_steps": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 0,
+              "max": 24,
+              "step": 1,
+              "default": 0
+            },
+            "blur": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 0,
+              "max": 6,
+              "step": 1,
+              "default": 0
+            }
+          },
+          "outputs": {
+            "grid": {
+              "kind": "native",
+              "className": "Grid2D"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "prev_heightmap",
+      "type": "preview",
+      "position": {
+        "x": 1300,
+        "y": -180
+      },
+      "data": {
+        "label": "Heightmap (NGRD)",
+        "dataType": "grid"
+      }
+    },
+    {
+      "id": "build_terrain",
+      "type": "code",
+      "position": {
+        "x": 1620,
+        "y": 140
+      },
+      "data": {
+        "label": "Terrain to Schematic",
+        "preset": "grid-to-terrain",
+        "presetCategory": "Terrain",
+        "code": "type Inputs = { elevation: RustGrid; moisture: RustGrid; amplitude: Slider<{ min: 4; max: 48; step: 2; default: 22 }>; sea_level: Slider<{ min: 0; max: 0.8; step: 0.02; default: 0.32 }>; snow_line: Slider<{ min: 0.4; max: 1; step: 0.02; default: 0.78 }>; surface: Block<{ default: 'minecraft:grass_block' }>; rock: Block<{ default: 'minecraft:stone' }> };\ntype Outputs = { schematic: Build; map: Image };\nfunction generate(inputs: Inputs): Outputs {\n  const moist = inputs.moisture || Grid.create(inputs.elevation.width, inputs.elevation.height, 0.4);\n  const amp = Math.max(4, Math.round(inputs.amplitude));\n  const waterY = Math.round(inputs.sea_level * amp);\n  const schematic = inputs.elevation.toBiomes(moist, {\n    amplitude: amp,\n    waterY,\n    biomes: [\n      { max_elev: inputs.sea_level + 0.06, surface: 'minecraft:sand', subsurface: 'minecraft:sandstone', deep: inputs.rock },\n      { min_elev: inputs.snow_line, surface: 'minecraft:snow_block', subsurface: inputs.rock, deep: 'minecraft:deepslate' },\n      { min_elev: inputs.snow_line - 0.14, surface: inputs.rock, subsurface: inputs.rock, deep: 'minecraft:deepslate' },\n      { min_moist: 0.56, surface: 'minecraft:moss_block', subsurface: 'minecraft:dirt', deep: inputs.rock },\n      { surface: inputs.surface, subsurface: 'minecraft:dirt', deep: inputs.rock },\n    ],\n  });\n  return { schematic, map: Image.fromField(inputs.elevation, 'terrain') };\n}",
+        "contract": {
+          "inputs": {
+            "elevation": {
+              "kind": "native",
+              "className": "Grid2D"
+            },
+            "moisture": {
+              "kind": "native",
+              "className": "Grid2D"
+            },
+            "amplitude": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 4,
+              "max": 48,
+              "step": 2,
+              "default": 22
+            },
+            "sea_level": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 0,
+              "max": 0.8,
+              "step": 0.02,
+              "default": 0.32
+            },
+            "snow_line": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 0.4,
+              "max": 1,
+              "step": 0.02,
+              "default": 0.78
+            },
+            "surface": {
+              "kind": "block",
+              "default": "minecraft:grass_block"
+            },
+            "rock": {
+              "kind": "block",
+              "default": "minecraft:stone"
+            }
+          },
+          "outputs": {
+            "schematic": {
+              "kind": "schematic"
+            },
+            "map": {
+              "kind": "image"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "prev_map",
+      "type": "preview",
+      "position": {
+        "x": 1940,
+        "y": 320
+      },
+      "data": {
+        "label": "Topographic Map",
+        "dataType": "image"
+      }
+    },
+    {
+      "id": "out_schematic",
+      "type": "output",
+      "position": {
+        "x": 1940,
+        "y": 110
+      },
+      "data": {
+        "label": "schematic",
+        "dataType": "schematic"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "source": "size",
+      "sourceHandle": "output",
+      "target": "elev_noise",
+      "targetHandle": "size"
+    },
+    {
+      "id": "e2",
+      "source": "seed",
+      "sourceHandle": "output",
+      "target": "elev_noise",
+      "targetHandle": "seed"
+    },
+    {
+      "id": "e3",
+      "source": "size",
+      "sourceHandle": "output",
+      "target": "moist_noise",
+      "targetHandle": "size"
+    },
+    {
+      "id": "e4",
+      "source": "elev_noise",
+      "sourceHandle": "grid",
+      "target": "shape_land",
+      "targetHandle": "grid"
+    },
+    {
+      "id": "e5",
+      "source": "landform",
+      "sourceHandle": "output",
+      "target": "shape_land",
+      "targetHandle": "shape"
+    },
+    {
+      "id": "e6",
+      "source": "shape_land",
+      "sourceHandle": "grid",
+      "target": "erode_grid",
+      "targetHandle": "grid"
+    },
+    {
+      "id": "e7",
+      "source": "erosion",
+      "sourceHandle": "output",
+      "target": "erode_grid",
+      "targetHandle": "iterations"
+    },
+    {
+      "id": "e8",
+      "source": "erode_grid",
+      "sourceHandle": "grid",
+      "target": "filter_grid",
+      "targetHandle": "grid"
+    },
+    {
+      "id": "e9",
+      "source": "terracing",
+      "sourceHandle": "output",
+      "target": "filter_grid",
+      "targetHandle": "terrace_steps"
+    },
+    {
+      "id": "e10",
+      "source": "filter_grid",
+      "sourceHandle": "grid",
+      "target": "prev_heightmap",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e11",
+      "source": "filter_grid",
+      "sourceHandle": "grid",
+      "target": "build_terrain",
+      "targetHandle": "elevation"
+    },
+    {
+      "id": "e12",
+      "source": "moist_noise",
+      "sourceHandle": "grid",
+      "target": "build_terrain",
+      "targetHandle": "moisture"
+    },
+    {
+      "id": "e13",
+      "source": "sea_level",
+      "sourceHandle": "output",
+      "target": "build_terrain",
+      "targetHandle": "sea_level"
+    },
+    {
+      "id": "e14",
+      "source": "surface",
+      "sourceHandle": "output",
+      "target": "build_terrain",
+      "targetHandle": "surface"
+    },
+    {
+      "id": "e15",
+      "source": "build_terrain",
+      "sourceHandle": "schematic",
+      "target": "out_schematic",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e16",
+      "source": "build_terrain",
+      "sourceHandle": "map",
+      "target": "prev_map",
+      "targetHandle": "input"
+    }
+  ],
+  "interface": {
+    "version": 1,
+    "inputs": [
+      {
+        "section": {
+          "id": "terrain-controls",
+          "label": "Terrain Controls",
+          "description": "Live parameters driving the visual terrain node pipeline.",
+          "items": [
+            {
+              "field": "size"
+            },
+            {
+              "field": "seed"
+            },
+            {
+              "field": "landform"
+            },
+            {
+              "field": "erosion"
+            },
+            {
+              "field": "terracing"
+            },
+            {
+              "field": "sea_level"
+            },
+            {
+              "field": "surface"
+            }
+          ]
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "field": "out_schematic"
+      }
+    ]
+  }
+}

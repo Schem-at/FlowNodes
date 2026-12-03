@@ -1,0 +1,193 @@
+{
+  "id": "transform",
+  "name": "Transform schematic",
+  "version": "1.0.0",
+  "metadata": {
+    "tool": {
+      "timeout": 30,
+      "output": "schematic",
+      "schemaVersion": 1,
+      "slug": "transform",
+      "runtime": "server"
+    }
+  },
+  "format": 3,
+  "nodes": [
+    {
+      "id": "file",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "data": {
+        "field": {
+          "name": "file",
+          "label": "Schematic",
+          "description": "The schematic to rotate (.schem, .litematic, .schematic or .nbt), up to 16 MB.",
+          "type": {
+            "kind": "file",
+            "accept": [
+              "schem",
+              "litematic",
+              "schematic",
+              "nbt"
+            ],
+            "maxBytes": 16777216
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "rotate",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "data": {
+        "field": {
+          "name": "rotate",
+          "label": "Rotation (degrees)",
+          "description": "Quarter turns about X, Y and Z: each 0, 90, 180 or 270.",
+          "type": {
+            "kind": "vec3",
+            "default": [
+              0,
+              0,
+              0
+            ]
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "format",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 260
+      },
+      "data": {
+        "field": {
+          "name": "format",
+          "label": "Format",
+          "description": "File format of the result: .schem for WorldEdit, .litematic for Litematica.",
+          "type": {
+            "kind": "enum",
+            "options": [
+              "schem",
+              "litematic"
+            ],
+            "labels": {
+              "schem": ".schem (WorldEdit)",
+              "litematic": ".litematic (Litematica)"
+            },
+            "default": "schem"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "transform",
+      "type": "code",
+      "position": {
+        "x": 400,
+        "y": 0
+      },
+      "data": {
+        "code": "type Inputs = { file: ToolFile; rotate: number[] }; type Outputs = { schematic: Build };\nfunction generate(inputs: Inputs): Outputs {\n  if (inputs.rotate.length !== 3 || inputs.rotate.some((v: number) => ![0, 90, 180, 270].includes(v))) throw new Error('Rotation must be quarter turns: [x, y, z] in 0, 90, 180, 270.');\n  progress(0.3, 'Rotating');\n  const schematic = Build.fromBytes(inputs.file);\n  if (inputs.rotate[0]) schematic.rotateX(inputs.rotate[0]);\n  if (inputs.rotate[1]) schematic.rotateY(inputs.rotate[1]);\n  if (inputs.rotate[2]) schematic.rotateZ(inputs.rotate[2]);\n  return { schematic };\n}",
+        "contract": {
+          "inputs": {
+            "file": {
+              "kind": "file"
+            },
+            "rotate": {
+              "kind": "list",
+              "of": {
+                "kind": "number"
+              }
+            }
+          },
+          "outputs": {
+            "schematic": {
+              "kind": "schematic"
+            }
+          }
+        },
+        "io": {
+          "inputs": {
+            "file": {
+              "type": "object"
+            },
+            "rotate": {
+              "type": "array"
+            }
+          },
+          "outputs": {
+            "schematic": {
+              "type": "schematic"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "output",
+      "type": "output",
+      "position": {
+        "x": 800,
+        "y": 0
+      },
+      "data": {
+        "label": "schematic",
+        "dataType": "schematic"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "file",
+      "source": "file",
+      "target": "transform",
+      "sourceHandle": "value",
+      "targetHandle": "file"
+    },
+    {
+      "id": "rotate",
+      "source": "rotate",
+      "target": "transform",
+      "sourceHandle": "value",
+      "targetHandle": "rotate"
+    },
+    {
+      "id": "out",
+      "source": "transform",
+      "target": "output",
+      "sourceHandle": "schematic",
+      "targetHandle": "input"
+    }
+  ],
+  "interface": {
+    "version": 1,
+    "inputs": [
+      {
+        "field": "file"
+      },
+      {
+        "field": "rotate"
+      },
+      {
+        "field": "format"
+      }
+    ],
+    "outputs": [
+      {
+        "field": "output"
+      }
+    ]
+  }
+}

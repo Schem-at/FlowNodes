@@ -9,13 +9,14 @@
 //! returns `None` and the node seamlessly executes in QuickJS-NG instead.
 
 use crate::doc::FlowNode;
+use crate::error::{FlowError, RunGuard};
 use crate::export::preset_to_palette;
 use crate::value::{normalize_block_id, FlowValue, RgbaImage};
 use indexmap::IndexMap;
 use nucleation::blockpedia::ExtendedColorData;
 use nucleation::building::{GradientStop, InterpolationSpace};
 use nucleation::grid::{BiomeRule, Grid2D, GridColormap};
-use nucleation::sdf::{Channel, Field, Material, VoxelPipeline};
+use nucleation::sdf::{auto_bounds, Channel, Field, Material, VoxelPipeline};
 use nucleation::{BlockState, UniversalSchematic};
 use std::sync::Arc;
 
@@ -27,7 +28,9 @@ use std::sync::Arc;
 pub fn try_execute_native_preset(
     node: &FlowNode,
     inputs: &IndexMap<String, FlowValue>,
-) -> Result<Option<IndexMap<String, FlowValue>>, String> {
+    guard: &RunGuard,
+) -> Result<Option<IndexMap<String, FlowValue>>, FlowError> {
+    guard.check()?;
     let code = node
         .data_str("code")
         .or_else(|| node.data_str("script"))
@@ -71,30 +74,31 @@ pub fn try_execute_native_preset(
     };
 
     let out = match preset_id {
-        "shape-sphere" => exec_shape_sphere(inputs)?,
-        "shape-box" => exec_shape_box(inputs)?,
-        "shape-cylinder" => exec_shape_cylinder(inputs)?,
-        "shape-torus" => exec_shape_torus(inputs)?,
-        "field-transform" => exec_field_transform(inputs)?,
-        "field-boolean" => exec_field_boolean(inputs)?,
-        "field-shell" => exec_field_shell(inputs)?,
-        "field-displace" => exec_field_displace(inputs)?,
-        "field-voxelize" => exec_field_voxelize(inputs)?,
-        "mat-solid" => exec_mat_solid(inputs)?,
-        "mat-weighted" => exec_mat_weighted(inputs)?,
-        "mat-gradient" => exec_mat_gradient(inputs)?,
-        "grid-noise" => exec_grid_noise(inputs)?,
-        "grid-landform" => exec_grid_landform(inputs)?,
-        "grid-erode" => exec_grid_erode(inputs)?,
-        "grid-filter" => exec_grid_filter(inputs)?,
-        "grid-combine" => exec_grid_combine(inputs)?,
-        "grid-to-terrain" => exec_grid_to_terrain(inputs)?,
-        "build-paste" => exec_build_paste(inputs)?,
-        "build-transform" => exec_build_transform(inputs)?,
-        "build-replace" => exec_build_replace(inputs)?,
-        "math-op" => exec_math_op(inputs)?,
+        "shape-sphere" => exec_shape_sphere(inputs).map_err(FlowError::script)?,
+        "shape-box" => exec_shape_box(inputs).map_err(FlowError::script)?,
+        "shape-cylinder" => exec_shape_cylinder(inputs).map_err(FlowError::script)?,
+        "shape-torus" => exec_shape_torus(inputs).map_err(FlowError::script)?,
+        "field-transform" => exec_field_transform(inputs).map_err(FlowError::script)?,
+        "field-boolean" => exec_field_boolean(inputs).map_err(FlowError::script)?,
+        "field-shell" => exec_field_shell(inputs).map_err(FlowError::script)?,
+        "field-displace" => exec_field_displace(inputs).map_err(FlowError::script)?,
+        "field-voxelize" => exec_field_voxelize(inputs, guard)?,
+        "mat-solid" => exec_mat_solid(inputs).map_err(FlowError::script)?,
+        "mat-weighted" => exec_mat_weighted(inputs).map_err(FlowError::script)?,
+        "mat-gradient" => exec_mat_gradient(inputs).map_err(FlowError::script)?,
+        "grid-noise" => exec_grid_noise(inputs, guard)?,
+        "grid-landform" => exec_grid_landform(inputs, guard)?,
+        "grid-erode" => exec_grid_erode(inputs, guard)?,
+        "grid-filter" => exec_grid_filter(inputs, guard)?,
+        "grid-combine" => exec_grid_combine(inputs, guard)?,
+        "grid-to-terrain" => exec_grid_to_terrain(inputs, guard)?,
+        "build-paste" => exec_build_paste(inputs, guard)?,
+        "build-transform" => exec_build_transform(inputs, guard)?,
+        "build-replace" => exec_build_replace(inputs, guard)?,
+        "math-op" => exec_math_op(inputs).map_err(FlowError::script)?,
         _ => return Ok(None),
     };
+    guard.check()?;
     Ok(Some(out))
 }
 
@@ -258,11 +262,21 @@ fn exec_field_displace(inputs: &IndexMap<String, FlowValue>) -> Result<IndexMap<
     Ok(single("field", FlowValue::Field(Arc::new(f))))
 }
 
-fn exec_field_voxelize(inputs: &IndexMap<String, FlowValue>) -> Result<IndexMap<String, FlowValue>, String> {
+fn exec_field_voxelize(
+    inputs: &IndexMap<String, FlowValue>,
+    guard: &RunGuard,
+) -> Result<IndexMap<String, FlowValue>, FlowError> {
+    guard.check()?;
     let field = inputs
         .get("field")
         .and_then(FlowValue::as_field)
-        .ok_or_else(|| "field-voxelize requires a Field input".to_owned())?;
+        .ok_or_else(|| FlowError::script("field-voxelize requires a Field input"))?;
+    if let Ok(bounds) = auto_bounds(field) {
+        guard.check_box_volume(
+            (bounds.min[0], bounds.min[1], bounds.min[2]),
+            (bounds.max[0], bounds.max[1], bounds.max[2]),
+        )?;
+    }
     let mat = if let Some(m) = inputs.get("material").and_then(FlowValue::as_material) {
         m.as_ref().clone()
     } else {
@@ -270,11 +284,12 @@ fn exec_field_voxelize(inputs: &IndexMap<String, FlowValue>) -> Result<IndexMap<
         Material::solid(block)
     };
     let pipe = VoxelPipeline::new(field.as_ref().clone(), mat);
-    let schem = pipe.to_schematic(None, "Shape")?;
-    let blocks = schem.total_blocks() as f64;
+    let schem = pipe.to_schematic(None, "Shape").map_err(FlowError::script)?;
+    let blocks = schem.total_blocks().max(0) as usize;
+    guard.check_blocks(blocks)?;
     let mut out = IndexMap::with_capacity(2);
     out.insert("schematic".to_owned(), FlowValue::Schematic(Arc::new(schem)));
-    out.insert("blocks".to_owned(), FlowValue::Number(blocks));
+    out.insert("blocks".to_owned(), FlowValue::Number(blocks as f64));
     Ok(out)
 }
 
@@ -341,25 +356,36 @@ fn exec_mat_gradient(inputs: &IndexMap<String, FlowValue>) -> Result<IndexMap<St
 
 // ── Terrain & Grids ─────────────────────────────────────────────────────────
 
-fn exec_grid_noise(inputs: &IndexMap<String, FlowValue>) -> Result<IndexMap<String, FlowValue>, String> {
+fn exec_grid_noise(
+    inputs: &IndexMap<String, FlowValue>,
+    guard: &RunGuard,
+) -> Result<IndexMap<String, FlowValue>, FlowError> {
     let s = get_f64(inputs, "size", 64.0).round().max(16.0) as usize;
+    guard.check_grid_dims(s, s)?;
     let scale = get_f64(inputs, "scale", 0.045).max(0.005) as f32;
     let octaves = get_f64(inputs, "octaves", 4.0).round().max(1.0) as u32;
     let seed = get_f64(inputs, "seed", 42.0).round() as i32;
-    let f = Field::perlin_fbm2(scale, seed, octaves).map_err(|e| e.to_string())?;
-    let grid = Grid2D::from_field(&f, 0.0, 0.0, s, s, 0.0, 1.0)?.normalize();
+    let f = Field::perlin_fbm2(scale, seed, octaves).map_err(|e| FlowError::script(e.to_string()))?;
+    let grid = Grid2D::from_field(&f, 0.0, 0.0, s, s, 0.0, 1.0)
+        .map_err(FlowError::script)?
+        .normalize();
+    guard.check()?;
     Ok(single("grid", FlowValue::Grid(Arc::new(grid))))
 }
 
-fn exec_grid_landform(inputs: &IndexMap<String, FlowValue>) -> Result<IndexMap<String, FlowValue>, String> {
+fn exec_grid_landform(
+    inputs: &IndexMap<String, FlowValue>,
+    guard: &RunGuard,
+) -> Result<IndexMap<String, FlowValue>, FlowError> {
     let src = inputs
         .get("grid")
         .and_then(FlowValue::as_grid)
-        .ok_or_else(|| "grid-landform requires a Grid2D input".to_owned())?;
+        .ok_or_else(|| FlowError::script("grid-landform requires a Grid2D input"))?;
     let shape = get_str(inputs, "shape", "island");
     let k = get_f64(inputs, "strength", 0.85).clamp(0.0, 1.0);
     let w = src.width();
     let h = src.height();
+    guard.check_grid_dims(w, h)?;
     let slice = src.as_slice();
     let hx = ((w.saturating_sub(1)) as f64) / 2.0;
     let hz = ((h.saturating_sub(1)) as f64) / 2.0;
@@ -395,9 +421,18 @@ fn exec_grid_landform(inputs: &IndexMap<String, FlowValue>) -> Result<IndexMap<S
             use rayon::prelude::*;
             vals.par_chunks_mut(w)
                 .enumerate()
-                .for_each(|(z, row)| compute_row(z, row));
+                .try_for_each(|(z, row)| -> Result<(), FlowError> {
+                    if z & 15 == 0 {
+                        guard.check()?;
+                    }
+                    compute_row(z, row);
+                    Ok(())
+                })?;
         } else {
             for (z, row) in vals.chunks_mut(w).enumerate() {
+                if z & 15 == 0 {
+                    guard.check()?;
+                }
                 compute_row(z, row);
             }
         }
@@ -405,82 +440,118 @@ fn exec_grid_landform(inputs: &IndexMap<String, FlowValue>) -> Result<IndexMap<S
     #[cfg(not(feature = "parallel"))]
     {
         for (z, row) in vals.chunks_mut(w).enumerate() {
+            if z & 15 == 0 {
+                guard.check()?;
+            }
             compute_row(z, row);
         }
     }
 
-    let out = Grid2D::from_slice(w, h, &vals)?.normalize();
+    let out = Grid2D::from_slice(w, h, &vals)
+        .map_err(FlowError::script)?
+        .normalize();
     Ok(single("grid", FlowValue::Grid(Arc::new(out))))
 }
 
-fn exec_grid_erode(inputs: &IndexMap<String, FlowValue>) -> Result<IndexMap<String, FlowValue>, String> {
+fn exec_grid_erode(
+    inputs: &IndexMap<String, FlowValue>,
+    guard: &RunGuard,
+) -> Result<IndexMap<String, FlowValue>, FlowError> {
     let src = inputs
         .get("grid")
         .and_then(FlowValue::as_grid)
-        .ok_or_else(|| "grid-erode requires a Grid2D input".to_owned())?;
+        .ok_or_else(|| FlowError::script("grid-erode requires a Grid2D input"))?;
+    guard.check_grid_dims(src.width(), src.height())?;
     let iters = get_f64(inputs, "iterations", 18.0).round().max(0.0) as u32;
     if iters == 0 {
         return Ok(single("grid", FlowValue::Grid(Arc::clone(src))));
     }
     let talus = get_f64(inputs, "talus", 0.03) as f32;
     let rate = get_f64(inputs, "rate", 0.25) as f32;
-    let out = src.erode(iters, talus, rate).normalize();
-    Ok(single("grid", FlowValue::Grid(Arc::new(out))))
+    let mut g = src.as_ref().clone();
+    let mut remaining = iters;
+    while remaining > 0 {
+        guard.check()?;
+        let step = remaining.min(4);
+        g = g.erode(step, talus, rate);
+        remaining -= step;
+    }
+    Ok(single("grid", FlowValue::Grid(Arc::new(g.normalize()))))
 }
 
-fn exec_grid_filter(inputs: &IndexMap<String, FlowValue>) -> Result<IndexMap<String, FlowValue>, String> {
+fn exec_grid_filter(
+    inputs: &IndexMap<String, FlowValue>,
+    guard: &RunGuard,
+) -> Result<IndexMap<String, FlowValue>, FlowError> {
     let src = inputs
         .get("grid")
         .and_then(FlowValue::as_grid)
-        .ok_or_else(|| "grid-filter requires a Grid2D input".to_owned())?;
+        .ok_or_else(|| FlowError::script("grid-filter requires a Grid2D input"))?;
+    guard.check_grid_dims(src.width(), src.height())?;
     let blur = get_f64(inputs, "blur", 0.0).round().max(0.0) as u32;
     let terrace = get_f64(inputs, "terrace_steps", 0.0).round().max(0.0) as u32;
     let mut g = src.as_ref().clone();
     if blur > 0 {
+        guard.check()?;
         g = g.blur(blur);
     }
     if terrace > 1 {
+        guard.check()?;
         g = g.terrace(terrace);
     }
     Ok(single("grid", FlowValue::Grid(Arc::new(g.normalize()))))
 }
 
-fn exec_grid_combine(inputs: &IndexMap<String, FlowValue>) -> Result<IndexMap<String, FlowValue>, String> {
+fn exec_grid_combine(
+    inputs: &IndexMap<String, FlowValue>,
+    guard: &RunGuard,
+) -> Result<IndexMap<String, FlowValue>, FlowError> {
     let a = inputs
         .get("a")
         .and_then(FlowValue::as_grid)
-        .ok_or_else(|| "grid-combine requires Grid2D input 'a'".to_owned())?;
+        .ok_or_else(|| FlowError::script("grid-combine requires Grid2D input 'a'"))?;
     let b = inputs
         .get("b")
         .and_then(FlowValue::as_grid)
-        .ok_or_else(|| "grid-combine requires Grid2D input 'b'".to_owned())?;
+        .ok_or_else(|| FlowError::script("grid-combine requires Grid2D input 'b'"))?;
+    guard.check_grid_dims(a.width(), a.height())?;
     let op = get_str(inputs, "op", "lerp");
     let factor = get_f64(inputs, "factor", 0.5) as f32;
     let g = match op {
-        "add" => a.add_grid(b)?,
-        "sub" => a.sub_grid(b)?,
-        "mul" => a.mul_grid(b)?,
-        "min" => a.min_grid(b)?,
-        "max" => a.max_grid(b)?,
-        _ => a.lerp_grid(b, factor)?,
-    };
+        "add" => a.add_grid(b),
+        "sub" => a.sub_grid(b),
+        "mul" => a.mul_grid(b),
+        "min" => a.min_grid(b),
+        "max" => a.max_grid(b),
+        _ => a.lerp_grid(b, factor),
+    }
+    .map_err(FlowError::script)?;
     Ok(single("grid", FlowValue::Grid(Arc::new(g.normalize()))))
 }
 
-fn exec_grid_to_terrain(inputs: &IndexMap<String, FlowValue>) -> Result<IndexMap<String, FlowValue>, String> {
+fn exec_grid_to_terrain(
+    inputs: &IndexMap<String, FlowValue>,
+    guard: &RunGuard,
+) -> Result<IndexMap<String, FlowValue>, FlowError> {
     let elev = inputs
         .get("elevation")
         .and_then(FlowValue::as_grid)
-        .ok_or_else(|| "grid-to-terrain requires an 'elevation' Grid2D".to_owned())?;
+        .ok_or_else(|| FlowError::script("grid-to-terrain requires an 'elevation' Grid2D"))?;
+    let cells = guard.check_grid_dims(elev.width(), elev.height())?;
+    let amp = get_f64(inputs, "amplitude", 20.0).round().max(4.0);
+    // Conservative pre-check: average column ~half amplitude
+    let est_blocks = cells.saturating_mul((amp as usize / 2).max(1));
+    if est_blocks > guard.max_blocks_per_build.saturating_mul(2) {
+        guard.check_blocks(est_blocks)?;
+    }
     let moist_owned;
     let moist: &Grid2D = match inputs.get("moisture").and_then(FlowValue::as_grid) {
         Some(m) => m.as_ref(),
         None => {
-            moist_owned = Grid2D::new(elev.width(), elev.height(), 0.4)?;
+            moist_owned = Grid2D::new(elev.width(), elev.height(), 0.4).map_err(FlowError::script)?;
             &moist_owned
         }
     };
-    let amp = get_f64(inputs, "amplitude", 20.0).round().max(4.0);
     let sea_level = get_f64(inputs, "sea_level", 0.32) as f32;
     let snow_line = get_f64(inputs, "snow_line", 0.78) as f32;
     let surface = normalize_block_id(get_str(inputs, "surface", "minecraft:grass_block"));
@@ -545,7 +616,11 @@ fn exec_grid_to_terrain(inputs: &IndexMap<String, FlowValue>) -> Result<IndexMap
         },
     ];
 
-    let schem = elev.to_schematic_biomes(moist, amp as f32, 0, water_y, "minecraft:water", &rules)?;
+    let schem = elev
+        .to_schematic_biomes(moist, amp as f32, 0, water_y, "minecraft:water", &rules)
+        .map_err(FlowError::script)?;
+    guard.check_blocks(schem.total_blocks().max(0) as usize)?;
+    guard.reserve_host_bytes(cells.saturating_mul(4))?;
     let rgba = elev.to_rgba_bytes(GridColormap::Terrain);
     let map = RgbaImage::from_rgba(elev.width() as u32, elev.height() as u32, rgba);
 
@@ -581,42 +656,56 @@ fn paste_into(
     )
 }
 
-fn exec_build_paste(inputs: &IndexMap<String, FlowValue>) -> Result<IndexMap<String, FlowValue>, String> {
+fn exec_build_paste(
+    inputs: &IndexMap<String, FlowValue>,
+    guard: &RunGuard,
+) -> Result<IndexMap<String, FlowValue>, FlowError> {
+    guard.check()?;
     let mut out = UniversalSchematic::new("Combined".to_owned());
     if let Some(base) = inputs.get("base").and_then(FlowValue::as_schematic) {
-        paste_into(&mut out, base, 0, 0, 0, true)?;
+        paste_into(&mut out, base, 0, 0, 0, true).map_err(FlowError::script)?;
     }
     if let Some(overlay) = inputs.get("overlay").and_then(FlowValue::as_schematic) {
         let x = get_f64(inputs, "x", 0.0).round() as i32;
         let y = get_f64(inputs, "y", 0.0).round() as i32;
         let z = get_f64(inputs, "z", 0.0).round() as i32;
-        paste_into(&mut out, overlay, x, y, z, true)?;
+        paste_into(&mut out, overlay, x, y, z, true).map_err(FlowError::script)?;
     }
+    guard.check_blocks(out.total_blocks().max(0) as usize)?;
     Ok(single("schematic", FlowValue::Schematic(Arc::new(out))))
 }
 
-fn exec_build_transform(inputs: &IndexMap<String, FlowValue>) -> Result<IndexMap<String, FlowValue>, String> {
+fn exec_build_transform(
+    inputs: &IndexMap<String, FlowValue>,
+    guard: &RunGuard,
+) -> Result<IndexMap<String, FlowValue>, FlowError> {
+    guard.check()?;
     let mut out = UniversalSchematic::new("Transformed".to_owned());
     if let Some(src) = inputs.get("schematic").and_then(FlowValue::as_schematic) {
-        paste_into(&mut out, src, 0, 0, 0, true)?;
+        paste_into(&mut out, src, 0, 0, 0, true).map_err(FlowError::script)?;
     }
     let deg = get_f64(inputs, "rotate_y", 0.0).round() as i32;
     if deg != 0 {
-        out.rotate_schematic_y(deg)?;
+        out.rotate_schematic_y(deg).map_err(FlowError::script)?;
     }
     if get_bool(inputs, "flip_x", false) {
-        out.flip_schematic_x()?;
+        out.flip_schematic_x().map_err(FlowError::script)?;
     }
     if get_bool(inputs, "flip_z", false) {
-        out.flip_schematic_z()?;
+        out.flip_schematic_z().map_err(FlowError::script)?;
     }
+    guard.check_blocks(out.total_blocks().max(0) as usize)?;
     Ok(single("schematic", FlowValue::Schematic(Arc::new(out))))
 }
 
-fn exec_build_replace(inputs: &IndexMap<String, FlowValue>) -> Result<IndexMap<String, FlowValue>, String> {
+fn exec_build_replace(
+    inputs: &IndexMap<String, FlowValue>,
+    guard: &RunGuard,
+) -> Result<IndexMap<String, FlowValue>, FlowError> {
+    guard.check()?;
     let mut out = UniversalSchematic::new("Replaced".to_owned());
     if let Some(src) = inputs.get("schematic").and_then(FlowValue::as_schematic) {
-        paste_into(&mut out, src, 0, 0, 0, true)?;
+        paste_into(&mut out, src, 0, 0, 0, true).map_err(FlowError::script)?;
         let from = normalize_block_id(get_str(inputs, "from", "minecraft:stone"));
         let to = normalize_block_id(get_str(inputs, "to", "minecraft:deepslate_bricks"));
         let to_state = BlockState::from_block_string(&to).unwrap_or_else(|_| BlockState::new(to));
@@ -625,10 +714,14 @@ fn exec_build_replace(inputs: &IndexMap<String, FlowValue>) -> Result<IndexMap<S
             .filter(|(_, b)| b.get_name() == from || b.to_string() == from)
             .map(|(p, _)| p)
             .collect();
-        for p in matches {
+        for (i, p) in matches.into_iter().enumerate() {
+            if i & 4095 == 0 {
+                guard.check()?;
+            }
             out.set_block(p.x, p.y, p.z, &to_state);
         }
     }
+    guard.check_blocks(out.total_blocks().max(0) as usize)?;
     Ok(single("schematic", FlowValue::Schematic(Arc::new(out))))
 }
 

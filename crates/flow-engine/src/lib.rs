@@ -7,11 +7,12 @@
 //!   with zero ambient I/O.
 //! - **Native Rust fast-paths** for all 22 visual preset nodes (`shape-*`, `field-*`, `mat-*`, `grid-*`,
 //!   `build-*`, `math-op`) directly on `nucleation` Rust structs.
-//! - **Portable targets**: native macOS / Linux / Windows / iOS / Android, C-ABI FFI for Minecraft mods
-//!   (JNI / Panama) & backend services, and `wasm32-wasip1` (WASI).
+//! - **Whole-run deadline, cooperative cancellation, and Rust-side allocation caps** (`RunGuard`,
+//!   `FlowError`, `ErrorCode`).
 
 pub mod doc;
 pub mod engine;
+pub mod error;
 pub mod export;
 #[cfg(feature = "ffi")]
 pub mod ffi;
@@ -23,8 +24,12 @@ pub mod ts;
 pub mod validate;
 pub mod value;
 
-pub use doc::{BlockContract, BoundaryPort, FlowDocument, FlowEdge, FlowField, FlowInterface, FlowNode, FlowType};
+pub use doc::{
+    BlockContract, BoundaryPort, FlowDocument, FlowEdge, FlowField, FlowInterface, FlowNode,
+    FlowType,
+};
 pub use engine::{EngineOptions, ExecutionResult, FlowEngine, NodeTrace, RunStats};
+pub use error::{ErrorCode, FlowError, RunGuard};
 pub use export::{decode_image_bytes, encode_png, export_value, resolve_palette_choice};
 pub use providers::{DefaultHostProviders, HostProviders, LogEntry, ProgressEvent};
 pub use validate::{is_field_visible, validate_inputs, ValidationIssue, ValidationResult};

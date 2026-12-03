@@ -1,0 +1,310 @@
+{
+  "id": "build-animation",
+  "name": "Construction animation",
+  "version": "1.0.0",
+  "metadata": {
+    "description": "Record construction, apply effects, and inspect a moment in the timeline. Preview the build, play its animation, and export an animated GLB.",
+    "tool": {
+      "schemaVersion": 1,
+      "slug": "build-animation",
+      "icon": "cube",
+      "tags": [
+        "minecraft",
+        "educative"
+      ],
+      "timeout": 60,
+      "output": "generic",
+      "runtime": "any"
+    },
+    "examples": [
+      {
+        "name": "Default example",
+        "inputs": {
+          "count": 12,
+          "timeMs": 400
+        }
+      }
+    ]
+  },
+  "format": 3,
+  "nodes": [
+    {
+      "id": "count",
+      "type": "input",
+      "position": {
+        "x": 12,
+        "y": 410.33333333333337
+      },
+      "data": {
+        "field": {
+          "name": "count",
+          "label": "Blocks",
+          "description": "How many blocks the animation places, three per row.",
+          "type": {
+            "kind": "number",
+            "min": 1,
+            "max": 32,
+            "step": 1,
+            "integer": true,
+            "widget": "slider",
+            "default": 12
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "timeMs",
+      "type": "input",
+      "position": {
+        "x": 752,
+        "y": 40.33333333333333
+      },
+      "data": {
+        "field": {
+          "name": "timeMs",
+          "label": "Sample at (ms)",
+          "description": "The moment of the timeline to inspect, in milliseconds from the start.",
+          "type": {
+            "kind": "number",
+            "min": 0,
+            "max": 2000,
+            "step": 1,
+            "integer": true,
+            "widget": "slider",
+            "default": 400
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "build",
+      "type": "code",
+      "position": {
+        "x": 412,
+        "y": 360.33333333333337
+      },
+      "data": {
+        "label": "Record construction",
+        "code": "type Outputs = { animation: BuildAnimation }; type Inputs = { count: number };\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.2, 'Recording construction');\n  const animation = BuildAnimation.create('Animated steps');\n  animation.setDropAndPop(600, 8);\n  animation.setStepMs(80);\n  for (let i = 0; i < inputs.count; i++) animation.setBlock(i, Math.floor(i / 3), 0, 'minecraft:gold_block');\n  return { animation };\n}",
+        "contract": {
+          "inputs": {
+            "count": {
+              "kind": "number"
+            }
+          },
+          "outputs": {
+            "animation": {
+              "kind": "native",
+              "className": "BuildAnimation"
+            }
+          }
+        },
+        "io": {
+          "inputs": {
+            "count": {
+              "type": "number"
+            }
+          },
+          "outputs": {
+            "animation": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "sample",
+      "type": "code",
+      "position": {
+        "x": 1152,
+        "y": 47
+      },
+      "data": {
+        "label": "Sample timeline",
+        "code": "type Outputs = { schematic: Build; frame: {}; durationMs: number }; type Inputs = { animation: BuildAnimation; timeMs: number };\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.6, 'Sampling the timeline');\n  return {\n    schematic: inputs.animation.toBuild(),\n    frame: inputs.animation.frame(inputs.timeMs),\n    durationMs: inputs.animation.durationMs(),\n  };\n}",
+        "contract": {
+          "inputs": {
+            "animation": {
+              "kind": "native",
+              "className": "BuildAnimation"
+            },
+            "timeMs": {
+              "kind": "number"
+            }
+          },
+          "outputs": {
+            "schematic": {
+              "kind": "schematic"
+            },
+            "frame": {
+              "kind": "object",
+              "fields": {}
+            },
+            "durationMs": {
+              "kind": "number"
+            }
+          }
+        },
+        "io": {
+          "inputs": {
+            "animation": {
+              "type": "object"
+            },
+            "timeMs": {
+              "type": "number"
+            }
+          },
+          "outputs": {
+            "schematic": {
+              "type": "schematic"
+            },
+            "frame": {
+              "type": "object"
+            },
+            "durationMs": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "out-schematic",
+      "type": "output",
+      "position": {
+        "x": 1892,
+        "y": 332
+      },
+      "data": {
+        "label": "schematic",
+        "dataType": "schematic"
+      }
+    },
+    {
+      "id": "out-frame",
+      "type": "output",
+      "position": {
+        "x": 1892,
+        "y": 652
+      },
+      "data": {
+        "label": "frame",
+        "dataType": "object"
+      }
+    },
+    {
+      "id": "out-durationMs",
+      "type": "output",
+      "position": {
+        "x": 1892,
+        "y": 12
+      },
+      "data": {
+        "label": "durationMs",
+        "dataType": "number"
+      }
+    },
+    {
+      "id": "out-animation",
+      "type": "output",
+      "position": {
+        "x": 1152,
+        "y": 467
+      },
+      "data": {
+        "label": "animation",
+        "fieldType": {
+          "kind": "native",
+          "className": "BuildAnimation"
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "count-build-count",
+      "source": "count",
+      "target": "build",
+      "sourceHandle": "output",
+      "targetHandle": "count"
+    },
+    {
+      "id": "build-sample-animation",
+      "source": "build",
+      "target": "sample",
+      "sourceHandle": "animation",
+      "targetHandle": "animation"
+    },
+    {
+      "id": "timeMs-sample-timeMs",
+      "source": "timeMs",
+      "target": "sample",
+      "sourceHandle": "output",
+      "targetHandle": "timeMs"
+    },
+    {
+      "id": "out-schematic",
+      "source": "sample",
+      "target": "out-schematic",
+      "sourceHandle": "schematic",
+      "targetHandle": "input"
+    },
+    {
+      "id": "out-frame",
+      "source": "sample",
+      "target": "out-frame",
+      "sourceHandle": "frame",
+      "targetHandle": "input"
+    },
+    {
+      "id": "out-durationMs",
+      "source": "sample",
+      "target": "out-durationMs",
+      "sourceHandle": "durationMs",
+      "targetHandle": "input"
+    },
+    {
+      "id": "out-animation",
+      "source": "build",
+      "sourceHandle": "animation",
+      "target": "out-animation",
+      "targetHandle": "input"
+    }
+  ],
+  "interface": {
+    "version": 1,
+    "inputs": [
+      {
+        "section": {
+          "id": "section_1",
+          "label": "Settings",
+          "items": [
+            {
+              "field": "count"
+            },
+            {
+              "field": "timeMs"
+            }
+          ]
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "field": "out-schematic"
+      },
+      {
+        "field": "out-frame"
+      },
+      {
+        "field": "out-durationMs"
+      },
+      {
+        "field": "out-animation"
+      }
+    ]
+  }
+}

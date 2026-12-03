@@ -1,0 +1,602 @@
+{
+  "id": "palette-gradient-studio",
+  "name": "Palette & Gradient Studio",
+  "version": "1.0.0",
+  "metadata": {
+    "description": "Synthesize 3-color gradients, quantize them into any Minecraft block palette, inspect intermediate target vs error heatmaps, and export a 3D relief wall + shopping list.",
+    "tags": [
+      "palette",
+      "color",
+      "dataviz",
+      "showcase"
+    ],
+    "tool": {
+      "schemaVersion": 1,
+      "slug": "palette-gradient-studio",
+      "timeout": 60,
+      "runtime": "any",
+      "output": "generic"
+    }
+  },
+  "format": 3,
+  "nodes": [
+    {
+      "id": "color_a",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "data": {
+        "field": {
+          "name": "color_a",
+          "label": "Color A",
+          "description": "Starting hex color.",
+          "type": {
+            "kind": "string",
+            "widget": "color",
+            "default": "#2563eb"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "color_b",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 120
+      },
+      "data": {
+        "field": {
+          "name": "color_b",
+          "label": "Color B",
+          "description": "Midpoint hex color.",
+          "type": {
+            "kind": "string",
+            "widget": "color",
+            "default": "#f97316"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "color_c",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 240
+      },
+      "data": {
+        "field": {
+          "name": "color_c",
+          "label": "Color C",
+          "description": "Ending hex color.",
+          "type": {
+            "kind": "string",
+            "widget": "color",
+            "default": "#10b981"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "pattern",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 360
+      },
+      "data": {
+        "field": {
+          "name": "pattern",
+          "label": "Gradient pattern",
+          "description": "2D field layout used to blend the three colors.",
+          "type": {
+            "kind": "enum",
+            "options": [
+              "plasma",
+              "wave",
+              "radial",
+              "stripes"
+            ],
+            "labels": {
+              "plasma": "Harmonic plasma",
+              "wave": "Layered waves",
+              "radial": "Radial burst",
+              "stripes": "Diagonal bands"
+            },
+            "default": "plasma"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "width",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 480
+      },
+      "data": {
+        "field": {
+          "name": "width",
+          "label": "Panel width",
+          "description": "Width in blocks (height is half).",
+          "type": {
+            "kind": "number",
+            "min": 16,
+            "max": 64,
+            "step": 4,
+            "integer": true,
+            "widget": "slider",
+            "default": 36
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "relief",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 600
+      },
+      "data": {
+        "field": {
+          "name": "relief",
+          "label": "3D relief depth",
+          "description": "Extrudes brighter pixels forward into a sculptural wall.",
+          "type": {
+            "kind": "number",
+            "min": 1,
+            "max": 8,
+            "step": 1,
+            "integer": true,
+            "widget": "slider",
+            "default": 4
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "use_dither",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 720
+      },
+      "data": {
+        "field": {
+          "name": "use_dither",
+          "label": "Dither colors",
+          "description": "Uses Floyd-Steinberg dithering to smooth block transitions.",
+          "type": {
+            "kind": "boolean",
+            "default": true
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "palette",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 840
+      },
+      "data": {
+        "field": {
+          "name": "palette",
+          "label": "Block palette",
+          "description": "Choose concrete, wool, terracotta, solid, or custom blocks.",
+          "type": {
+            "kind": "palette",
+            "default": {
+              "preset": "concrete",
+              "include": [],
+              "exclude": [],
+              "replace": {}
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "origin",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 960
+      },
+      "data": {
+        "field": {
+          "name": "origin",
+          "label": "World offset",
+          "description": "XYZ offset applied to the output schematic.",
+          "type": {
+            "kind": "vec3",
+            "default": [
+              0,
+              0,
+              0
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "synth",
+      "type": "code",
+      "position": {
+        "x": 380,
+        "y": 220
+      },
+      "data": {
+        "label": "Synthesize RGB Field",
+        "code": "type Inputs = {\n  color_a: string;\n  color_b: string;\n  color_c: string;\n  pattern: 'plasma' | 'wave' | 'radial' | 'stripes';\n  width: number;\n};\ntype Outputs = { target: Image; lumaGrid: RustGrid; previewImg: Image };\n\nfunction parseHex(hex: string): [number, number, number] {\n  const s = String(hex || '#ffffff').replace('#', '');\n  return [parseInt(s.slice(0, 2), 16) || 0, parseInt(s.slice(2, 4), 16) || 0, parseInt(s.slice(4, 6), 16) || 0];\n}\n\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.2, 'Synthesizing color field');\n  const w = Math.max(12, Math.round(inputs.width));\n  const h = Math.max(8, Math.round(w * 0.55));\n  const stops = [parseHex(inputs.color_a), parseHex(inputs.color_b), parseHex(inputs.color_c)];\n  const target = Image.create(w, h);\n  const lumaGrid = Grid.create(w, h, 0);\n  const scale = 4;\n  const previewImg = Image.create(w * scale, h * scale);\n\n  for (let y = 0; y < h; y++) {\n    for (let x = 0; x < w; x++) {\n      const u = x / Math.max(1, w - 1);\n      const v = y / Math.max(1, h - 1);\n      let t = u;\n      if (inputs.pattern === 'plasma') {\n        t = 0.5 + 0.25 * Math.sin(u * 6.283 + Math.cos(v * 4.2)) + 0.25 * Math.cos(v * 5.0 - u * 3.1);\n      } else if (inputs.pattern === 'wave') {\n        t = 0.5 + 0.5 * Math.sin((u * 2.2 + Math.sin(v * 6.283) * 0.22) * Math.PI);\n      } else if (inputs.pattern === 'radial') {\n        t = Math.min(1, Math.hypot((u - 0.5) * 1.6, (v - 0.5) * 1.6));\n      } else {\n        t = (u * 0.7 + v * 0.6) % 1;\n      }\n      t = Math.max(0, Math.min(1, t));\n      const [r, g, b] = Image.ramp(stops, t);\n      target.setPixel(x, y, r, g, b, 255);\n      const luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255;\n      lumaGrid.set(x, y, luma);\n      for (let dy = 0; dy < scale; dy++) {\n        for (let dx = 0; dx < scale; dx++) {\n          previewImg.setPixel(x * scale + dx, y * scale + dy, r, g, b, 255);\n        }\n      }\n    }\n  }\n  return { target, lumaGrid, previewImg };\n}",
+        "contract": {
+          "inputs": {
+            "color_a": {
+              "kind": "string"
+            },
+            "color_b": {
+              "kind": "string"
+            },
+            "color_c": {
+              "kind": "string"
+            },
+            "pattern": {
+              "kind": "enum",
+              "options": [
+                "plasma",
+                "wave",
+                "radial",
+                "stripes"
+              ]
+            },
+            "width": {
+              "kind": "number"
+            }
+          },
+          "outputs": {
+            "target": {
+              "kind": "image"
+            },
+            "lumaGrid": {
+              "kind": "native",
+              "className": "Grid2D"
+            },
+            "previewImg": {
+              "kind": "image"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "prev-target",
+      "type": "preview",
+      "position": {
+        "x": 380,
+        "y": -60
+      },
+      "data": {
+        "label": "Ideal RGB Gradient",
+        "dataType": "image"
+      }
+    },
+    {
+      "id": "prev-luma",
+      "type": "preview",
+      "position": {
+        "x": 380,
+        "y": 520
+      },
+      "data": {
+        "label": "Luminance Relief (NGRD)",
+        "dataType": "grid"
+      }
+    },
+    {
+      "id": "quantize",
+      "type": "code",
+      "position": {
+        "x": 820,
+        "y": 220
+      },
+      "data": {
+        "label": "Quantize & Relief Wall",
+        "code": "type Inputs = {\n  target: Image;\n  lumaGrid: RustGrid;\n  palette: BlockPalette;\n  use_dither: boolean;\n  relief: number;\n  origin: number[];\n};\ntype BomRow = { block: string; count: number; stacks: number; share_pct: number };\ntype Outputs = { schematic: Build; reliefHeatmap: Image; shoppingList: BomRow[] };\n\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.55, 'Quantizing colors to Minecraft blocks');\n  const resolved = Blocks.palette(inputs.palette);\n  const flat = Blocks.pixelArt(inputs.target, resolved, 'wall', inputs.use_dither);\n  const w = inputs.target.width;\n  const h = inputs.target.height;\n  const depth = Math.max(1, Math.round(inputs.relief));\n  const wall = Build.create('Gradient Relief');\n\n  // Build 3D relief wall extruded by pixel luminance\n  for (let y = 0; y < h; y++) {\n    for (let x = 0; x < w; x++) {\n      const blk = flat.get(x, y, 0);\n      if (!blk || blk === 'minecraft:air') continue;\n      const luma = inputs.lumaGrid.get(x, h - 1 - y);\n      const thick = Math.max(1, Math.round(1 + luma * (depth - 1)));\n      for (let z = 0; z < thick; z++) {\n        wall.set(x, y, z, blk);\n      }\n    }\n  }\n  const ox = Number(inputs.origin?.[0] ?? 0);\n  const oy = Number(inputs.origin?.[1] ?? 0);\n  const oz = Number(inputs.origin?.[2] ?? 0);\n  if (ox || oy || oz) wall.translate(ox, oy, oz);\n\n  const reliefHeatmap = Image.fromField(inputs.lumaGrid, 'magma');\n  const total = Math.max(1, wall.blockCount());\n  const shoppingList: BomRow[] = wall.counts(false).slice(0, 20).map((c) => ({\n    block: c.block.replace(/^minecraft:/, ''),\n    count: c.count,\n    stacks: Math.round((c.count / 64) * 10) / 10,\n    share_pct: Math.round((c.count / total) * 1000) / 10,\n  }));\n  return { schematic: wall, reliefHeatmap, shoppingList };\n}",
+        "contract": {
+          "inputs": {
+            "target": {
+              "kind": "image"
+            },
+            "lumaGrid": {
+              "kind": "native",
+              "className": "Grid2D"
+            },
+            "palette": {
+              "kind": "palette"
+            },
+            "use_dither": {
+              "kind": "boolean"
+            },
+            "relief": {
+              "kind": "number"
+            },
+            "origin": {
+              "kind": "list",
+              "of": {
+                "kind": "number"
+              }
+            }
+          },
+          "outputs": {
+            "schematic": {
+              "kind": "schematic"
+            },
+            "reliefHeatmap": {
+              "kind": "image"
+            },
+            "shoppingList": {
+              "kind": "list",
+              "of": {
+                "kind": "object",
+                "fields": {
+                  "block": {
+                    "kind": "string"
+                  },
+                  "count": {
+                    "kind": "number"
+                  },
+                  "stacks": {
+                    "kind": "number"
+                  },
+                  "share_pct": {
+                    "kind": "number"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "prev-heat",
+      "type": "preview",
+      "position": {
+        "x": 820,
+        "y": -60
+      },
+      "data": {
+        "label": "Relief Heatmap (Magma)",
+        "dataType": "image"
+      }
+    },
+    {
+      "id": "out-schematic",
+      "type": "output",
+      "position": {
+        "x": 1240,
+        "y": 40
+      },
+      "data": {
+        "label": "schematic",
+        "dataType": "schematic"
+      }
+    },
+    {
+      "id": "out-shopping",
+      "type": "output",
+      "position": {
+        "x": 1240,
+        "y": 280
+      },
+      "data": {
+        "label": "shopping_list",
+        "dataType": "array"
+      }
+    },
+    {
+      "id": "exp-litematic",
+      "type": "export",
+      "position": {
+        "x": 1240,
+        "y": 460
+      },
+      "data": {
+        "label": "gradient_relief.litematic",
+        "format": "litematic",
+        "filename": "gradient_relief"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "source": "color_a",
+      "sourceHandle": "output",
+      "target": "synth",
+      "targetHandle": "color_a"
+    },
+    {
+      "id": "e2",
+      "source": "color_b",
+      "sourceHandle": "output",
+      "target": "synth",
+      "targetHandle": "color_b"
+    },
+    {
+      "id": "e3",
+      "source": "color_c",
+      "sourceHandle": "output",
+      "target": "synth",
+      "targetHandle": "color_c"
+    },
+    {
+      "id": "e4",
+      "source": "pattern",
+      "sourceHandle": "output",
+      "target": "synth",
+      "targetHandle": "pattern"
+    },
+    {
+      "id": "e5",
+      "source": "width",
+      "sourceHandle": "output",
+      "target": "synth",
+      "targetHandle": "width"
+    },
+    {
+      "id": "e6",
+      "source": "synth",
+      "sourceHandle": "previewImg",
+      "target": "prev-target",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e7",
+      "source": "synth",
+      "sourceHandle": "lumaGrid",
+      "target": "prev-luma",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e8",
+      "source": "synth",
+      "sourceHandle": "target",
+      "target": "quantize",
+      "targetHandle": "target"
+    },
+    {
+      "id": "e9",
+      "source": "synth",
+      "sourceHandle": "lumaGrid",
+      "target": "quantize",
+      "targetHandle": "lumaGrid"
+    },
+    {
+      "id": "e10",
+      "source": "palette",
+      "sourceHandle": "output",
+      "target": "quantize",
+      "targetHandle": "palette"
+    },
+    {
+      "id": "e11",
+      "source": "use_dither",
+      "sourceHandle": "output",
+      "target": "quantize",
+      "targetHandle": "use_dither"
+    },
+    {
+      "id": "e12",
+      "source": "relief",
+      "sourceHandle": "output",
+      "target": "quantize",
+      "targetHandle": "relief"
+    },
+    {
+      "id": "e13",
+      "source": "origin",
+      "sourceHandle": "output",
+      "target": "quantize",
+      "targetHandle": "origin"
+    },
+    {
+      "id": "e14",
+      "source": "quantize",
+      "sourceHandle": "reliefHeatmap",
+      "target": "prev-heat",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e15",
+      "source": "quantize",
+      "sourceHandle": "schematic",
+      "target": "out-schematic",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e16",
+      "source": "quantize",
+      "sourceHandle": "shoppingList",
+      "target": "out-shopping",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e17",
+      "source": "quantize",
+      "sourceHandle": "schematic",
+      "target": "exp-litematic",
+      "targetHandle": "input"
+    }
+  ],
+  "interface": {
+    "version": 1,
+    "inputs": [
+      {
+        "section": {
+          "id": "sec-colors",
+          "label": "Colors & Pattern",
+          "items": [
+            {
+              "field": "color_a"
+            },
+            {
+              "field": "color_b"
+            },
+            {
+              "field": "color_c"
+            },
+            {
+              "field": "pattern"
+            }
+          ]
+        }
+      },
+      {
+        "section": {
+          "id": "sec-geometry",
+          "label": "Relief & Palette",
+          "items": [
+            {
+              "field": "width"
+            },
+            {
+              "field": "relief"
+            },
+            {
+              "field": "use_dither"
+            },
+            {
+              "field": "palette"
+            },
+            {
+              "field": "origin"
+            }
+          ]
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "field": "out-schematic"
+      },
+      {
+        "field": "out-shopping"
+      }
+    ]
+  }
+}

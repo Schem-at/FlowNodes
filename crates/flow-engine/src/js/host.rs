@@ -1,5 +1,6 @@
 //! Native Rust host store and `__nuc` / `__flow` bindings installed into QuickJS-NG.
 
+use crate::error::RunGuard;
 use crate::export::{decode_image_bytes, export_value, preset_to_palette, resolve_palette_choice};
 use crate::providers::HostProviders;
 use crate::sim::{SimSettleMode, TickSim};
@@ -18,8 +19,8 @@ use nucleation::geo::{extrude_footprints, parse_footprints_json};
 use nucleation::grid::{BiomeRule, Grid2D, GridColormap};
 use nucleation::nbt::NbtMap;
 use nucleation::sdf::{
-    face_mask, Aabb, Channel, Condition, DistanceKind, ExprProgram, Field, Material, MaterialLayer,
-    SampleBounds, VoxelPipeline,
+    auto_bounds, face_mask, Aabb, Channel, Condition, DistanceKind, ExprProgram, Field, Material,
+    MaterialLayer, SampleBounds, VoxelPipeline,
 };
 use nucleation::voxelize::{MeshModel, VoxelizeOptions};
 use nucleation::{BlockState, UniversalSchematic};
@@ -34,6 +35,7 @@ use std::sync::{Arc, Mutex};
 pub(crate) struct BuildEntry {
     pub schem: Arc<UniversalSchematic>,
     pub palette_cache: HashMap<String, usize>,
+    pub write_counter: usize,
 }
 
 impl BuildEntry {
@@ -41,6 +43,7 @@ impl BuildEntry {
         Self {
             schem,
             palette_cache: HashMap::new(),
+            write_counter: 0,
         }
     }
 
@@ -65,10 +68,11 @@ pub(crate) struct HostStore {
     pub sims: HashMap<String, Arc<Mutex<TickSim>>>,
     pub animations: HashMap<String, Arc<Mutex<BuildAnimation>>>,
     pub providers: Arc<dyn HostProviders>,
+    pub guard: Arc<RunGuard>,
 }
 
 impl HostStore {
-    pub fn new(providers: Arc<dyn HostProviders>) -> Self {
+    pub fn new(providers: Arc<dyn HostProviders>, guard: Arc<RunGuard>) -> Self {
         Self {
             next_id: 1,
             schematics: HashMap::new(),
@@ -79,6 +83,7 @@ impl HostStore {
             sims: HashMap::new(),
             animations: HashMap::new(),
             providers,
+            guard,
         }
     }
 
@@ -291,7 +296,14 @@ fn install_build_bindings<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, id: String, x: i32, y: i32, z: i32, block: String| -> JsResult<bool> {
                     let mut guard = st.borrow_mut();
+                    let run_guard = Arc::clone(&guard.guard);
                     let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    entry.write_counter += 1;
+                    if entry.write_counter & 511 == 0 || entry.write_counter > run_guard.max_blocks_per_build {
+                        run_guard
+                            .check_blocks(entry.schem.total_blocks().max(0) as usize + 1)
+                            .map_err(|e| js_err(&ctx, e))?;
+                    }
                     let norm = normalize_block_id(&block);
                     if norm.contains('[') || norm.contains('{') {
                         let schem = entry.schem_mut();
@@ -348,9 +360,19 @@ fn install_build_bindings<'js>(
                 move |ctx: Ctx<'js>, args: Rest<JsValue<'js>>| -> JsResult<bool> {
                     let (id, x1, y1, z1, x2, y2, z2, block) = parse_box_args(&ctx, &args.0)?;
                     let mut guard = st.borrow_mut();
+                    let run_guard = Arc::clone(&guard.guard);
+                    run_guard
+                        .check_box_volume(
+                            (x1.min(x2), y1.min(y2), z1.min(z2)),
+                            (x1.max(x2), y1.max(y2), z1.max(z2)),
+                        )
+                        .map_err(|e| js_err(&ctx, e))?;
                     let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
                     let norm = normalize_block_id(&block);
                     entry.schem_mut().fill_cuboid_str((x1, y1, z1), (x2, y2, z2), &norm);
+                    run_guard
+                        .check_blocks(entry.schem.total_blocks().max(0) as usize)
+                        .map_err(|e| js_err(&ctx, e))?;
                     Ok(true)
                 },
             )?,
@@ -366,12 +388,16 @@ fn install_build_bindings<'js>(
                 move |ctx: Ctx<'js>, args: Rest<JsValue<'js>>| -> JsResult<u32> {
                     let (id, x1, y1, z1, x2, y2, z2, block) = parse_box_args(&ctx, &args.0)?;
                     let mut guard = st.borrow_mut();
-                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
-                    let norm = normalize_block_id(&block);
-                    let schem = entry.schem_mut();
+                    let run_guard = Arc::clone(&guard.guard);
                     let (lo_x, hi_x) = (x1.min(x2), x1.max(x2));
                     let (lo_y, hi_y) = (y1.min(y2), y1.max(y2));
                     let (lo_z, hi_z) = (z1.min(z2), z1.max(z2));
+                    run_guard
+                        .check_box_volume((lo_x, lo_y, lo_z), (hi_x, hi_y, hi_z))
+                        .map_err(|e| js_err(&ctx, e))?;
+                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    let norm = normalize_block_id(&block);
+                    let schem = entry.schem_mut();
                     let state = BlockState::from_block_string(&norm)
                         .unwrap_or_else(|_| BlockState::new(norm));
                     schem
@@ -404,12 +430,16 @@ fn install_build_bindings<'js>(
                 move |ctx: Ctx<'js>, args: Rest<JsValue<'js>>| -> JsResult<u32> {
                     let (id, x1, y1, z1, x2, y2, z2, block) = parse_box_args(&ctx, &args.0)?;
                     let mut guard = st.borrow_mut();
-                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
-                    let norm = normalize_block_id(&block);
-                    let schem = entry.schem_mut();
+                    let run_guard = Arc::clone(&guard.guard);
                     let (lo_x, hi_x) = (x1.min(x2), x1.max(x2));
                     let (lo_y, hi_y) = (y1.min(y2), y1.max(y2));
                     let (lo_z, hi_z) = (z1.min(z2), z1.max(z2));
+                    run_guard
+                        .check_box_volume((lo_x, lo_y, lo_z), (hi_x, hi_y, hi_z))
+                        .map_err(|e| js_err(&ctx, e))?;
+                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    let norm = normalize_block_id(&block);
+                    let schem = entry.schem_mut();
                     let state = BlockState::from_block_string(&norm)
                         .unwrap_or_else(|_| BlockState::new(norm));
                     schem
@@ -448,9 +478,7 @@ fn install_build_bindings<'js>(
                       block: String|
                       -> JsResult<bool> {
                     let mut guard = st.borrow_mut();
-                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
-                    let norm = normalize_block_id(&block);
-                    let schem = entry.schem_mut();
+                    let run_guard = Arc::clone(&guard.guard);
                     let r_abs = r.abs();
                     let lo_x = (cx - r_abs).floor() as i32;
                     let hi_x = (cx + r_abs).ceil() as i32;
@@ -458,6 +486,12 @@ fn install_build_bindings<'js>(
                     let hi_y = (cy + r_abs).ceil() as i32;
                     let lo_z = (cz - r_abs).floor() as i32;
                     let hi_z = (cz + r_abs).ceil() as i32;
+                    run_guard
+                        .check_box_volume((lo_x, lo_y, lo_z), (hi_x, hi_y, hi_z))
+                        .map_err(|e| js_err(&ctx, e))?;
+                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    let norm = normalize_block_id(&block);
+                    let schem = entry.schem_mut();
                     let r2 = r_abs * r_abs;
                     let state = BlockState::from_block_string(&norm)
                         .unwrap_or_else(|_| BlockState::new(norm));
@@ -492,7 +526,14 @@ fn install_build_bindings<'js>(
                 move |ctx: Ctx<'js>, args: Rest<JsValue<'js>>| -> JsResult<u32> {
                     let (id, x1, y1, z1, x2, y2, z2, block) = parse_box_args(&ctx, &args.0)?;
                     let mut guard = st.borrow_mut();
+                    let run_guard = Arc::clone(&guard.guard);
                     let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    entry.write_counter += 1;
+                    if entry.write_counter & 511 == 0 || entry.write_counter > run_guard.max_blocks_per_build {
+                        run_guard
+                            .check_blocks(entry.schem.total_blocks().max(0) as usize + 1)
+                            .map_err(|e| js_err(&ctx, e))?;
+                    }
                     let norm = normalize_block_id(&block);
                     let schem = entry.schem_mut();
                     let state = BlockState::from_block_string(&norm)
@@ -599,6 +640,13 @@ fn install_build_bindings<'js>(
                     }
                     let prog = ExprProgram::compile(&expr, &[]).map_err(|e| js_err(&ctx, e))?;
                     let mut guard = st.borrow_mut();
+                    let run_guard = Arc::clone(&guard.guard);
+                    run_guard
+                        .check_box_volume(
+                            (min_x.min(max_x), min_y.min(max_y), min_z.min(max_z)),
+                            (min_x.max(max_x), min_y.max(max_y), min_z.max(max_z)),
+                        )
+                        .map_err(|e| js_err(&ctx, e))?;
                     let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
                     let schem = entry.schem_mut();
                     schem
@@ -614,6 +662,7 @@ fn install_build_bindings<'js>(
                         .collect();
                     let mut placed = 0u32;
                     for y in min_y..=max_y {
+                        run_guard.check().map_err(|e| js_err(&ctx, e))?;
                         for z in min_z..=max_z {
                             for x in min_x..=max_x {
                                 let v = prog.eval_f32(x as f32, y as f32, z as f32, &|_, _, _, _| 0.0);
@@ -809,7 +858,14 @@ fn install_build_bindings<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, id: String, positions: Array<'js>, block: String| -> JsResult<bool> {
                     let mut guard = st.borrow_mut();
+                    let run_guard = Arc::clone(&guard.guard);
                     let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    entry.write_counter += 1;
+                    if entry.write_counter & 511 == 0 || entry.write_counter > run_guard.max_blocks_per_build {
+                        run_guard
+                            .check_blocks(entry.schem.total_blocks().max(0) as usize + 1)
+                            .map_err(|e| js_err(&ctx, e))?;
+                    }
                     let norm = normalize_block_id(&block);
                     let schem = entry.schem_mut();
                     let state = BlockState::from_block_string(&norm)
@@ -930,10 +986,15 @@ fn install_build_bindings<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, raw: JsValue<'js>, format: String| -> JsResult<String> {
+                    let run_guard = Arc::clone(&st.borrow().guard);
                     let bytes: Vec<u8> = if let Some(ta) = raw.as_object().and_then(|o| TypedArray::<u8>::from_object(o.clone()).ok()) {
-                        unsafe { ta.as_bytes() }.unwrap_or(&[]).to_vec()
+                        let slice = unsafe { ta.as_bytes() }.unwrap_or(&[]);
+                        run_guard.check_asset_bytes(slice.len()).map_err(|e| js_err(&ctx, e))?;
+                        slice.to_vec()
                     } else if let Some(s) = raw.as_string() {
                         let b64 = s.to_string()?;
+                        let est = (b64.len() / 4).saturating_mul(3);
+                        run_guard.check_asset_bytes(est).map_err(|e| js_err(&ctx, e))?;
                         let clean: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
                         base64::engine::general_purpose::STANDARD
                             .decode(clean)
@@ -941,17 +1002,21 @@ fn install_build_bindings<'js>(
                     } else {
                         return Err(js_err(&ctx, "Build.fromBytes expects Uint8Array or base64 string"));
                     };
+                    let limits = run_guard.decode_limits();
                     let schem = match format.to_lowercase().as_str() {
-                        "schem" | "sponge" => schematic::from_schematic(&bytes)
+                        "schem" | "sponge" => schematic::from_schematic_bounded(&bytes, &limits)
                             .map_err(|e| js_err(&ctx, e))?,
-                        "litematic" => litematic::from_litematic(&bytes)
+                        "litematic" => litematic::from_litematic_bounded(&bytes, &limits)
                             .map_err(|e| js_err(&ctx, e))?,
                         _ => {
                             let mgr = manager::get_manager();
                             let guard = mgr.lock().map_err(|e| js_err(&ctx, e))?;
-                            guard.read(&bytes).map_err(|e| js_err(&ctx, e))?
+                            guard.read_bounded(&bytes, &limits).map_err(|e| js_err(&ctx, e))?
                         }
                     };
+                    run_guard
+                        .check_blocks(schem.total_blocks().max(0) as usize)
+                        .map_err(|e| js_err(&ctx, e))?;
                     Ok(st.borrow_mut().insert_schematic(Arc::new(schem)))
                 },
             )?,
@@ -976,8 +1041,13 @@ fn install_grid_bindings<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, w: i32, h: i32, fill: f64| -> JsResult<String> {
-                    let g = Grid2D::new(w.max(1) as usize, h.max(1) as usize, fill as f32)
+                    let wu = w.max(1) as usize;
+                    let hu = h.max(1) as usize;
+                    st.borrow()
+                        .guard
+                        .check_grid_dims(wu, hu)
                         .map_err(|e| js_err(&ctx, e))?;
+                    let g = Grid2D::new(wu, hu, fill as f32).map_err(|e| js_err(&ctx, e))?;
                     Ok(st.borrow_mut().insert_grid(Arc::new(g)))
                 },
             )?,
@@ -991,22 +1061,19 @@ fn install_grid_bindings<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, fid: String, w: i32, h: i32, opts_json: String| -> JsResult<String> {
+                    let wu = w.max(1) as usize;
+                    let hu = h.max(1) as usize;
+                    let run_guard = Arc::clone(&st.borrow().guard);
+                    run_guard.check_grid_dims(wu, hu).map_err(|e| js_err(&ctx, e))?;
                     let opts: JsonValue = serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
                     let min_x = opts.get("minX").and_then(JsonValue::as_f64).unwrap_or(0.0) as f32;
                     let min_z = opts.get("minZ").and_then(JsonValue::as_f64).unwrap_or(0.0) as f32;
                     let y = opts.get("y").and_then(JsonValue::as_f64).unwrap_or(0.0) as f32;
                     let step = opts.get("step").and_then(JsonValue::as_f64).unwrap_or(1.0) as f32;
                     let field = st.borrow().get_field(&fid).map_err(|e| js_err(&ctx, e))?;
-                    let g = Grid2D::from_field(
-                        &field,
-                        min_x,
-                        min_z,
-                        w.max(1) as usize,
-                        h.max(1) as usize,
-                        y,
-                        step,
-                    )
-                    .map_err(|e| js_err(&ctx, e))?;
+                    let g = Grid2D::from_field(&field, min_x, min_z, wu, hu, y, step)
+                        .map_err(|e| js_err(&ctx, e))?;
+                    run_guard.check().map_err(|e| js_err(&ctx, e))?;
                     Ok(st.borrow_mut().insert_grid(Arc::new(g)))
                 },
             )?,
@@ -1056,9 +1123,14 @@ fn install_grid_bindings<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, id: String, w: i32, h: i32, arr: TypedArray<'js, f32>| -> JsResult<bool> {
-                    let slice = unsafe { arr.as_slice() };
-                    let g = Grid2D::from_slice(w.max(1) as usize, h.max(1) as usize, slice)
+                    let wu = w.max(1) as usize;
+                    let hu = h.max(1) as usize;
+                    st.borrow()
+                        .guard
+                        .check_grid_dims(wu, hu)
                         .map_err(|e| js_err(&ctx, e))?;
+                    let slice = unsafe { arr.as_slice() };
+                    let g = Grid2D::from_slice(wu, hu, slice).map_err(|e| js_err(&ctx, e))?;
                     st.borrow_mut().grids.insert(id, Arc::new(g));
                     Ok(true)
                 },
@@ -1073,9 +1145,14 @@ fn install_grid_bindings<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, w: i32, h: i32, arr: TypedArray<'js, f32>| -> JsResult<String> {
-                    let slice = unsafe { arr.as_slice() };
-                    let g = Grid2D::from_slice(w.max(1) as usize, h.max(1) as usize, slice)
+                    let wu = w.max(1) as usize;
+                    let hu = h.max(1) as usize;
+                    st.borrow()
+                        .guard
+                        .check_grid_dims(wu, hu)
                         .map_err(|e| js_err(&ctx, e))?;
+                    let slice = unsafe { arr.as_slice() };
+                    let g = Grid2D::from_slice(wu, hu, slice).map_err(|e| js_err(&ctx, e))?;
                     Ok(st.borrow_mut().insert_grid(Arc::new(g)))
                 },
             )?,
@@ -1185,12 +1262,25 @@ fn install_grid_bindings<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, id: String, iters: i32, talus: f64, rate: f64| -> JsResult<String> {
-                    let g = st.borrow().get_grid(&id).map_err(|e| js_err(&ctx, e))?;
-                    Ok(st.borrow_mut().insert_grid(Arc::new(g.erode(
-                        iters.max(0) as u32,
-                        talus as f32,
-                        rate as f32,
-                    ))))
+                    let (g, run_guard) = {
+                        let st_ref = st.borrow();
+                        (
+                            st_ref.get_grid(&id).map_err(|e| js_err(&ctx, e))?,
+                            Arc::clone(&st_ref.guard),
+                        )
+                    };
+                    run_guard
+                        .check_grid_dims(g.width(), g.height())
+                        .map_err(|e| js_err(&ctx, e))?;
+                    let mut cur = g.as_ref().clone();
+                    let mut rem = iters.max(0) as u32;
+                    while rem > 0 {
+                        run_guard.check().map_err(|e| js_err(&ctx, e))?;
+                        let step = rem.min(4);
+                        cur = cur.erode(step, talus as f32, rate as f32);
+                        rem -= step;
+                    }
+                    Ok(st.borrow_mut().insert_grid(Arc::new(cur)))
                 },
             )?,
         )?;
@@ -1245,9 +1335,25 @@ fn install_grid_bindings<'js>(
                         Some(JsonValue::String(s)) => normalize_block_id(s),
                         _ => "minecraft:water".to_owned(),
                     };
-                    let g = st.borrow().get_grid(&id).map_err(|e| js_err(&ctx, e))?;
+                    let (g, run_guard) = {
+                        let st_ref = st.borrow();
+                        (
+                            st_ref.get_grid(&id).map_err(|e| js_err(&ctx, e))?,
+                            Arc::clone(&st_ref.guard),
+                        )
+                    };
+                    let cells = run_guard
+                        .check_grid_dims(g.width(), g.height())
+                        .map_err(|e| js_err(&ctx, e))?;
+                    let est = cells.saturating_mul((amp.max(1.0) as usize / 2).max(1));
+                    if est > run_guard.max_blocks_per_build.saturating_mul(2) {
+                        run_guard.check_blocks(est).map_err(|e| js_err(&ctx, e))?;
+                    }
                     let schem = g
                         .to_schematic_heightmap(amp, base_y, water_y, &surface, &subsurface, &deep, &water)
+                        .map_err(|e| js_err(&ctx, e))?;
+                    run_guard
+                        .check_blocks(schem.total_blocks().max(0) as usize)
                         .map_err(|e| js_err(&ctx, e))?;
                     Ok(st.borrow_mut().insert_schematic(Arc::new(schem)))
                 },
@@ -1305,10 +1411,26 @@ fn install_grid_bindings<'js>(
                             });
                         }
                     }
-                    let elev = st.borrow().get_grid(&id).map_err(|e| js_err(&ctx, e))?;
-                    let moist = st.borrow().get_grid(&mid).map_err(|e| js_err(&ctx, e))?;
+                    let (elev, moist, run_guard) = {
+                        let st_ref = st.borrow();
+                        (
+                            st_ref.get_grid(&id).map_err(|e| js_err(&ctx, e))?,
+                            st_ref.get_grid(&mid).map_err(|e| js_err(&ctx, e))?,
+                            Arc::clone(&st_ref.guard),
+                        )
+                    };
+                    let cells = run_guard
+                        .check_grid_dims(elev.width(), elev.height())
+                        .map_err(|e| js_err(&ctx, e))?;
+                    let est = cells.saturating_mul((amp.max(1.0) as usize / 2).max(1));
+                    if est > run_guard.max_blocks_per_build.saturating_mul(2) {
+                        run_guard.check_blocks(est).map_err(|e| js_err(&ctx, e))?;
+                    }
                     let schem = elev
                         .to_schematic_biomes(&moist, amp, base_y, water_y, &water, &rules)
+                        .map_err(|e| js_err(&ctx, e))?;
+                    run_guard
+                        .check_blocks(schem.total_blocks().max(0) as usize)
                         .map_err(|e| js_err(&ctx, e))?;
                     Ok(st.borrow_mut().insert_schematic(Arc::new(schem)))
                 },
@@ -1520,6 +1642,8 @@ fn install_field_material_bindings<'js>(
         Ok(st.borrow_mut().insert_material(Arc::new(mat)))
     });
     field_ctor!("voxelize", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, fid: String, mid: String, opts_json: String| -> JsResult<String> {
+        let run_guard = Arc::clone(&st.borrow().guard);
+        run_guard.check().map_err(|e| js_err(&ctx, e))?;
         let opts: JsonValue = serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
         let name = opts.get("name").and_then(JsonValue::as_str).unwrap_or("sdf_build");
         let bounds = if let Some(arr) = opts.get("bounds").and_then(JsonValue::as_array) {
@@ -1534,6 +1658,9 @@ fn install_field_material_bindings<'js>(
                     arr[4].as_f64().unwrap_or(0.0) as i32,
                     arr[5].as_f64().unwrap_or(0.0) as i32,
                 ];
+                run_guard
+                    .check_box_volume((min[0], min[1], min[2]), (max[0], max[1], max[2]))
+                    .map_err(|e| js_err(&ctx, e))?;
                 Some(SampleBounds::new(min, max).map_err(|e| js_err(&ctx, e))?)
             } else {
                 None
@@ -1542,9 +1669,19 @@ fn install_field_material_bindings<'js>(
             None
         };
         let field = st.borrow().get_field(&fid).map_err(|e| js_err(&ctx, e))?;
+        if bounds.is_none()
+            && let Ok(ab) = auto_bounds(&field)
+        {
+            run_guard
+                .check_box_volume((ab.min[0], ab.min[1], ab.min[2]), (ab.max[0], ab.max[1], ab.max[2]))
+                .map_err(|e| js_err(&ctx, e))?;
+        }
         let mat = st.borrow().get_material(&mid).map_err(|e| js_err(&ctx, e))?;
         let pipe = VoxelPipeline::new(field.as_ref().clone(), mat.as_ref().clone());
         let schem = pipe.to_schematic(bounds, name).map_err(|e| js_err(&ctx, e))?;
+        run_guard
+            .check_blocks(schem.total_blocks().max(0) as usize)
+            .map_err(|e| js_err(&ctx, e))?;
         Ok(st.borrow_mut().insert_schematic(Arc::new(schem)))
     });
 
@@ -1745,9 +1882,15 @@ fn install_palette_sim_anim_bindings<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, id: String, ticks: i32| -> JsResult<String> {
-                    let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                    let (sim, run_guard) = {
+                        let st_ref = st.borrow();
+                        (
+                            st_ref.get_sim(&id).map_err(|e| js_err(&ctx, e))?,
+                            Arc::clone(&st_ref.guard),
+                        )
+                    };
                     let mut g = sim.lock().map_err(|e| js_err(&ctx, e))?;
-                    let r = g.step(ticks.max(0) as u64);
+                    let r = g.step(ticks.max(0) as u64, &run_guard).map_err(|e| js_err(&ctx, e))?;
                     Ok(format!(
                         "{{\"tick\":{},\"changes\":{},\"quiescent\":{}}}",
                         r.tick, r.changes, r.quiescent
@@ -1764,9 +1907,15 @@ fn install_palette_sim_anim_bindings<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, id: String, budget: i32| -> JsResult<String> {
-                    let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                    let (sim, run_guard) = {
+                        let st_ref = st.borrow();
+                        (
+                            st_ref.get_sim(&id).map_err(|e| js_err(&ctx, e))?,
+                            Arc::clone(&st_ref.guard),
+                        )
+                    };
                     let mut g = sim.lock().map_err(|e| js_err(&ctx, e))?;
-                    let r = g.settle(budget.max(0) as u64);
+                    let r = g.settle(budget.max(0) as u64, &run_guard).map_err(|e| js_err(&ctx, e))?;
                     Ok(format!(
                         "{{\"tick\":{},\"changes\":{},\"quiescent\":{}}}",
                         r.tick, r.changes, r.quiescent
@@ -2272,8 +2421,17 @@ fn install_blocks_bytes_schemati_bindings<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, bid: String, format: String| -> JsResult<Object<'js>> {
-                    let schem = Arc::clone(st.borrow().get_schem(&bid).map_err(|e| js_err(&ctx, e))?);
+                    let (schem, run_guard) = {
+                        let st_ref = st.borrow();
+                        (
+                            Arc::clone(st_ref.get_schem(&bid).map_err(|e| js_err(&ctx, e))?),
+                            Arc::clone(&st_ref.guard),
+                        )
+                    };
                     let art = export_value(&crate::value::FlowValue::Schematic(schem), &format, "output")
+                        .map_err(|e| js_err(&ctx, e))?;
+                    run_guard
+                        .check_artifact_bytes(art.data.len())
                         .map_err(|e| js_err(&ctx, e))?;
                     let obj = Object::new(ctx.clone())?;
                     obj.set("format", art.format)?;
@@ -2298,8 +2456,12 @@ fn install_blocks_bytes_schemati_bindings<'js>(
                       pal_id: String,
                       opts_json: String|
                       -> JsResult<String> {
+                    let run_guard = Arc::clone(&st.borrow().guard);
                     let bytes = unsafe { raw.as_bytes() }
                         .ok_or_else(|| js_err(&ctx, "detached Uint8Array"))?;
+                    run_guard
+                        .check_asset_bytes(bytes.len())
+                        .map_err(|e| js_err(&ctx, e))?;
                     let pal = if pal_id.is_empty() {
                         Arc::new(BlockPalette::new_solid())
                     } else {
@@ -2313,8 +2475,14 @@ fn install_blocks_bytes_schemati_bindings<'js>(
                     };
                     let opts: VoxelizeOptions = serde_json::from_str(&opts_json).unwrap_or_default();
                     let plan = model.voxelize_plan(&opts).map_err(|e| js_err(&ctx, e))?;
+                    run_guard
+                        .check_blocks(plan.volume as usize)
+                        .map_err(|e| js_err(&ctx, e))?;
                     let schem = model
                         .voxelize_with_options(&opts, &pal, "Voxelized Model")
+                        .map_err(|e| js_err(&ctx, e))?;
+                    run_guard
+                        .check_blocks(schem.total_blocks().max(0) as usize)
                         .map_err(|e| js_err(&ctx, e))?;
                     let sid = st.borrow_mut().insert_schematic(Arc::new(schem));
                     serde_json::to_string(&serde_json::json!({

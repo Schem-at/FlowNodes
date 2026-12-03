@@ -265,7 +265,7 @@ impl BasePanel for StudioContentPanel {
 impl Render for StudioContentPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(studio) = self.studio.upgrade() else {
-            return div().size_full().bg(rgba(BG_PANEL)).into_any_element();
+            return div().size_full().bg(rgba(bg_panel())).into_any_element();
         };
         let kind = self.kind;
         let body = studio.update(cx, |studio, studio_cx| match kind {
@@ -275,7 +275,7 @@ impl Render for StudioContentPanel {
         });
         div()
             .size_full()
-            .bg(rgba(BG_PANEL))
+            .bg(rgba(bg_panel()))
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -335,17 +335,17 @@ pub struct StudioDockSkin;
 
 impl DockAreaRenderer for StudioDockSkin {
     fn frame(&self, _: &mut Window, _: &mut App) -> Stateful<Div> {
-        div().id("flow-dock-area").bg(rgba(BG_APP))
+        div().id("flow-dock-area").bg(rgba(bg_app()))
     }
 
     fn center_frame(&self, _: &mut Window, _: &mut App) -> Stateful<Div> {
-        div().id("flow-dock-center").bg(rgba(BG_APP))
+        div().id("flow-dock-center").bg(rgba(bg_app()))
     }
 
     fn split_frame(&self, node: NodeId, _: Axis, _: &mut Window, _: &mut App) -> Stateful<Div> {
         div()
             .id(("flow-dock-split", node.as_u64()))
-            .bg(rgba(BG_APP))
+            .bg(rgba(bg_app()))
     }
 
     fn tab_group_renderer(&self) -> Rc<dyn TabGroupRenderer> {
@@ -365,13 +365,13 @@ impl Render for DragTabGhost {
             .px_3()
             .py(px(5.0))
             .rounded(px(6.0))
-            .bg(rgba(BG_SURFACE_ACTIVE))
+            .bg(rgba(bg_surface_active()))
             .border_1()
-            .border_color(rgba(BORDER_ACTIVE))
+            .border_color(rgba(border_active()))
             .text_xs()
             .font_family(FONT_SANS)
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgba(TEXT_PRIMARY))
+            .text_color(rgba(text_primary()))
             .shadow_md()
             .child(self.title.clone())
     }
@@ -401,14 +401,14 @@ impl TabGroupRenderer for StudioTabGroupSkin {
     fn frame(&self, group: &TabGroupContext, _: &mut Window, _: &mut App) -> Stateful<Div> {
         div()
             .id(("flow-tab-group", group.node().as_u64()))
-            .bg(rgba(BG_PANEL))
+            .bg(rgba(bg_panel()))
     }
 
     fn content_frame(&self, group: &TabGroupContext, _: &mut Window, _: &mut App) -> Stateful<Div> {
         div()
             .id(("flow-tab-content-frame", group.node().as_u64()))
             .relative()
-            .bg(rgba(BG_APP))
+            .bg(rgba(bg_app()))
     }
 
     fn render_tab_bar(
@@ -476,16 +476,16 @@ impl TabGroupRenderer for StudioTabGroupSkin {
                 .items_center()
                 .gap(px(6.0))
                 .border_r_1()
-                .border_color(rgba(BORDER_SUBTLE))
+                .border_color(rgba(border_subtle()))
                 .when(is_active, |s| {
-                    s.bg(rgba(BG_SURFACE))
-                        .text_color(rgba(TEXT_PRIMARY))
+                    s.bg(rgba(bg_surface()))
+                        .text_color(rgba(text_primary()))
                         .font_weight(FontWeight::SEMIBOLD)
                 })
                 .when(!is_active, |s| {
-                    s.bg(rgba(BG_PANEL))
-                        .text_color(rgba(TEXT_MUTED))
-                        .hover(|h| h.bg(rgba(BG_SURFACE)).text_color(rgba(TEXT_SECONDARY)))
+                    s.bg(rgba(bg_panel()))
+                        .text_color(rgba(text_muted()))
+                        .hover(|h| h.bg(rgba(bg_surface())).text_color(rgba(text_secondary())))
                 })
                 .text_xs()
                 .whitespace_nowrap()
@@ -510,7 +510,7 @@ impl TabGroupRenderer for StudioTabGroupSkin {
                 })
                 .when(droppable, |this| {
                     this.drag_over::<DragPanel>(|style, _, _, _| {
-                        style.bg(rgba(BG_SURFACE_ACTIVE))
+                        style.bg(rgba(bg_surface_active()))
                     })
                     .on_drop(move |drag: &DragPanel, window, cx| {
                         group_for_drop.drop_panel(drag.clone(), Some(ix), true, window, cx);
@@ -521,7 +521,7 @@ impl TabGroupRenderer for StudioTabGroupSkin {
                 tab = tab.child(icon(
                     StudioIcon::Grip,
                     11.0,
-                    if is_active { TEXT_MUTED } else { TEXT_DISABLED },
+                    if is_active { text_muted() } else { text_disabled() },
                 ));
             }
 
@@ -529,7 +529,7 @@ impl TabGroupRenderer for StudioTabGroupSkin {
                 .child(icon(
                     p_icon,
                     12.5,
-                    if is_active { TEXT_SECONDARY } else { TEXT_MUTED },
+                    if is_active { text_secondary() } else { text_muted() },
                 ))
                 .child(title);
 
@@ -544,7 +544,7 @@ impl TabGroupRenderer for StudioTabGroupSkin {
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                        .hover(|s| s.bg(rgba(bg_surface_hover())))
                         .active(|s| s.opacity(0.75))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
@@ -553,7 +553,7 @@ impl TabGroupRenderer for StudioTabGroupSkin {
                             cx.stop_propagation();
                             group_for_close.close(panel_id, window, cx);
                         })
-                        .child(icon(StudioIcon::Close, 10.5, TEXT_MUTED)),
+                        .child(icon(StudioIcon::Close, 10.5, text_muted())),
                 );
             }
 
@@ -565,7 +565,7 @@ impl TabGroupRenderer for StudioTabGroupSkin {
                         .right(px(0.0))
                         .bottom_0()
                         .h(px(2.0))
-                        .bg(rgba(TAB_ACTIVE_INDICATOR)),
+                        .bg(rgba(tab_active_indicator())),
                 );
             }
 
@@ -581,7 +581,7 @@ impl TabGroupRenderer for StudioTabGroupSkin {
                 .h_full()
                 .when(droppable, |this| {
                     this.drag_over::<DragPanel>(|style, _, _, _| {
-                        style.bg(rgba(BG_SURFACE_HOVER))
+                        style.bg(rgba(bg_surface_hover()))
                     })
                     .on_drop(move |drag: &DragPanel, window, cx| {
                         group_for_trail_drop.drop_panel(drag.clone(), None, true, window, cx);
@@ -599,8 +599,8 @@ impl TabGroupRenderer for StudioTabGroupSkin {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .when(is_zoomed, |s| s.bg(rgba(BG_SURFACE_ACTIVE)))
-            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+            .when(is_zoomed, |s| s.bg(rgba(bg_surface_active())))
+            .hover(|s| s.bg(rgba(bg_surface_hover())))
             .active(|s| s.opacity(0.8))
             .on_click(move |_, window, cx| {
                 group_for_zoom.toggle_zoom(window, cx);
@@ -612,7 +612,7 @@ impl TabGroupRenderer for StudioTabGroupSkin {
                     StudioIcon::Maximize
                 },
                 12.5,
-                if is_zoomed { TEXT_PRIMARY } else { TEXT_MUTED },
+                if is_zoomed { text_primary() } else { text_muted() },
             ));
 
         div()
@@ -620,9 +620,9 @@ impl TabGroupRenderer for StudioTabGroupSkin {
             .h(px(32.0))
             .w_full()
             .flex_shrink_0()
-            .bg(rgba(BG_PANEL))
+            .bg(rgba(bg_panel()))
             .border_b_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(border_subtle()))
             .flex()
             .flex_row()
             .items_center()
@@ -693,13 +693,13 @@ impl TabGroupRenderer for StudioTabGroupSkin {
                         .px(px(10.0))
                         .py(px(4.0))
                         .rounded(px(5.0))
-                        .bg(rgba(BG_OVERLAY))
+                        .bg(rgba(bg_overlay()))
                         .border_1()
-                        .border_color(rgba(BORDER_ACTIVE))
+                        .border_color(rgba(border_active()))
                         .text_xs()
                         .font_family(FONT_SANS)
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgba(TEXT_PRIMARY))
+                        .text_color(rgba(text_primary()))
                         .child(label),
                 )
                 .into_any_element(),

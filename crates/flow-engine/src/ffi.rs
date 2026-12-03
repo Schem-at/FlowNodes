@@ -1,16 +1,107 @@
 //! C-ABI FFI surface for embedding `flow-engine` inside Minecraft mods (JNI / Java Panama),
-//! PHP/Python/Go backends, or C/C++ hosts.
+//! backend helpers, or C/C++ hosts.
 //!
 //! All strings are UTF-8 NUL-terminated; returned strings must be freed with `flow_engine_free_string`.
 
 use crate::doc::FlowDocument;
 use crate::engine::{EngineOptions, FlowEngine};
+use crate::error::{ErrorCode, FlowError};
+use crate::export::export_value;
+use crate::value::FlowValue;
+use base64::Engine as _;
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 
-/// Execute a Format 3 flow JSON document with JSON inputs and return a JSON response string:
-/// `{ "ok": true, "outputs": ..., "stats": ..., "trace": ... }` or `{ "ok": false, "error": "..." }`.
+#[derive(Debug, Default, Deserialize)]
+struct FfiOptions {
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    max_memory_bytes: Option<usize>,
+    #[serde(default)]
+    max_stack_bytes: Option<usize>,
+    #[serde(default)]
+    max_blocks_per_build: Option<usize>,
+    #[serde(default)]
+    max_grid_cells: Option<usize>,
+    #[serde(default)]
+    max_artifact_bytes: Option<usize>,
+    #[serde(default)]
+    max_total_host_bytes: Option<usize>,
+    #[serde(default)]
+    max_asset_bytes: Option<usize>,
+    #[serde(default)]
+    max_node_executions: Option<usize>,
+    #[serde(default)]
+    max_trace_value_bytes: Option<usize>,
+    #[serde(default)]
+    use_cache: Option<bool>,
+    #[serde(default)]
+    use_native_presets: Option<bool>,
+    #[serde(default)]
+    validate_inputs: Option<bool>,
+    #[serde(default)]
+    trace: Option<bool>,
+    /// When true, encode output schematics (`.schem`), images (`.png`), grids (`.ngrd`),
+    /// raw bytes, and artifacts as base64 in the top-level `"artifacts"` map.
+    #[serde(default)]
+    include_artifacts: bool,
+}
+
+impl FfiOptions {
+    fn to_engine_options(&self) -> EngineOptions {
+        let mut opts = EngineOptions::default();
+        if let Some(v) = self.timeout_ms {
+            opts.timeout_ms = v;
+        }
+        if let Some(v) = self.max_memory_bytes {
+            opts.max_memory_bytes = v;
+        }
+        if let Some(v) = self.max_stack_bytes {
+            opts.max_stack_bytes = v;
+        }
+        if let Some(v) = self.max_blocks_per_build {
+            opts.max_blocks_per_build = v;
+        }
+        if let Some(v) = self.max_grid_cells {
+            opts.max_grid_cells = v;
+        }
+        if let Some(v) = self.max_artifact_bytes {
+            opts.max_artifact_bytes = v;
+        }
+        if let Some(v) = self.max_total_host_bytes {
+            opts.max_total_host_bytes = v;
+        }
+        if let Some(v) = self.max_asset_bytes {
+            opts.max_asset_bytes = v;
+        }
+        if let Some(v) = self.max_node_executions {
+            opts.max_node_executions = v;
+        }
+        if let Some(v) = self.max_trace_value_bytes {
+            opts.max_trace_value_bytes = v;
+        }
+        if let Some(v) = self.use_cache {
+            opts.use_cache = v;
+        }
+        if let Some(v) = self.use_native_presets {
+            opts.use_native_presets = v;
+        }
+        if let Some(v) = self.validate_inputs {
+            opts.validate_inputs = v;
+        }
+        if let Some(v) = self.trace {
+            opts.trace = v;
+        }
+        opts
+    }
+}
+
+/// Execute a Format 3 flow JSON document with JSON inputs and a simple timeout.
+/// Returns `{ "ok": true, "outputs": ..., "stats": ..., "trace": ... }`
+/// or `{ "ok": false, "error_code": "...", "error": "...", "validation_issues": [...] }`.
 ///
 /// # Safety
 /// `flow_json` and `inputs_json` must be valid NUL-terminated UTF-8 strings (or `inputs_json` may be NULL).
@@ -20,62 +111,268 @@ pub unsafe extern "C" fn flow_engine_run_json(
     inputs_json: *const c_char,
     timeout_ms: u64,
 ) -> *mut c_char {
-    let result = std::panic::catch_unwind(|| -> Result<String, String> {
+    let opts_json = if timeout_ms > 0 {
+        format!("{{\"timeout_ms\":{timeout_ms}}}")
+    } else {
+        "{}".to_owned()
+    };
+    let opts_c = CString::new(opts_json).unwrap();
+    unsafe { flow_engine_run_with_options_json(flow_json, inputs_json, opts_c.as_ptr()) }
+}
+
+/// Execute a Format 3 flow JSON document with full JSON options (all resource caps + optional base64 artifacts).
+///
+/// # Safety
+/// All non-null pointers must be valid NUL-terminated UTF-8 strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flow_engine_run_with_options_json(
+    flow_json: *const c_char,
+    inputs_json: *const c_char,
+    options_json: *const c_char,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(|| -> Result<String, FlowError> {
         if flow_json.is_null() {
-            return Err("flow_json pointer is null".to_owned());
+            return Err(FlowError::invalid_graph("flow_json pointer is null"));
         }
         let flow_str = unsafe { CStr::from_ptr(flow_json) }
             .to_str()
-            .map_err(|e| format!("invalid UTF-8 in flow_json: {e}"))?;
+            .map_err(|e| FlowError::invalid_graph(format!("invalid UTF-8 in flow_json: {e}")))?;
         let inputs_map: Map<String, Value> = if inputs_json.is_null() {
             Map::new()
         } else {
             let inp_str = unsafe { CStr::from_ptr(inputs_json) }
                 .to_str()
-                .map_err(|e| format!("invalid UTF-8 in inputs_json: {e}"))?;
+                .map_err(|e| FlowError::invalid_graph(format!("invalid UTF-8 in inputs_json: {e}")))?;
             if inp_str.trim().is_empty() {
                 Map::new()
             } else {
                 serde_json::from_str(inp_str)
-                    .map_err(|e| format!("invalid JSON in inputs_json: {e}"))?
+                    .map_err(|e| FlowError::invalid_graph(format!("invalid JSON in inputs_json: {e}")))?
+            }
+        };
+        let ffi_opts: FfiOptions = if options_json.is_null() {
+            FfiOptions::default()
+        } else {
+            let opt_str = unsafe { CStr::from_ptr(options_json) }
+                .to_str()
+                .map_err(|e| FlowError::invalid_graph(format!("invalid UTF-8 in options_json: {e}")))?;
+            if opt_str.trim().is_empty() {
+                FfiOptions::default()
+            } else {
+                serde_json::from_str(opt_str)
+                    .map_err(|e| FlowError::invalid_graph(format!("invalid JSON in options_json: {e}")))?
             }
         };
 
         let doc = FlowDocument::from_json_str(flow_str)
-            .map_err(|e| format!("invalid Flow document JSON: {e}"))?;
-        let mut opts = EngineOptions::default();
-        if timeout_ms > 0 {
-            opts.timeout_ms = timeout_ms;
-        }
-        let mut engine = FlowEngine::with_options(opts)?;
+            .map_err(|e| FlowError::invalid_graph(format!("invalid Flow document JSON: {e}")))?;
+        let engine_opts = ffi_opts.to_engine_options();
+        let max_art_bytes = engine_opts.max_artifact_bytes;
+        let mut engine = FlowEngine::with_options(engine_opts)?;
         let res = engine.run(&doc, &inputs_map)?;
+
         let mut payload = res.to_json_summary();
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("ok".to_owned(), Value::Bool(true));
+            if ffi_opts.include_artifacts {
+                let mut arts = Map::new();
+                for (k, v) in &res.outputs {
+                    match v {
+                        FlowValue::Artifact(a) => {
+                            if a.data.len() > max_art_bytes {
+                                return Err(FlowError::output_too_large(format!(
+                                    "Output '{k}' ({} bytes) exceeds max_artifact_bytes ({max_art_bytes})",
+                                    a.data.len()
+                                )));
+                            }
+                            arts.insert(
+                                k.clone(),
+                                serde_json::json!({
+                                    "format": a.format,
+                                    "filename": a.filename,
+                                    "bytes": a.data.len(),
+                                    "base64": a.base64,
+                                }),
+                            );
+                        }
+                        FlowValue::Schematic(_) => {
+                            let art = export_value(v, "schem", k).map_err(FlowError::export)?;
+                            if art.data.len() > max_art_bytes {
+                                return Err(FlowError::output_too_large(format!(
+                                    "Output '{k}' ({} bytes) exceeds max_artifact_bytes ({max_art_bytes})",
+                                    art.data.len()
+                                )));
+                            }
+                            arts.insert(
+                                k.clone(),
+                                serde_json::json!({
+                                    "format": art.format,
+                                    "filename": art.filename,
+                                    "bytes": art.data.len(),
+                                    "base64": art.base64,
+                                }),
+                            );
+                        }
+                        FlowValue::Image(_) => {
+                            let art = export_value(v, "png", k).map_err(FlowError::export)?;
+                            if art.data.len() > max_art_bytes {
+                                return Err(FlowError::output_too_large(format!(
+                                    "Output '{k}' ({} bytes) exceeds max_artifact_bytes ({max_art_bytes})",
+                                    art.data.len()
+                                )));
+                            }
+                            arts.insert(
+                                k.clone(),
+                                serde_json::json!({
+                                    "format": art.format,
+                                    "filename": art.filename,
+                                    "bytes": art.data.len(),
+                                    "base64": art.base64,
+                                }),
+                            );
+                        }
+                        FlowValue::Grid(_) => {
+                            let art = export_value(v, "ngrd", k).map_err(FlowError::export)?;
+                            if art.data.len() > max_art_bytes {
+                                return Err(FlowError::output_too_large(format!(
+                                    "Output '{k}' ({} bytes) exceeds max_artifact_bytes ({max_art_bytes})",
+                                    art.data.len()
+                                )));
+                            }
+                            arts.insert(
+                                k.clone(),
+                                serde_json::json!({
+                                    "format": art.format,
+                                    "filename": art.filename,
+                                    "bytes": art.data.len(),
+                                    "base64": art.base64,
+                                }),
+                            );
+                        }
+                        FlowValue::Bytes(b) => {
+                            if b.len() > max_art_bytes {
+                                return Err(FlowError::output_too_large(format!(
+                                    "Output '{k}' ({} bytes) exceeds max_artifact_bytes ({max_art_bytes})",
+                                    b.len()
+                                )));
+                            }
+                            arts.insert(
+                                k.clone(),
+                                serde_json::json!({
+                                    "format": "bin",
+                                    "filename": format!("{k}.bin"),
+                                    "bytes": b.len(),
+                                    "base64": base64::engine::general_purpose::STANDARD.encode(b.as_slice()),
+                                }),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                obj.insert("artifacts".to_owned(), Value::Object(arts));
+            }
         }
-        serde_json::to_string(&payload).map_err(|e| e.to_string())
+        serde_json::to_string(&payload).map_err(|e| FlowError::export(e.to_string()))
     });
 
+    into_c_string(result)
+}
+
+/// Inspect a Format 3 flow JSON document and return its normalized input interface & metadata
+/// without executing any nodes.
+///
+/// # Safety
+/// `flow_json` must be a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flow_engine_inspect_interface_json(
+    flow_json: *const c_char,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(|| -> Result<String, FlowError> {
+        if flow_json.is_null() {
+            return Err(FlowError::invalid_graph("flow_json pointer is null"));
+        }
+        let flow_str = unsafe { CStr::from_ptr(flow_json) }
+            .to_str()
+            .map_err(|e| FlowError::invalid_graph(format!("invalid UTF-8 in flow_json: {e}")))?;
+        let doc = FlowDocument::from_json_str(flow_str)
+            .map_err(|e| FlowError::invalid_graph(format!("invalid Flow document JSON: {e}")))?;
+        let inputs = doc.normalized_inputs();
+        serde_json::to_string(&serde_json::json!({
+            "ok": true,
+            "id": doc.id,
+            "name": doc.name,
+            "version": doc.version,
+            "format": doc.format,
+            "inputs": inputs,
+        }))
+        .map_err(|e| FlowError::export(e.to_string()))
+    });
+
+    into_c_string(result)
+}
+
+fn into_c_string(result: std::thread::Result<Result<String, FlowError>>) -> *mut c_char {
     let json_str = match result {
         Ok(Ok(s)) => s,
-        Ok(Err(err)) => serde_json::json!({ "ok": false, "error": err }).to_string(),
-        Err(_) => serde_json::json!({ "ok": false, "error": "internal panic in flow_engine_run_json" }).to_string(),
+        Ok(Err(err)) => serde_json::json!({
+            "ok": false,
+            "error_code": err.code.as_str(),
+            "error": err.message,
+            "node_id": err.node_id,
+            "validation_issues": err.validation_issues,
+        })
+        .to_string(),
+        Err(_) => serde_json::json!({
+            "ok": false,
+            "error_code": ErrorCode::ScriptError.as_str(),
+            "error": "internal panic in flow_engine FFI",
+        })
+        .to_string(),
     };
 
     CString::new(json_str)
-        .unwrap_or_else(|_| CString::new("{\"ok\":false,\"error\":\"null byte in output\"}").unwrap())
+        .unwrap_or_else(|_| {
+            CString::new("{\"ok\":false,\"error_code\":\"export_error\",\"error\":\"null byte in output\"}")
+                .unwrap()
+        })
         .into_raw()
 }
 
-/// Free a string previously returned by `flow_engine_run_json`.
+/// Free a string previously returned by any `flow_engine_*` FFI function.
 ///
 /// # Safety
-/// `ptr` must be either NULL or a pointer previously returned by `flow_engine_run_json`.
+/// `ptr` must be either NULL or a pointer previously returned by `flow_engine_*`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flow_engine_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         unsafe {
             let _ = CString::from_raw(ptr);
         }
+    }
+}
+
+/// Allocate `len` bytes in guest memory (primarily for WebAssembly / WASI hosts passing
+/// UTF-8 NUL-terminated JSON buffers into `flow_engine_*`). Must be paired with
+/// `flow_engine_dealloc(ptr, len)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn flow_engine_alloc(len: usize) -> *mut u8 {
+    let layout = match std::alloc::Layout::from_size_align(len.max(1), 1) {
+        Ok(l) => l,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    unsafe { std::alloc::alloc(layout) }
+}
+
+/// Free a buffer previously allocated by `flow_engine_alloc(len)`.
+///
+/// # Safety
+/// `ptr` must have been returned by `flow_engine_alloc(len)` with the exact same `len`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flow_engine_dealloc(ptr: *mut u8, len: usize) {
+    if ptr.is_null() {
+        return;
+    }
+    if let Ok(layout) = std::alloc::Layout::from_size_align(len.max(1), 1) {
+        unsafe { std::alloc::dealloc(ptr, layout) };
     }
 }

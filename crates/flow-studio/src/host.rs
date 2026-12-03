@@ -31,6 +31,15 @@ pub struct InitialContext {
     pub can_edit: Option<bool>,
     pub samples: Vec<SampleEntry>,
     pub status: Option<String>,
+    /// Optional URL for Minecraft texture resource pack zip (defaults to `"/pack.zip"`; empty string disables fetch).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub resource_pack_url: Option<String>,
+    /// Optional host theme mode (`"dark"` or `"light"`).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub theme: Option<String>,
+    /// Optional host color overrides map (`{ bgApp: "#...", bgPanel: "#...", ... }`).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub theme_colors: Option<Map<String, Value>>,
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -250,6 +259,9 @@ pub fn load_native_initial_context(initial_path: PathBuf) -> InitialContext {
         can_edit: Some(true),
         samples,
         status: None,
+        resource_pack_url: None,
+        theme: None,
+        theme_colors: None,
     }
 }
 
@@ -380,6 +392,9 @@ mod web_bridge {
                 can_edit: Some(true),
                 samples: Vec::new(),
                 status: Some("Standalone mode (no parent __FLOW_BRIDGE__)".to_owned()),
+                resource_pack_url: Some("/pack.zip".to_owned()),
+                theme: None,
+                theme_colors: None,
             };
         };
 
@@ -391,6 +406,9 @@ mod web_bridge {
                 can_edit: Some(true),
                 samples: Vec::new(),
                 status: Some("Failed to load initial context — using starter flow".to_owned()),
+                resource_pack_url: Some("/pack.zip".to_owned()),
+                theme: None,
+                theme_colors: None,
             };
         };
 
@@ -401,6 +419,14 @@ mod web_bridge {
         let flow_id = prop_str(&ctx_val, "flowId").filter(|s| !s.is_empty());
         let can_edit = prop_bool(&ctx_val, "canEdit");
         let status = prop_str(&ctx_val, "status").filter(|s| !s.is_empty());
+        let resource_pack_url = prop_str(&ctx_val, "resourcePackUrl");
+        let theme = prop_str(&ctx_val, "theme").filter(|s| !s.is_empty());
+        let theme_colors = Reflect::get(&ctx_val, &JsValue::from_str("themeColors"))
+            .ok()
+            .filter(|v| v.is_object() && !v.is_null() && !v.is_undefined())
+            .and_then(|v| js_sys::JSON::stringify(&v).ok())
+            .and_then(|s| s.as_string())
+            .and_then(|s| serde_json::from_str::<Map<String, Value>>(&s).ok());
 
         let mut samples = Vec::new();
         if let Ok(samples_val) = Reflect::get(&ctx_val, &JsValue::from_str("samples"))
@@ -426,6 +452,9 @@ mod web_bridge {
             can_edit,
             samples,
             status,
+            resource_pack_url,
+            theme,
+            theme_colors,
         }
     }
 

@@ -1,0 +1,494 @@
+{
+  "id": "island-cabin-builder",
+  "name": "Island & Cabin Builder",
+  "version": "1.0.0",
+  "metadata": {
+    "description": "Generate an eroded multi-biome island with a cozy cabin and optional VoxelKernel watchtower — built with zero-boilerplate Simple Script Nodes on Psychoscript + Nucleation.",
+    "tool": {
+      "schemaVersion": 1,
+      "slug": "island-cabin-builder",
+      "icon": "home",
+      "tags": [
+        "terrain",
+        "building",
+        "playground"
+      ],
+      "timeout": 60,
+      "output": "schematic",
+      "runtime": "any"
+    },
+    "examples": [
+      {
+        "name": "Cozy island with watchtower",
+        "inputs": {
+          "size": 40,
+          "erosion": 14,
+          "seed": 42,
+          "wallBlock": "minecraft:stone_bricks",
+          "roofBlock": "minecraft:spruce_planks",
+          "addTower": true
+        }
+      }
+    ]
+  },
+  "format": 3,
+  "nodes": [
+    {
+      "id": "size",
+      "type": "input",
+      "position": {
+        "x": 20,
+        "y": 20
+      },
+      "data": {
+        "field": {
+          "name": "size",
+          "label": "Island size",
+          "description": "Width and depth of the generated island in blocks.",
+          "type": {
+            "kind": "number",
+            "min": 24,
+            "max": 64,
+            "step": 8,
+            "integer": true,
+            "widget": "slider",
+            "default": 40
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "erosion",
+      "type": "input",
+      "position": {
+        "x": 20,
+        "y": 170
+      },
+      "data": {
+        "field": {
+          "name": "erosion",
+          "label": "Thermal erosion passes",
+          "description": "Number of Rust thermal erosion iterations applied to the heightmap.",
+          "type": {
+            "kind": "number",
+            "min": 0,
+            "max": 30,
+            "step": 1,
+            "integer": true,
+            "widget": "slider",
+            "default": 14
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "seed",
+      "type": "input",
+      "position": {
+        "x": 20,
+        "y": 320
+      },
+      "data": {
+        "field": {
+          "name": "seed",
+          "label": "Noise seed",
+          "description": "Change this number to generate a completely different island.",
+          "type": {
+            "kind": "number",
+            "step": 1,
+            "integer": true,
+            "default": 42
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "wallBlock",
+      "type": "input",
+      "position": {
+        "x": 420,
+        "y": 320
+      },
+      "data": {
+        "field": {
+          "name": "wallBlock",
+          "label": "Cabin walls",
+          "description": "Block used for the cabin perimeter walls.",
+          "type": {
+            "kind": "string",
+            "default": "minecraft:stone_bricks"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "roofBlock",
+      "type": "input",
+      "position": {
+        "x": 420,
+        "y": 460
+      },
+      "data": {
+        "field": {
+          "name": "roofBlock",
+          "label": "Cabin roof",
+          "description": "Block used for the pitched gable roof.",
+          "type": {
+            "kind": "string",
+            "default": "minecraft:spruce_planks"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "addTower",
+      "type": "input",
+      "position": {
+        "x": 420,
+        "y": 600
+      },
+      "data": {
+        "field": {
+          "name": "addTower",
+          "label": "Add watchtower",
+          "description": "Include a Rust VoxelKernel lantern watchtower next to the cabin.",
+          "type": {
+            "kind": "boolean",
+            "default": true
+          }
+        }
+      }
+    },
+    {
+      "id": "terrain",
+      "type": "code",
+      "position": {
+        "x": 420,
+        "y": 40
+      },
+      "data": {
+        "label": "Eroded Biome Island",
+        "code": "const size = input.slider('size', { min: 24, max: 64, step: 8, default: 40 });\nconst erosion = input.slider('erosion', { min: 0, max: 30, default: 14 });\nconst seed = input.number('seed', { default: 42 });\n\nprogress(0.25, 'Sculpting eroded heightmap');\nconst elev = Grid.fromField(Field.perlin2(0.055, seed, 4), size, size)\n  .normalize()\n  .erode(erosion, 0.03, 0.25)\n  .terrace(12);\nconst moist = Grid.fromField(Field.perlin2(0.045, seed + 71, 3), size, size).normalize();\n\nconst amplitude = 16;\nconst cx = Math.floor(size / 2);\nconst centerY = Math.max(5, Math.round(elev.get(cx, cx) * amplitude));\n\nconst island = elev.toBiomes(moist, {\n  amplitude,\n  waterY: 5,\n  biomes: [\n    { max_elev: 0.34, surface: 'sand', subsurface: 'sandstone', deep: 'stone' },\n    { min_elev: 0.78, surface: 'snow_block', subsurface: 'stone', deep: 'deepslate' },\n    { min_moist: 0.56, surface: 'moss_block', subsurface: 'dirt', deep: 'stone' },\n    { surface: 'grass_block', subsurface: 'dirt', deep: 'stone' },\n  ],\n});\n\nreturn { island, centerY, size };",
+        "contract": {
+          "inputs": {
+            "size": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 24,
+              "max": 64,
+              "step": 8,
+              "default": 40
+            },
+            "erosion": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 0,
+              "max": 30,
+              "default": 14
+            },
+            "seed": {
+              "kind": "number",
+              "widget": "input",
+              "default": 42
+            }
+          },
+          "outputs": {
+            "island": {
+              "kind": "schematic"
+            },
+            "centerY": {
+              "kind": "unknown"
+            },
+            "size": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 24,
+              "max": 64,
+              "step": 8,
+              "default": 40
+            }
+          }
+        },
+        "io": {
+          "inputs": {
+            "size": {
+              "type": "number",
+              "min": 24,
+              "max": 64,
+              "step": 8,
+              "default": 40
+            },
+            "erosion": {
+              "type": "number",
+              "min": 0,
+              "max": 30,
+              "default": 14
+            },
+            "seed": {
+              "type": "number",
+              "default": 42
+            }
+          },
+          "outputs": {
+            "island": {
+              "type": "schematic"
+            },
+            "centerY": {
+              "type": "any"
+            },
+            "size": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cabin",
+      "type": "code",
+      "position": {
+        "x": 920,
+        "y": 140
+      },
+      "data": {
+        "label": "Build Cabin & Watchtower",
+        "code": "const island = input.build('island');\nconst centerY = input.number('centerY', { default: 10 });\nconst size = input.number('size', { default: 40 });\nconst wallBlock = input.block('wallBlock', 'stone_bricks');\nconst roofBlock = input.block('roofBlock', 'spruce_planks');\nconst addTower = input.toggle('addTower', true);\n\nprogress(0.65, 'Building cabin and watchtower');\nconst cabin = Build.create('cozy_cabin');\ncabin.box(0, -3, 0, 8, -1, 6, 'cobblestone');\ncabin.box(0, 0, 0, 8, 0, 6, 'oak_planks');\ncabin.walls(0, 1, 0, 8, 4, 6, wallBlock);\n\nfor (let x = 2; x <= 6; x += 2) {\n  cabin.set(x, 2, 0, 'glass');\n  cabin.set(x, 2, 6, 'glass');\n}\ncabin.box(4, 1, 0, 4, 2, 0, 'air');\ncabin.set(4, 1, 3, 'lantern');\n\nfor (let s = 0; s <= 3; s++) {\n  cabin.line(0, 5 + s, s, 8, 5 + s, s, roofBlock);\n  cabin.line(0, 5 + s, 6 - s, 8, 5 + s, 6 - s, roofBlock);\n}\n\nconst ox = Math.max(2, Math.floor(size / 2) - 4);\nconst oz = Math.max(2, Math.floor(size / 2) - 3);\nisland.paste(cabin, ox, centerY, oz, { skipAir: true });\n\nif (addTower) {\n  const tower = Build.create('watchtower');\n  tower.fillExpr([0, -3, 0, 4, 11, 4], `\n    let edge = x == 0 || x == 4 || z == 0 || z == 4;\n    let corner = (x == 0 || x == 4) && (z == 0 || z == 4);\n    if y < 0 { 2 }\n    else if corner { 0 }\n    else if edge && y % 3 == 2 && (x + z) % 2 == 0 { 1 }\n    else if edge { 2 }\n    else if y == 0 || y == 11 { 0 }\n    else { -1 }\n  `, ['deepslate_bricks', 'sea_lantern', 'cobblestone']);\n  island.paste(tower, Math.max(1, ox - 6), centerY, oz, { skipAir: true });\n}\n\nprogress(1, 'Done');\nreturn {\n  schematic: island,\n  summary: {\n    blocks: island.blockCount(),\n    topBlocks: island.counts(false).slice(0, 5),\n  },\n};",
+        "contract": {
+          "inputs": {
+            "island": {
+              "kind": "schematic"
+            },
+            "centerY": {
+              "kind": "number",
+              "widget": "input",
+              "default": 10
+            },
+            "size": {
+              "kind": "number",
+              "widget": "input",
+              "default": 40
+            },
+            "wallBlock": {
+              "kind": "block",
+              "default": "minecraft:stone_bricks"
+            },
+            "roofBlock": {
+              "kind": "block",
+              "default": "minecraft:spruce_planks"
+            },
+            "addTower": {
+              "kind": "boolean",
+              "default": true
+            }
+          },
+          "outputs": {
+            "schematic": {
+              "kind": "schematic"
+            },
+            "summary": {
+              "kind": "object",
+              "fields": {
+                "blocks": {
+                  "kind": "number"
+                },
+                "topBlocks": {
+                  "kind": "unknown"
+                }
+              }
+            }
+          }
+        },
+        "io": {
+          "inputs": {
+            "island": {
+              "type": "schematic"
+            },
+            "centerY": {
+              "type": "number",
+              "default": 10
+            },
+            "size": {
+              "type": "number",
+              "default": 40
+            },
+            "wallBlock": {
+              "type": "string",
+              "default": "minecraft:stone_bricks"
+            },
+            "roofBlock": {
+              "type": "string",
+              "default": "minecraft:spruce_planks"
+            },
+            "addTower": {
+              "type": "boolean",
+              "default": true
+            }
+          },
+          "outputs": {
+            "schematic": {
+              "type": "schematic"
+            },
+            "summary": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "out-schematic",
+      "type": "output",
+      "position": {
+        "x": 1440,
+        "y": 100
+      },
+      "data": {
+        "label": "schematic",
+        "dataType": "schematic"
+      }
+    },
+    {
+      "id": "out-summary",
+      "type": "output",
+      "position": {
+        "x": 1440,
+        "y": 280
+      },
+      "data": {
+        "label": "summary",
+        "dataType": "object"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e-size-terrain",
+      "source": "size",
+      "target": "terrain",
+      "sourceHandle": "output",
+      "targetHandle": "size"
+    },
+    {
+      "id": "e-erosion-terrain",
+      "source": "erosion",
+      "target": "terrain",
+      "sourceHandle": "output",
+      "targetHandle": "erosion"
+    },
+    {
+      "id": "e-seed-terrain",
+      "source": "seed",
+      "target": "terrain",
+      "sourceHandle": "output",
+      "targetHandle": "seed"
+    },
+    {
+      "id": "e-terrain-island",
+      "source": "terrain",
+      "target": "cabin",
+      "sourceHandle": "island",
+      "targetHandle": "island"
+    },
+    {
+      "id": "e-terrain-cy",
+      "source": "terrain",
+      "target": "cabin",
+      "sourceHandle": "centerY",
+      "targetHandle": "centerY"
+    },
+    {
+      "id": "e-terrain-size",
+      "source": "terrain",
+      "target": "cabin",
+      "sourceHandle": "size",
+      "targetHandle": "size"
+    },
+    {
+      "id": "e-wall-cabin",
+      "source": "wallBlock",
+      "target": "cabin",
+      "sourceHandle": "output",
+      "targetHandle": "wallBlock"
+    },
+    {
+      "id": "e-roof-cabin",
+      "source": "roofBlock",
+      "target": "cabin",
+      "sourceHandle": "output",
+      "targetHandle": "roofBlock"
+    },
+    {
+      "id": "e-tower-cabin",
+      "source": "addTower",
+      "target": "cabin",
+      "sourceHandle": "output",
+      "targetHandle": "addTower"
+    },
+    {
+      "id": "e-cabin-schem",
+      "source": "cabin",
+      "target": "out-schematic",
+      "sourceHandle": "schematic",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e-cabin-summary",
+      "source": "cabin",
+      "target": "out-summary",
+      "sourceHandle": "summary",
+      "targetHandle": "input"
+    }
+  ],
+  "interface": {
+    "version": 1,
+    "inputs": [
+      {
+        "section": {
+          "id": "section_1",
+          "label": "Terrain",
+          "items": [
+            {
+              "field": "size"
+            },
+            {
+              "field": "erosion"
+            },
+            {
+              "field": "seed"
+            }
+          ]
+        }
+      },
+      {
+        "section": {
+          "id": "section_2",
+          "label": "Cabin",
+          "items": [
+            {
+              "field": "wallBlock"
+            },
+            {
+              "field": "roofBlock"
+            },
+            {
+              "field": "addTower"
+            }
+          ]
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "field": "out-schematic"
+      },
+      {
+        "field": "out-summary"
+      }
+    ]
+  }
+}

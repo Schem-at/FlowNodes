@@ -1,18 +1,35 @@
 use base64::Engine as _;
 use flow_engine::{
-    encode_png, EngineOptions, FlowDocument, FlowEngine, FlowValue, HostProviders, RgbaImage,
+    encode_png, EngineOptions, ErrorCode, FlowDocument, FlowEngine, FlowValue, HostProviders,
+    RgbaImage,
 };
 use nucleation::formats::schematic;
 use nucleation::UniversalSchematic;
 use serde_json::{json, Map, Value};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-struct MockProviders;
+struct MockProviders {
+    progress_msgs: Mutex<Vec<(f64, String)>>,
+}
+
+impl MockProviders {
+    fn new() -> Self {
+        Self {
+            progress_msgs: Mutex::new(Vec::new()),
+        }
+    }
+}
 
 impl HostProviders for MockProviders {
+    fn on_progress(&self, percent: f64, message: &str) {
+        if let Ok(mut g) = self.progress_msgs.lock() {
+            g.push((percent, message.to_owned()));
+        }
+    }
+
     fn fetch_skin(&self, _username: &str) -> Result<RgbaImage, String> {
-        // Synthetic 64x64 Minecraft Steve-layout skin with opaque skin/shirt/pants colors
         let mut img = RgbaImage::new(64, 64);
         for y in 0..64 {
             for x in 0..64 {
@@ -28,7 +45,7 @@ impl HostProviders for MockProviders {
 }
 
 #[test]
-fn sandbox_interrupts_infinite_loop_deterministically() {
+fn sandbox_interrupts_infinite_loop_with_timeout_error_code() {
     let doc = FlowDocument::from_json_str(
         r#"{
           "format": 3,
@@ -50,13 +67,268 @@ fn sandbox_interrupts_infinite_loop_deterministically() {
     let start = std::time::Instant::now();
     let err = engine.run(&doc, &Map::new()).unwrap_err();
     let elapsed = start.elapsed();
-    assert!(
-        err.to_lowercase().contains("timed out") || err.to_lowercase().contains("interrupted"),
-        "expected timeout error, got: {err}"
-    );
+    assert_eq!(err.code, ErrorCode::Timeout, "expected Timeout, got {err}");
     assert!(
         elapsed.as_millis() < 2_000,
         "timeout took too long: {elapsed:?}"
+    );
+}
+
+#[test]
+fn whole_run_deadline_spans_multiple_nodes_and_repeat_loops() {
+    // 10 iterations of a slow loop inside `repeat` must share ONE 120ms deadline (never reset per node).
+    let doc = FlowDocument::from_json_str(
+        r#"{
+          "format": 3,
+          "nodes": [
+            { "id": "init", "type": "constant", "data": { "value": 0 } },
+            { "id": "cnt", "type": "constant", "data": { "value": 500 } },
+            {
+              "id": "rep",
+              "type": "repeat",
+              "data": {
+                "maxIterations": 500,
+                "subgraph": {
+                  "format": 3,
+                  "nodes": [
+                    { "id": "st", "type": "input", "data": { "name": "state" } },
+                    { "id": "work", "type": "code", "data": { "code": "function generate(i: { state: number }) { let s = i.state; for (let k = 0; k < 200000; k++) s = (s + k) % 997; return { state: s }; }" } },
+                    { "id": "so", "type": "output", "data": { "label": "state" } }
+                  ],
+                  "edges": [
+                    { "source": "st", "target": "work", "targetHandle": "state" },
+                    { "source": "work", "target": "so", "sourceHandle": "state" }
+                  ]
+                }
+              }
+            }
+          ],
+          "edges": [
+            { "source": "init", "target": "rep", "targetHandle": "initial" },
+            { "source": "cnt", "target": "rep", "targetHandle": "count" }
+          ]
+        }"#,
+    )
+    .unwrap();
+
+    let mut engine = FlowEngine::with_options(EngineOptions {
+        timeout_ms: 100,
+        use_cache: false,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let start = std::time::Instant::now();
+    let err = engine.run(&doc, &Map::new()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Timeout, "expected Timeout, got {err}");
+    assert!(
+        start.elapsed().as_millis() < 2_000,
+        "whole-run deadline did not trigger promptly: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn cooperative_cancel_flag_stops_execution_immediately() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        cancel_bg.store(true, Ordering::Relaxed);
+    });
+
+    let doc = FlowDocument::from_json_str(
+        r#"{
+          "format": 3,
+          "nodes": [
+            { "id": "spin", "type": "code", "data": { "code": "let x = 0; while (true) { x++; } return { x };" } }
+          ],
+          "edges": []
+        }"#,
+    )
+    .unwrap();
+
+    let mut engine = FlowEngine::with_options(EngineOptions {
+        timeout_ms: 10_000,
+        cancel: Some(cancel),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let start = std::time::Instant::now();
+    let err = engine.run(&doc, &Map::new()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Cancelled, "expected Cancelled, got {err}");
+    assert!(
+        start.elapsed().as_millis() < 2_000,
+        "cancel took too long: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn rust_allocation_caps_and_error_codes_are_enforced() {
+    let mut engine = FlowEngine::with_options(EngineOptions {
+        max_blocks_per_build: 10_000,
+        max_grid_cells: 64 * 64,
+        max_artifact_bytes: 32,
+        max_asset_bytes: 64,
+        max_node_executions: 5,
+        use_cache: false,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 1. Huge buildBox -> MemoryLimit (checked BEFORE allocating)
+    let box_doc = FlowDocument::from_json_str(
+        r#"{
+          "format": 3,
+          "nodes": [
+            { "id": "a", "type": "code", "data": { "code": "const b = Build.create('huge'); b.box(0,0,0,200,200,200,'stone'); return { b };" } }
+          ],
+          "edges": []
+        }"#,
+    )
+    .unwrap();
+    let err = engine.run(&box_doc, &Map::new()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::MemoryLimit, "box cap: {err}");
+
+    // 2. Huge Grid.create -> MemoryLimit
+    let grid_doc = FlowDocument::from_json_str(
+        r#"{
+          "format": 3,
+          "nodes": [
+            { "id": "g", "type": "code", "data": { "code": "return { g: Grid.create(256, 256, 0) };" } }
+          ],
+          "edges": []
+        }"#,
+    )
+    .unwrap();
+    let err = engine.run(&grid_doc, &Map::new()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::MemoryLimit, "grid cap: {err}");
+
+    // 3. Oversized export -> OutputTooLarge
+    let exp_doc = FlowDocument::from_json_str(
+        r#"{
+          "format": 3,
+          "nodes": [
+            { "id": "txt", "type": "constant", "data": { "value": "this string is definitely longer than thirty-two bytes!" } },
+            { "id": "e", "type": "export", "data": { "format": "txt", "label": "big" } }
+          ],
+          "edges": [{ "source": "txt", "target": "e" }]
+        }"#,
+    )
+    .unwrap();
+    let err = engine.run(&exp_doc, &Map::new()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::OutputTooLarge, "artifact cap: {err}");
+
+    // 4. Oversized asset -> AssetError
+    let big_b64 = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 256]);
+    let asset_doc = FlowDocument::from_json_str(
+        &json!({
+            "format": 3,
+            "nodes": [
+                { "id": "a", "type": "asset", "data": { "assetType": "binary", "base64": big_b64 } }
+            ],
+            "edges": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err = engine.run(&asset_doc, &Map::new()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::AssetError, "asset cap: {err}");
+
+    // 5. Excess repeat iterations -> LimitExceeded
+    let rep_doc = FlowDocument::from_json_str(
+        r#"{
+          "format": 3,
+          "nodes": [
+            { "id": "cnt", "type": "constant", "data": { "value": 20 } },
+            {
+              "id": "rep",
+              "type": "repeat",
+              "data": {
+                "subgraph": {
+                  "format": 3,
+                  "nodes": [{ "id": "s", "type": "code", "data": { "code": "return { state: 1 };" } }],
+                  "edges": []
+                }
+              }
+            }
+          ],
+          "edges": [{ "source": "cnt", "target": "rep", "targetHandle": "count" }]
+        }"#,
+    )
+    .unwrap();
+    let err = engine.run(&rep_doc, &Map::new()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::LimitExceeded, "exec count cap: {err}");
+
+    // 6. Input validation failure -> ValidationError
+    let val_doc = FlowDocument::from_json_str(
+        r#"{
+          "format": 3,
+          "nodes": [
+            { "id": "n", "type": "input", "data": { "field": { "name": "size", "type": { "kind": "number", "max": 10 } } } }
+          ],
+          "edges": []
+        }"#,
+    )
+    .unwrap();
+    let mut bad_in = Map::new();
+    bad_in.insert("size".to_owned(), json!(999));
+    let err = engine.run(&val_doc, &bad_in).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationError, "validation: {err}");
+    assert!(!err.validation_issues.is_empty());
+}
+
+#[test]
+fn trace_includes_bounded_node_values_and_per_node_progress() {
+    let doc = FlowDocument::from_json_str(
+        r#"{
+          "format": 3,
+          "nodes": [
+            { "id": "n1", "type": "code", "data": { "label": "Make List", "code": "const arr = []; for (let i = 0; i < 200; i++) arr.push(i); return { list: arr, label: 'ok' };" } },
+            { "id": "n2", "type": "code", "data": { "label": "Make Box", "code": "const b = Build.create('b'); b.box(0,0,0,1,1,1,'stone'); return { schematic: b };" } },
+            { "id": "out", "type": "output", "data": { "label": "schematic" } }
+          ],
+          "edges": [
+            { "source": "n1", "target": "n2", "sourceHandle": "label", "targetHandle": "tag" },
+            { "source": "n2", "target": "out", "sourceHandle": "schematic" }
+          ]
+        }"#,
+    )
+    .unwrap();
+
+    let providers = Arc::new(MockProviders::new());
+    let mut engine = FlowEngine::with_options(EngineOptions {
+        max_trace_value_bytes: 512,
+        ..Default::default()
+    })
+    .unwrap();
+    engine.set_providers(providers.clone());
+
+    let res = engine.run(&doc, &Map::new()).unwrap();
+
+    // Per-node trace values are present and size-bounded
+    let t1 = &res.trace["n1"];
+    let v1 = t1.value.as_ref().expect("n1 trace should contain value");
+    let v1_json = serde_json::to_string(v1).unwrap();
+    assert!(
+        v1_json.contains("__truncated"),
+        "200-element list should be truncated in trace summary: {v1_json}"
+    );
+    let t2 = &res.trace["n2"];
+    let v2 = t2.value.as_ref().expect("n2 trace should contain value");
+    assert_eq!(v2["schematic"]["blocks"], json!(8));
+
+    // Per-node progress callbacks fired through HostProviders
+    let events = providers.progress_msgs.lock().unwrap();
+    assert!(
+        events.iter().any(|(_, m)| m.contains("node 1 of 2")),
+        "expected 'node 1 of 2' progress event, got: {events:?}"
+    );
+    assert!(
+        events.iter().any(|(_, m)| m.contains("2 of 2")),
+        "expected '2 of 2' progress event, got: {events:?}"
     );
 }
 
@@ -88,7 +360,7 @@ fn sandbox_has_zero_ambient_io() {
 }
 
 #[test]
-fn cycle_detection_returns_clean_error() {
+fn cycle_detection_returns_cycle_error_code() {
     let doc = FlowDocument::from_json_str(
         r#"{
           "format": 3,
@@ -105,12 +377,11 @@ fn cycle_detection_returns_clean_error() {
     .unwrap();
     let mut engine = FlowEngine::new().unwrap();
     let err = engine.run(&doc, &Map::new()).unwrap_err();
-    assert!(err.to_lowercase().contains("cycle"), "got: {err}");
+    assert_eq!(err.code, ErrorCode::CycleDetected, "got: {err}");
 }
 
 #[test]
 fn control_flow_lazy_branch_switch_repeat_map_bundle_export_zip() {
-    // 1. Lazy branch (untaken branch throws — must NOT execute!)
     let branch_doc = FlowDocument::from_json_str(
         r#"{
           "format": 3,
@@ -145,7 +416,6 @@ fn control_flow_lazy_branch_switch_repeat_map_bundle_export_zip() {
     let res = engine.run(&branch_doc, &Map::new()).unwrap();
     assert_eq!(res.outputs["answer"].as_f64(), Some(42.0));
 
-    // 2. Repeat + Map + Bundle + Unbundle + Switch + Export ZIP
     let pipe_doc = FlowDocument::from_json_str(
         r#"{
           "format": 3,
@@ -271,7 +541,6 @@ fn native_preset_fast_path_and_custom_code_fallback_and_memoization() {
     let blocks1 = res1.outputs["schematic"].as_schematic().unwrap().total_blocks();
     assert!(blocks1 > 500, "sphere should have > 500 blocks, got {blocks1}");
 
-    // Second run with same inputs hits memoization cache for both nodes!
     let res2 = engine.run(&doc, &Map::new()).unwrap();
     assert_eq!(res2.stats.nodes_cached, 2, "both nodes should be memoized");
     assert_eq!(
@@ -279,7 +548,6 @@ fn native_preset_fast_path_and_custom_code_fallback_and_memoization() {
         blocks1
     );
 
-    // Editing preset code transparently falls back to QuickJS-NG and produces the exact same block count!
     let mut edited_doc = doc.clone();
     edited_doc.nodes[1].data["code"] =
         Value::String(format!("// user customized!\n{sphere_code}"));
@@ -298,46 +566,77 @@ fn native_preset_fast_path_and_custom_code_fallback_and_memoization() {
 
 #[cfg(feature = "ffi")]
 #[test]
-fn c_abi_ffi_executes_flow_and_returns_valid_json() {
+fn c_abi_ffi_supports_options_artifacts_error_codes_and_interface_inspect() {
     use std::ffi::{CStr, CString};
 
     let flow_json = CString::new(
         r#"{
           "format": 3,
+          "name": "FFI Box",
           "nodes": [
-            { "id": "a", "type": "code", "data": { "code": "const b = Build.create('hi'); b.box(0,0,0,2,2,2,'stone'); return { build: b, count: b.blockCount() };" } },
-            { "id": "o", "type": "output", "data": { "label": "count" } }
+            { "id": "sz", "type": "input", "data": { "field": { "name": "size", "type": { "kind": "number", "default": 2, "max": 10 } } } },
+            { "id": "a", "type": "code", "data": { "code": "function generate(i: { size: number }) { const b = Build.create('hi'); b.box(0,0,0,i.size,i.size,i.size,'stone'); return { build: b, count: b.blockCount() }; }" } },
+            { "id": "o_b", "type": "output", "data": { "label": "build" } },
+            { "id": "o_c", "type": "output", "data": { "label": "count" } }
           ],
-          "edges": [{ "source": "a", "target": "o", "sourceHandle": "count" }]
+          "edges": [
+            { "source": "sz", "target": "a", "targetHandle": "size" },
+            { "source": "a", "target": "o_b", "sourceHandle": "build" },
+            { "source": "a", "target": "o_c", "sourceHandle": "count" }
+          ]
         }"#,
     )
     .unwrap();
     let inputs_json = CString::new("{}").unwrap();
+    let opts_json = CString::new(r#"{"timeout_ms":5000,"include_artifacts":true}"#).unwrap();
 
     unsafe {
-        let ptr = flow_engine::ffi::flow_engine_run_json(
+        // 1. Inspect interface without running
+        let inspect_ptr = flow_engine::ffi::flow_engine_inspect_interface_json(flow_json.as_ptr());
+        let inspect_text = CStr::from_ptr(inspect_ptr).to_str().unwrap().to_owned();
+        flow_engine::ffi::flow_engine_free_string(inspect_ptr);
+        let inspect_val: Value = serde_json::from_str(&inspect_text).unwrap();
+        assert_eq!(inspect_val["ok"], Value::Bool(true));
+        assert_eq!(inspect_val["inputs"][0]["name"], json!("size"));
+
+        // 2. Run with options + artifact base64 output
+        let ptr = flow_engine::ffi::flow_engine_run_with_options_json(
             flow_json.as_ptr(),
             inputs_json.as_ptr(),
-            5_000,
+            opts_json.as_ptr(),
         );
-        assert!(!ptr.is_null());
         let text = CStr::from_ptr(ptr).to_str().unwrap().to_owned();
         flow_engine::ffi::flow_engine_free_string(ptr);
         let parsed: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed["ok"], Value::Bool(true));
         assert_eq!(parsed["outputs"]["count"], json!(27.0));
+        assert_eq!(parsed["artifacts"]["build"]["format"], json!("schem"));
+        assert!(!parsed["artifacts"]["build"]["base64"].as_str().unwrap().is_empty());
+
+        // 3. Cap failure returns structured error_code
+        let tiny_opts = CString::new(r#"{"max_blocks_per_build":5}"#).unwrap();
+        let err_ptr = flow_engine::ffi::flow_engine_run_with_options_json(
+            flow_json.as_ptr(),
+            inputs_json.as_ptr(),
+            tiny_opts.as_ptr(),
+        );
+        let err_text = CStr::from_ptr(err_ptr).to_str().unwrap().to_owned();
+        flow_engine::ffi::flow_engine_free_string(err_ptr);
+        let err_val: Value = serde_json::from_str(&err_text).unwrap();
+        assert_eq!(err_val["ok"], Value::Bool(false));
+        assert_eq!(err_val["error_code"], json!("memory_limit"));
     }
 }
 
 #[test]
-fn execute_all_18_reference_format3_flows() {
-    let flows_root = Path::new("/Users/harrison/Documents/code/schemati/flow/flows");
-    if !flows_root.exists() {
-        eprintln!("Skipping 18-flow suite: {} not found", flows_root.display());
-        return;
-    }
+fn execute_all_18_vendored_reference_format3_flows() {
+    let flows_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/flows");
+    assert!(
+        flows_root.exists(),
+        "Vendored reference flows directory missing at {}",
+        flows_root.display()
+    );
 
-    // Prepare synthetic file inputs for the 3 file-input flows
     let mut sample_img = RgbaImage::new(16, 16);
     for y in 0..16 {
         for x in 0..16 {
@@ -404,14 +703,14 @@ f 1 2 3 4\nf 5 8 7 6\nf 1 5 6 2\nf 2 6 7 3\nf 3 7 8 4\nf 5 1 4 8\n";
         ..Default::default()
     })
     .unwrap();
-    engine.set_providers(Arc::new(MockProviders));
+    engine.set_providers(Arc::new(MockProviders::new()));
 
     let mut failures = Vec::new();
-    println!("\n=== Executing all {} Format 3 reference flows ===", cases.len());
+    println!("\n=== Executing all {} vendored Format 3 reference flows ===", cases.len());
     for (rel_path, inp_val) in cases {
         let full = flows_root.join(rel_path);
         let raw = std::fs::read_to_string(&full)
-            .unwrap_or_else(|e| panic!("failed reading {}: {e}", full.display()));
+            .unwrap_or_else(|e| panic!("failed reading vendored fixture {}: {e}", full.display()));
         let doc = FlowDocument::from_json_str(&raw)
             .unwrap_or_else(|e| panic!("failed parsing {}: {e}", full.display()));
         let inputs = inp_val.as_object().cloned().unwrap_or_default();
@@ -434,10 +733,8 @@ f 1 2 3 4\nf 5 8 7 6\nf 1 5 6 2\nf 2 6 7 3\nf 3 7 8 4\nf 5 1 4 8\n";
                     res.stats.nodes_native,
                     block_info
                 );
-                assert!(
-                    !res.outputs.is_empty(),
-                    "{rel_path} produced zero outputs"
-                );
+                assert!(!res.outputs.is_empty(), "{rel_path} produced zero outputs");
+                assert!(!res.trace.is_empty(), "{rel_path} produced empty trace");
             }
             Err(err) => {
                 println!("  [FAIL] {:44} -> {}", rel_path, err);

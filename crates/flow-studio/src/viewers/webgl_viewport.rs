@@ -16,7 +16,7 @@ use web_sys::{
     WebGlTexture, WebGlUniformLocation, WebGlVertexArrayObject,
 };
 
-use crate::theme::{VIEWPORT_3D_BG_SRGB, VIEWPORT_3D_GRID_SRGB};
+use crate::theme::{viewport_3d_bg_srgb, viewport_3d_grid_srgb};
 use crate::viewers::schematic::CameraState;
 
 const MESH_VERT_SRC: &str = r#"#version 300 es
@@ -336,7 +336,7 @@ fn build_grid_gpu(gl: &GL, bmin: [f32; 3], bmax: [f32; 3]) -> Option<GpuGrid> {
         1
     };
     let y = bmin[1] - 0.01;
-    let [gr, gg, gb] = VIEWPORT_3D_GRID_SRGB;
+    let [gr, gg, gb] = viewport_3d_grid_srgb();
     let base_col = [gr as f32 / 255.0, gg as f32 / 255.0, gb as f32 / 255.0, 0.55];
     let x_axis_col = [0.64, 0.34, 0.34, 0.72]; // muted studio terracotta-red
     let z_axis_col = [0.36, 0.50, 0.66, 0.72]; // muted studio steel-blue
@@ -539,7 +539,7 @@ impl WebGlViewport {
         let gl = &self.gl;
         gl.viewport(0, 0, pw as i32, ph as i32);
 
-        let [br, bg, bb] = VIEWPORT_3D_BG_SRGB;
+        let [br, bg, bb] = viewport_3d_bg_srgb();
         gl.clear_color(
             br as f32 / 255.0,
             bg as f32 / 255.0,

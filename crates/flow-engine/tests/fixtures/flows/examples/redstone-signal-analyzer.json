@@ -1,0 +1,465 @@
+{
+  "id": "redstone-signal-analyzer",
+  "name": "Redstone Logic Analyzer",
+  "version": "1.0.0",
+  "metadata": {
+    "description": "Construct a configurable redstone repeater delay line, preview the unpowered 3D build, simulate tick-by-tick in Rust, and plot a live digital logic-analyzer waveform + tick table.",
+    "tags": [
+      "redstone",
+      "simulation",
+      "dataviz",
+      "showcase"
+    ],
+    "tool": {
+      "schemaVersion": 1,
+      "slug": "redstone-signal-analyzer",
+      "timeout": 60,
+      "runtime": "any",
+      "output": "generic"
+    }
+  },
+  "format": 3,
+  "nodes": [
+    {
+      "id": "stages",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "data": {
+        "field": {
+          "name": "stages",
+          "label": "Repeater stages",
+          "description": "Number of repeater-and-lamp tap stages along the bus.",
+          "type": {
+            "kind": "number",
+            "min": 2,
+            "max": 7,
+            "step": 1,
+            "integer": true,
+            "widget": "slider",
+            "default": 5
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "delay",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 120
+      },
+      "data": {
+        "field": {
+          "name": "delay",
+          "label": "Repeater delay",
+          "description": "Redstone repeater setting (1 to 4 ticks per stage).",
+          "type": {
+            "kind": "number",
+            "min": 1,
+            "max": 4,
+            "step": 1,
+            "integer": true,
+            "widget": "slider",
+            "default": 2
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "sim_ticks",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 240
+      },
+      "data": {
+        "field": {
+          "name": "sim_ticks",
+          "label": "Simulation window (ticks)",
+          "description": "Total redstone ticks to sample into the waveform plot.",
+          "type": {
+            "kind": "number",
+            "min": 10,
+            "max": 40,
+            "step": 2,
+            "integer": true,
+            "widget": "slider",
+            "default": 26
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "pulse_mode",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 360
+      },
+      "data": {
+        "field": {
+          "name": "pulse_mode",
+          "label": "Input signal",
+          "description": "Hold the lever high or send a short 6-tick pulse down the line.",
+          "type": {
+            "kind": "enum",
+            "options": [
+              "step",
+              "pulse"
+            ],
+            "labels": {
+              "step": "Step (lever stays ON)",
+              "pulse": "Short pulse (ON then OFF)"
+            },
+            "default": "pulse"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "base_block",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 480
+      },
+      "data": {
+        "field": {
+          "name": "base_block",
+          "label": "Circuit board block",
+          "description": "Substrate block beneath the repeaters and lamps.",
+          "type": {
+            "kind": "block",
+            "default": "minecraft:smooth_stone"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "build_circuit",
+      "type": "code",
+      "position": {
+        "x": 380,
+        "y": 160
+      },
+      "data": {
+        "label": "Build Delay Line",
+        "code": "type Inputs = { stages: number; delay: number; base_block: string };\ntype Outputs = { initialBuild: Build; lampXs: number[] };\n\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.2, 'Laying out repeater delay line');\n  const stages = Math.max(2, Math.round(inputs.stages));\n  const delay = Math.max(1, Math.min(4, Math.round(inputs.delay)));\n  const totalX = stages * 3 + 2;\n  const b = Build.create('Repeater Delay Line');\n  b.box(0, 0, 0, totalX, 0, 2, inputs.base_block);\n  b.set(0, 1, 1, 'minecraft:lever[face=floor,facing=east,powered=false]');\n  b.set(1, 1, 1, 'minecraft:redstone_wire[east=side,west=side,north=none,south=none,power=0]');\n  const lampXs: number[] = [];\n  for (let i = 0; i < stages; i++) {\n    const rx = 2 + i * 3;\n    b.set(rx, 1, 1, `minecraft:repeater[delay=${delay},facing=west,locked=false,powered=false]`);\n    b.set(rx + 1, 1, 1, 'minecraft:redstone_wire[east=side,west=side,north=side,south=none,power=0]');\n    b.set(rx + 2, 1, 1, 'minecraft:redstone_wire[east=side,west=side,north=none,south=none,power=0]');\n    b.set(rx + 1, 1, 0, 'minecraft:redstone_lamp[lit=false]');\n    lampXs.push(rx + 1);\n  }\n  return { initialBuild: b, lampXs };\n}",
+        "contract": {
+          "inputs": {
+            "stages": {
+              "kind": "number"
+            },
+            "delay": {
+              "kind": "number"
+            },
+            "base_block": {
+              "kind": "string"
+            }
+          },
+          "outputs": {
+            "initialBuild": {
+              "kind": "schematic"
+            },
+            "lampXs": {
+              "kind": "list",
+              "of": {
+                "kind": "number"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "prev-initial",
+      "type": "preview",
+      "position": {
+        "x": 380,
+        "y": -90
+      },
+      "data": {
+        "label": "Initial Circuit (3D)",
+        "dataType": "schematic"
+      }
+    },
+    {
+      "id": "simulate",
+      "type": "code",
+      "position": {
+        "x": 820,
+        "y": 160
+      },
+      "data": {
+        "label": "Simulate & Plot Waveforms",
+        "code": "type Inputs = {\n  initialBuild: Build;\n  lampXs: number[];\n  sim_ticks: number;\n  pulse_mode: 'step' | 'pulse';\n};\ntype TickRow = { tick: number; active_lamps: number; pattern: string; changes: number };\ntype Outputs = {\n  schematic: Build;\n  waveform: Image;\n  timeline: TickRow[];\n  analysis: {};\n};\n\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.55, 'Stepping Rust redstone simulation');\n  const sim = Sim.from(inputs.initialBuild, 'placement');\n  sim.recordTimeline();\n  const totalTicks = Math.max(8, Math.round(inputs.sim_ticks));\n  const channels = inputs.lampXs.length + 1; // CH0 = Lever, CH1..N = Lamps\n  const samples: number[][] = Array.from({ length: channels }, () => []);\n  const timeline: TickRow[] = [];\n\n  sim.use(0, 1, 1); // Flip lever ON at tick 0\n  for (let t = 0; t < totalTicks; t++) {\n    if (inputs.pulse_mode === 'pulse' && t === 6) {\n      sim.use(0, 1, 1); // Flip lever back OFF to create a pulse\n    }\n    const stepRes = sim.step(1);\n    const leverOn = sim.get(0, 1, 1).includes('powered=true') ? 1 : 0;\n    samples[0].push(leverOn);\n    let active = 0;\n    let pat = leverOn ? '1' : '0';\n    for (let c = 0; c < inputs.lampXs.length; c++) {\n      const lit = sim.get(inputs.lampXs[c], 1, 0).includes('lit=true') ? 1 : 0;\n      samples[c + 1].push(lit);\n      active += lit;\n      pat += lit ? '█' : '·';\n    }\n    timeline.push({ tick: t + 1, active_lamps: active, pattern: pat, changes: stepRes.changes });\n  }\n  sim.stopTimeline();\n\n  const finalBuild = sim.bake('Simulated Delay Line');\n\n  // Render crisp digital logic-analyzer waveform PNG\n  const padX = 14;\n  const padY = 12;\n  const tickW = 10;\n  const rowH = 22;\n  const w = padX * 2 + totalTicks * tickW;\n  const h = padY * 2 + channels * rowH;\n  const img = Image.create(w, h);\n  img.fill(16, 18, 22, 255);\n\n  // Vertical tick gridlines every 4 ticks\n  for (let t = 0; t <= totalTicks; t += 4) {\n    const gx = padX + t * tickW;\n    for (let y = padY; y < h - padY; y++) img.setPixel(gx, y, 38, 42, 50, 255);\n  }\n\n  for (let ch = 0; ch < channels; ch++) {\n    const yHigh = padY + ch * rowH + 4;\n    const yLow = padY + ch * rowH + rowH - 5;\n    const col: [number, number, number] = ch === 0 ? [251, 191, 36] : [52, 211, 153];\n    const fillCol: [number, number, number] = ch === 0 ? [92, 68, 22] : [20, 74, 58];\n    for (let t = 0; t < totalTicks; t++) {\n      const v = samples[ch][t];\n      const prev = t > 0 ? samples[ch][t - 1] : v;\n      const x0 = padX + t * tickW;\n      const y = v ? yHigh : yLow;\n      if (v) {\n        for (let fy = yHigh + 2; fy <= yLow; fy++) {\n          for (let fx = x0; fx < x0 + tickW; fx++) img.setPixel(fx, fy, fillCol[0], fillCol[1], fillCol[2], 255);\n        }\n      }\n      for (let fx = x0; fx < x0 + tickW; fx++) {\n        img.setPixel(fx, y, col[0], col[1], col[2], 255);\n        img.setPixel(fx, y + 1, col[0], col[1], col[2], 255);\n      }\n      if (v !== prev) {\n        for (let fy = yHigh; fy <= yLow + 1; fy++) {\n          img.setPixel(x0, fy, col[0], col[1], col[2], 255);\n        }\n      }\n    }\n  }\n\n  const firstRise = samples.slice(1).map((ch) => ch.indexOf(1) + 1);\n  const analysis = {\n    ticks_simulated: sim.tickCount(),\n    stages: inputs.lampXs.length,\n    pulse_mode: inputs.pulse_mode,\n    first_rise_tick_per_lamp: firstRise,\n    machineGraph: sim.machineGraph(),\n  };\n  return { schematic: finalBuild, waveform: img, timeline, analysis };\n}",
+        "contract": {
+          "inputs": {
+            "initialBuild": {
+              "kind": "schematic"
+            },
+            "lampXs": {
+              "kind": "list",
+              "of": {
+                "kind": "number"
+              }
+            },
+            "sim_ticks": {
+              "kind": "number"
+            },
+            "pulse_mode": {
+              "kind": "enum",
+              "options": [
+                "step",
+                "pulse"
+              ]
+            }
+          },
+          "outputs": {
+            "schematic": {
+              "kind": "schematic"
+            },
+            "waveform": {
+              "kind": "image"
+            },
+            "timeline": {
+              "kind": "list",
+              "of": {
+                "kind": "object",
+                "fields": {
+                  "tick": {
+                    "kind": "number"
+                  },
+                  "active_lamps": {
+                    "kind": "number"
+                  },
+                  "pattern": {
+                    "kind": "string"
+                  },
+                  "changes": {
+                    "kind": "number"
+                  }
+                }
+              }
+            },
+            "analysis": {
+              "kind": "object",
+              "fields": {}
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "prev-waveform",
+      "type": "preview",
+      "position": {
+        "x": 820,
+        "y": -90
+      },
+      "data": {
+        "label": "Logic Analyzer Waveform",
+        "dataType": "image"
+      }
+    },
+    {
+      "id": "out-schematic",
+      "type": "output",
+      "position": {
+        "x": 1240,
+        "y": 0
+      },
+      "data": {
+        "label": "schematic",
+        "dataType": "schematic"
+      }
+    },
+    {
+      "id": "out-waveform",
+      "type": "output",
+      "position": {
+        "x": 1240,
+        "y": 220
+      },
+      "data": {
+        "label": "waveform_png",
+        "dataType": "image"
+      }
+    },
+    {
+      "id": "out-timeline",
+      "type": "output",
+      "position": {
+        "x": 1240,
+        "y": 440
+      },
+      "data": {
+        "label": "tick_timeline",
+        "dataType": "array"
+      }
+    },
+    {
+      "id": "out-analysis",
+      "type": "output",
+      "position": {
+        "x": 1240,
+        "y": 620
+      },
+      "data": {
+        "label": "analysis",
+        "dataType": "object"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "source": "stages",
+      "sourceHandle": "output",
+      "target": "build_circuit",
+      "targetHandle": "stages"
+    },
+    {
+      "id": "e2",
+      "source": "delay",
+      "sourceHandle": "output",
+      "target": "build_circuit",
+      "targetHandle": "delay"
+    },
+    {
+      "id": "e3",
+      "source": "base_block",
+      "sourceHandle": "output",
+      "target": "build_circuit",
+      "targetHandle": "base_block"
+    },
+    {
+      "id": "e4",
+      "source": "build_circuit",
+      "sourceHandle": "initialBuild",
+      "target": "prev-initial",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e5",
+      "source": "build_circuit",
+      "sourceHandle": "initialBuild",
+      "target": "simulate",
+      "targetHandle": "initialBuild"
+    },
+    {
+      "id": "e6",
+      "source": "build_circuit",
+      "sourceHandle": "lampXs",
+      "target": "simulate",
+      "targetHandle": "lampXs"
+    },
+    {
+      "id": "e7",
+      "source": "sim_ticks",
+      "sourceHandle": "output",
+      "target": "simulate",
+      "targetHandle": "sim_ticks"
+    },
+    {
+      "id": "e8",
+      "source": "pulse_mode",
+      "sourceHandle": "output",
+      "target": "simulate",
+      "targetHandle": "pulse_mode"
+    },
+    {
+      "id": "e9",
+      "source": "simulate",
+      "sourceHandle": "waveform",
+      "target": "prev-waveform",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e10",
+      "source": "simulate",
+      "sourceHandle": "schematic",
+      "target": "out-schematic",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e11",
+      "source": "simulate",
+      "sourceHandle": "waveform",
+      "target": "out-waveform",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e12",
+      "source": "simulate",
+      "sourceHandle": "timeline",
+      "target": "out-timeline",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e13",
+      "source": "simulate",
+      "sourceHandle": "analysis",
+      "target": "out-analysis",
+      "targetHandle": "input"
+    }
+  ],
+  "interface": {
+    "version": 1,
+    "inputs": [
+      {
+        "section": {
+          "id": "sec-circuit",
+          "label": "Circuit Design",
+          "items": [
+            {
+              "field": "stages"
+            },
+            {
+              "field": "delay"
+            },
+            {
+              "field": "base_block"
+            }
+          ]
+        }
+      },
+      {
+        "section": {
+          "id": "sec-sim",
+          "label": "Signal & Window",
+          "items": [
+            {
+              "field": "pulse_mode"
+            },
+            {
+              "field": "sim_ticks"
+            }
+          ]
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "field": "out-schematic"
+      },
+      {
+        "field": "out-waveform"
+      },
+      {
+        "field": "out-timeline"
+      },
+      {
+        "field": "out-analysis"
+      }
+    ]
+  }
+}

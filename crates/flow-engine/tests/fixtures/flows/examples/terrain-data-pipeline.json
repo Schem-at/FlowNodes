@@ -1,0 +1,788 @@
+{
+  "id": "terrain-data-pipeline",
+  "name": "Terrain Lab (Heightmaps & Erosion)",
+  "version": "1.0.0",
+  "metadata": {
+    "description": "Multi-stage terrain generator with live intermediate heightmap (NGRD), topographic contour map, biome map, elevation histogram, 3D schematic, table, and CSV export.",
+    "tags": [
+      "terrain",
+      "dataviz",
+      "heightmap",
+      "showcase"
+    ],
+    "tool": {
+      "schemaVersion": 1,
+      "slug": "terrain-data-pipeline",
+      "timeout": 60,
+      "runtime": "any",
+      "output": "generic"
+    }
+  },
+  "format": 3,
+  "nodes": [
+    {
+      "id": "size",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "data": {
+        "field": {
+          "name": "size",
+          "label": "Map size",
+          "description": "Width and depth of the heightmap and 3D build in blocks.",
+          "type": {
+            "kind": "number",
+            "min": 24,
+            "max": 256,
+            "step": 8,
+            "integer": true,
+            "widget": "slider",
+            "default": 48
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "seed",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 120
+      },
+      "data": {
+        "field": {
+          "name": "seed",
+          "label": "Noise seed",
+          "description": "Seed for elevation and moisture noise fields.",
+          "type": {
+            "kind": "number",
+            "min": 1,
+            "max": 9999,
+            "step": 1,
+            "integer": true,
+            "default": 137
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "style",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 240
+      },
+      "data": {
+        "field": {
+          "name": "style",
+          "label": "Landform style",
+          "description": "Applies radial shaping and terracing to the raw noise.",
+          "type": {
+            "kind": "enum",
+            "options": [
+              "alpine",
+              "archipelago",
+              "canyon",
+              "volcano"
+            ],
+            "labels": {
+              "alpine": "Alpine peaks",
+              "archipelago": "Island archipelago",
+              "canyon": "Terraced canyon",
+              "volcano": "Caldera volcano"
+            },
+            "default": "alpine"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "erosion",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 360
+      },
+      "data": {
+        "field": {
+          "name": "erosion",
+          "label": "Erosion passes",
+          "description": "Rust thermal erosion iterations applied to soften cliffs.",
+          "type": {
+            "kind": "number",
+            "min": 0,
+            "max": 24,
+            "step": 1,
+            "integer": true,
+            "widget": "slider",
+            "default": 12
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "sea_level",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 480
+      },
+      "data": {
+        "field": {
+          "name": "sea_level",
+          "label": "Sea level",
+          "description": "Normalized water line (0.1 to 0.6).",
+          "type": {
+            "kind": "number",
+            "min": 0.1,
+            "max": 0.6,
+            "step": 0.05,
+            "widget": "slider",
+            "default": 0.25
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "snow_line",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 600
+      },
+      "data": {
+        "field": {
+          "name": "snow_line",
+          "label": "Snow line",
+          "description": "Normalized elevation where snow caps begin.",
+          "type": {
+            "kind": "number",
+            "min": 0.5,
+            "max": 0.95,
+            "step": 0.05,
+            "widget": "slider",
+            "default": 0.78
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "carve_river",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 720
+      },
+      "data": {
+        "field": {
+          "name": "carve_river",
+          "label": "Carve meandering river",
+          "description": "Cuts a sinusoidal river channel across the terrain.",
+          "type": {
+            "kind": "boolean",
+            "default": true
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "river_depth",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 840
+      },
+      "data": {
+        "field": {
+          "name": "river_depth",
+          "label": "River depth",
+          "description": "Depth factor carved along the river valley.",
+          "type": {
+            "kind": "number",
+            "min": 0.05,
+            "max": 0.4,
+            "step": 0.05,
+            "widget": "slider",
+            "default": 0.2
+          },
+          "when": {
+            "field": "carve_river",
+            "is": true
+          }
+        }
+      }
+    },
+    {
+      "id": "surface_block",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 960
+      },
+      "data": {
+        "field": {
+          "name": "surface_block",
+          "label": "Surface block",
+          "description": "Primary biome ground cover block.",
+          "type": {
+            "kind": "block",
+            "default": "minecraft:grass_block"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "rock_block",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 1080
+      },
+      "data": {
+        "field": {
+          "name": "rock_block",
+          "label": "Mountain rock",
+          "description": "Block used on steep slopes and rocky ridges.",
+          "type": {
+            "kind": "block",
+            "default": "minecraft:stone"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "sculpt",
+      "type": "code",
+      "position": {
+        "x": 380,
+        "y": 240
+      },
+      "data": {
+        "label": "Sculpt & Erode Terrain",
+        "code": "type Inputs = {\n  size: number;\n  seed: number;\n  style: 'alpine' | 'archipelago' | 'canyon' | 'volcano';\n  erosion: number;\n  carve_river: boolean;\n  river_depth: number;\n};\ntype Outputs = {\n  rawElev: RustGrid;\n  erodedElev: RustGrid;\n  moisture: RustGrid;\n  contours: Image;\n};\n\nfunction generate(inputs: Inputs): Outputs {\n  const size = Math.max(16, Math.round(inputs.size));\n  progress(0.15, 'Sampling Perlin elevation & moisture');\n  const base = Grid.fromField(Field.perlin2(0.055, inputs.seed, 4), size, size).normalize();\n  const moisture = Grid.fromField(Field.perlin2(0.045, inputs.seed + 79, 3), size, size).normalize();\n\n  const shaped = Grid.create(size, size, 0);\n  const half = (size - 1) / 2;\n  for (let z = 0; z < size; z++) {\n    for (let x = 0; x < size; x++) {\n      const nx = (x - half) / half;\n      const nz = (z - half) / half;\n      const r = Math.hypot(nx, nz);\n      let h = base.get(x, z);\n      if (inputs.style === 'archipelago') {\n        h = Math.max(0, h * (1.15 - r * 0.85));\n      } else if (inputs.style === 'volcano') {\n        const cone = Math.max(0, 1.0 - r * 0.95);\n        const crater = r < 0.28 ? (0.28 - r) * 2.1 : 0;\n        h = Math.max(0, Math.min(1, cone * 0.85 + h * 0.25 - crater));\n      } else if (inputs.style === 'canyon') {\n        const ridge = Math.abs(Math.sin(nx * 2.1 + h * 1.4));\n        h = Math.max(0, Math.min(1, 0.25 + ridge * 0.65 + h * 0.2));\n      } else {\n        h = Math.max(0, Math.min(1, h * 0.78 + Math.max(0, 1 - r * 0.65) * 0.32));\n      }\n      if (inputs.carve_river) {\n        const riverZ = half + Math.sin(x * 0.14 + inputs.seed) * (size * 0.22);\n        const dist = Math.abs(z - riverZ);\n        if (dist < 4.5) {\n          const k = 1 - dist / 4.5;\n          h = Math.max(0, h - k * k * inputs.river_depth);\n        }\n      }\n      shaped.set(x, z, h);\n    }\n  }\n\n  let erodedElev = shaped.erode(Math.round(inputs.erosion), 0.03, 0.25);\n  if (inputs.style === 'canyon') erodedElev = erodedElev.terrace(7);\n  erodedElev = erodedElev.normalize();\n\n  // Render shaded topographic contour map\n  const palette = [[24, 58, 96], [42, 118, 142], [198, 185, 132], [74, 146, 78], [134, 126, 118], [244, 248, 252]];\n  const img = Image.create(size, size);\n  for (let z = 0; z < size; z++) {\n    for (let x = 0; x < size; x++) {\n      const h = erodedElev.get(x, z);\n      const hRight = erodedElev.get(Math.min(size - 1, x + 1), z);\n      const hDown = erodedElev.get(x, Math.min(size - 1, z + 1));\n      const hx = hRight - erodedElev.get(Math.max(0, x - 1), z);\n      const hz = hDown - erodedElev.get(x, Math.max(0, z - 1));\n      const shade = Math.max(0.45, Math.min(1.25, 0.92 - hx * 2.4 - hz * 1.8));\n      const isContour = Math.floor(h * 14) !== Math.floor(hRight * 14) || Math.floor(h * 14) !== Math.floor(hDown * 14);\n      const [cr, cg, cb] = Image.ramp(palette, h);\n      const mult = isContour ? 0.45 : shade;\n      img.setPixel(x, z, Math.min(255, Math.round(cr * mult)), Math.min(255, Math.round(cg * mult)), Math.min(255, Math.round(cb * mult)));\n    }\n  }\n\n  return { rawElev: base, erodedElev, moisture, contours: img };\n}",
+        "contract": {
+          "inputs": {
+            "size": {
+              "kind": "number"
+            },
+            "seed": {
+              "kind": "number"
+            },
+            "style": {
+              "kind": "enum",
+              "options": [
+                "alpine",
+                "archipelago",
+                "canyon",
+                "volcano"
+              ]
+            },
+            "erosion": {
+              "kind": "number"
+            },
+            "carve_river": {
+              "kind": "boolean"
+            },
+            "river_depth": {
+              "kind": "number"
+            }
+          },
+          "outputs": {
+            "rawElev": {
+              "kind": "native",
+              "className": "Grid2D"
+            },
+            "erodedElev": {
+              "kind": "native",
+              "className": "Grid2D"
+            },
+            "moisture": {
+              "kind": "native",
+              "className": "Grid2D"
+            },
+            "contours": {
+              "kind": "image"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "prev-raw-grid",
+      "type": "preview",
+      "position": {
+        "x": 380,
+        "y": -40
+      },
+      "data": {
+        "label": "Raw Noise (NGRD)",
+        "dataType": "grid"
+      }
+    },
+    {
+      "id": "prev-contours",
+      "type": "preview",
+      "position": {
+        "x": 380,
+        "y": 540
+      },
+      "data": {
+        "label": "Topographic Contours",
+        "dataType": "image"
+      }
+    },
+    {
+      "id": "analyze",
+      "type": "code",
+      "position": {
+        "x": 800,
+        "y": 240
+      },
+      "data": {
+        "label": "Biome & Histogram Viz",
+        "code": "type Inputs = { elev: RustGrid; moisture: RustGrid; sea_level: number; snow_line: number };\ntype BiomeRow = { biome: string; cells: number; share_pct: number; avg_elev: number };\ntype Outputs = { biomeMap: Image; histogram: Image; stats: BiomeRow[] };\n\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.5, 'Classifying biomes & plotting histogram');\n  const w = inputs.elev.width;\n  const h = inputs.elev.height;\n  const biomeMap = Image.create(w, h);\n  const bins = new Array(20).fill(0);\n  const acc: Record<string, { cells: number; sumElev: number }> = {\n    Water: { cells: 0, sumElev: 0 },\n    Beach: { cells: 0, sumElev: 0 },\n    Lush: { cells: 0, sumElev: 0 },\n    Meadow: { cells: 0, sumElev: 0 },\n    Alpine: { cells: 0, sumElev: 0 },\n    Snow: { cells: 0, sumElev: 0 },\n  };\n\n  const colors: Record<string, [number, number, number]> = {\n    Water: [32, 92, 168],\n    Beach: [224, 206, 148],\n    Lush: [46, 138, 72],\n    Meadow: [106, 174, 78],\n    Alpine: [132, 126, 122],\n    Snow: [240, 245, 252],\n  };\n\n  for (let z = 0; z < h; z++) {\n    for (let x = 0; x < w; x++) {\n      const e = inputs.elev.get(x, z);\n      const m = inputs.moisture.get(x, z);\n      const bin = Math.max(0, Math.min(19, Math.floor(e * 20)));\n      bins[bin]++;\n      let b = 'Meadow';\n      if (e < inputs.sea_level) b = 'Water';\n      else if (e < inputs.sea_level + 0.07) b = 'Beach';\n      else if (e >= inputs.snow_line) b = 'Snow';\n      else if (e >= inputs.snow_line - 0.14) b = 'Alpine';\n      else if (m > 0.55) b = 'Lush';\n      acc[b].cells++;\n      acc[b].sumElev += e;\n      const c = colors[b];\n      biomeMap.setPixel(x, z, c[0], c[1], c[2]);\n    }\n  }\n\n  // Render crisp 240x120 elevation distribution histogram\n  const hw = 240;\n  const hh = 120;\n  const hist = Image.create(hw, hh);\n  hist.fill(20, 22, 26, 255);\n  const maxBin = Math.max(1, ...bins);\n  for (let gy = 20; gy < hh - 16; gy += 24) {\n    hist.fillRect(10, gy, hw - 20, 1, 42, 46, 54);\n  }\n  const barW = 9;\n  for (let i = 0; i < 20; i++) {\n    const t = i / 19;\n    const barH = Math.round((bins[i] / maxBin) * (hh - 28));\n    const col = t < inputs.sea_level ? [56, 139, 253] : t >= inputs.snow_line ? [232, 240, 250] : [82, 186, 114];\n    hist.fillRect(14 + i * 11, hh - 14 - barH, barW, barH, col[0], col[1], col[2]);\n  }\n\n  const total = w * h;\n  const stats: BiomeRow[] = Object.entries(acc)\n    .filter(([, v]) => v.cells > 0)\n    .map(([biome, v]) => ({\n      biome,\n      cells: v.cells,\n      share_pct: Math.round((v.cells / total) * 1000) / 10,\n      avg_elev: Math.round((v.sumElev / v.cells) * 100) / 100,\n    }));\n\n  return { biomeMap, histogram: hist, stats };\n}",
+        "contract": {
+          "inputs": {
+            "elev": {
+              "kind": "native",
+              "className": "Grid2D"
+            },
+            "moisture": {
+              "kind": "native",
+              "className": "Grid2D"
+            },
+            "sea_level": {
+              "kind": "number"
+            },
+            "snow_line": {
+              "kind": "number"
+            }
+          },
+          "outputs": {
+            "biomeMap": {
+              "kind": "image"
+            },
+            "histogram": {
+              "kind": "image"
+            },
+            "stats": {
+              "kind": "list",
+              "of": {
+                "kind": "object",
+                "fields": {
+                  "biome": {
+                    "kind": "string"
+                  },
+                  "cells": {
+                    "kind": "number"
+                  },
+                  "share_pct": {
+                    "kind": "number"
+                  },
+                  "avg_elev": {
+                    "kind": "number"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "prev-histogram",
+      "type": "preview",
+      "position": {
+        "x": 800,
+        "y": -40
+      },
+      "data": {
+        "label": "Elevation Histogram",
+        "dataType": "image"
+      }
+    },
+    {
+      "id": "prev-biomes",
+      "type": "preview",
+      "position": {
+        "x": 800,
+        "y": 540
+      },
+      "data": {
+        "label": "Biome Map",
+        "dataType": "image"
+      }
+    },
+    {
+      "id": "voxelize",
+      "type": "code",
+      "position": {
+        "x": 1220,
+        "y": 240
+      },
+      "data": {
+        "label": "Build 3D Terrain",
+        "code": "type BiomeRow = { biome: string; cells: number; share_pct: number; avg_elev: number };\ntype Inputs = {\n  elev: RustGrid;\n  moisture: RustGrid;\n  sea_level: number;\n  snow_line: number;\n  surface_block: string;\n  rock_block: string;\n  stats: BiomeRow[];\n};\ntype Outputs = { schematic: Build; csv: string };\n\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.8, 'Materializing 3D terrain');\n  const amplitude = 22;\n  const waterY = Math.round(inputs.sea_level * amplitude);\n  const schematic = inputs.elev.toBiomes(inputs.moisture, {\n    amplitude,\n    waterY,\n    biomes: [\n      { max_elev: inputs.sea_level + 0.06, surface: 'minecraft:sand', subsurface: 'minecraft:sandstone', deep: inputs.rock_block },\n      { min_elev: inputs.snow_line, surface: 'minecraft:snow_block', subsurface: inputs.rock_block, deep: 'minecraft:deepslate' },\n      { min_elev: inputs.snow_line - 0.14, surface: inputs.rock_block, subsurface: inputs.rock_block, deep: 'minecraft:deepslate' },\n      { min_moist: 0.56, surface: 'minecraft:moss_block', subsurface: 'minecraft:dirt', deep: inputs.rock_block },\n      { surface: inputs.surface_block, subsurface: 'minecraft:dirt', deep: inputs.rock_block },\n    ],\n  });\n  return { schematic, csv: Table.toCsv(inputs.stats) };\n}",
+        "contract": {
+          "inputs": {
+            "elev": {
+              "kind": "native",
+              "className": "Grid2D"
+            },
+            "moisture": {
+              "kind": "native",
+              "className": "Grid2D"
+            },
+            "sea_level": {
+              "kind": "number"
+            },
+            "snow_line": {
+              "kind": "number"
+            },
+            "surface_block": {
+              "kind": "string"
+            },
+            "rock_block": {
+              "kind": "string"
+            },
+            "stats": {
+              "kind": "list",
+              "of": {
+                "kind": "object",
+                "fields": {
+                  "biome": {
+                    "kind": "string"
+                  },
+                  "cells": {
+                    "kind": "number"
+                  },
+                  "share_pct": {
+                    "kind": "number"
+                  },
+                  "avg_elev": {
+                    "kind": "number"
+                  }
+                }
+              }
+            }
+          },
+          "outputs": {
+            "schematic": {
+              "kind": "schematic"
+            },
+            "csv": {
+              "kind": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "out-schematic",
+      "type": "output",
+      "position": {
+        "x": 1640,
+        "y": 40
+      },
+      "data": {
+        "label": "schematic",
+        "dataType": "schematic"
+      }
+    },
+    {
+      "id": "out-heightmap",
+      "type": "output",
+      "position": {
+        "x": 1640,
+        "y": 260
+      },
+      "data": {
+        "label": "heightmap",
+        "dataType": "grid"
+      }
+    },
+    {
+      "id": "out-stats",
+      "type": "output",
+      "position": {
+        "x": 1640,
+        "y": 480
+      },
+      "data": {
+        "label": "biome_stats",
+        "dataType": "array"
+      }
+    },
+    {
+      "id": "exp-csv",
+      "type": "export",
+      "position": {
+        "x": 1640,
+        "y": 640
+      },
+      "data": {
+        "label": "biome_table.csv",
+        "format": "csv",
+        "filename": "terrain_biomes"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "source": "size",
+      "sourceHandle": "output",
+      "target": "sculpt",
+      "targetHandle": "size"
+    },
+    {
+      "id": "e2",
+      "source": "seed",
+      "sourceHandle": "output",
+      "target": "sculpt",
+      "targetHandle": "seed"
+    },
+    {
+      "id": "e3",
+      "source": "style",
+      "sourceHandle": "output",
+      "target": "sculpt",
+      "targetHandle": "style"
+    },
+    {
+      "id": "e4",
+      "source": "erosion",
+      "sourceHandle": "output",
+      "target": "sculpt",
+      "targetHandle": "erosion"
+    },
+    {
+      "id": "e5",
+      "source": "carve_river",
+      "sourceHandle": "output",
+      "target": "sculpt",
+      "targetHandle": "carve_river"
+    },
+    {
+      "id": "e6",
+      "source": "river_depth",
+      "sourceHandle": "output",
+      "target": "sculpt",
+      "targetHandle": "river_depth"
+    },
+    {
+      "id": "e7",
+      "source": "sculpt",
+      "sourceHandle": "rawElev",
+      "target": "prev-raw-grid",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e8",
+      "source": "sculpt",
+      "sourceHandle": "contours",
+      "target": "prev-contours",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e9",
+      "source": "sculpt",
+      "sourceHandle": "erodedElev",
+      "target": "analyze",
+      "targetHandle": "elev"
+    },
+    {
+      "id": "e10",
+      "source": "sculpt",
+      "sourceHandle": "moisture",
+      "target": "analyze",
+      "targetHandle": "moisture"
+    },
+    {
+      "id": "e11",
+      "source": "sea_level",
+      "sourceHandle": "output",
+      "target": "analyze",
+      "targetHandle": "sea_level"
+    },
+    {
+      "id": "e12",
+      "source": "snow_line",
+      "sourceHandle": "output",
+      "target": "analyze",
+      "targetHandle": "snow_line"
+    },
+    {
+      "id": "e13",
+      "source": "analyze",
+      "sourceHandle": "histogram",
+      "target": "prev-histogram",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e14",
+      "source": "analyze",
+      "sourceHandle": "biomeMap",
+      "target": "prev-biomes",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e15",
+      "source": "sculpt",
+      "sourceHandle": "erodedElev",
+      "target": "voxelize",
+      "targetHandle": "elev"
+    },
+    {
+      "id": "e16",
+      "source": "sculpt",
+      "sourceHandle": "moisture",
+      "target": "voxelize",
+      "targetHandle": "moisture"
+    },
+    {
+      "id": "e17",
+      "source": "sea_level",
+      "sourceHandle": "output",
+      "target": "voxelize",
+      "targetHandle": "sea_level"
+    },
+    {
+      "id": "e18",
+      "source": "snow_line",
+      "sourceHandle": "output",
+      "target": "voxelize",
+      "targetHandle": "snow_line"
+    },
+    {
+      "id": "e19",
+      "source": "surface_block",
+      "sourceHandle": "output",
+      "target": "voxelize",
+      "targetHandle": "surface_block"
+    },
+    {
+      "id": "e20",
+      "source": "rock_block",
+      "sourceHandle": "output",
+      "target": "voxelize",
+      "targetHandle": "rock_block"
+    },
+    {
+      "id": "e21",
+      "source": "analyze",
+      "sourceHandle": "stats",
+      "target": "voxelize",
+      "targetHandle": "stats"
+    },
+    {
+      "id": "e22",
+      "source": "voxelize",
+      "sourceHandle": "schematic",
+      "target": "out-schematic",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e23",
+      "source": "sculpt",
+      "sourceHandle": "erodedElev",
+      "target": "out-heightmap",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e24",
+      "source": "analyze",
+      "sourceHandle": "stats",
+      "target": "out-stats",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e25",
+      "source": "voxelize",
+      "sourceHandle": "csv",
+      "target": "exp-csv",
+      "targetHandle": "input"
+    }
+  ],
+  "interface": {
+    "version": 1,
+    "inputs": [
+      {
+        "section": {
+          "id": "sec-landform",
+          "label": "Landform",
+          "items": [
+            {
+              "field": "size"
+            },
+            {
+              "field": "seed"
+            },
+            {
+              "field": "style"
+            },
+            {
+              "field": "erosion"
+            }
+          ]
+        }
+      },
+      {
+        "section": {
+          "id": "sec-hydro",
+          "label": "Hydrology & Thresholds",
+          "items": [
+            {
+              "field": "sea_level"
+            },
+            {
+              "field": "snow_line"
+            },
+            {
+              "field": "carve_river"
+            },
+            {
+              "field": "river_depth"
+            }
+          ]
+        }
+      },
+      {
+        "section": {
+          "id": "sec-blocks",
+          "label": "Materials",
+          "items": [
+            {
+              "field": "surface_block"
+            },
+            {
+              "field": "rock_block"
+            }
+          ]
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "field": "out-schematic"
+      },
+      {
+        "field": "out-heightmap"
+      },
+      {
+        "field": "out-stats"
+      }
+    ]
+  }
+}

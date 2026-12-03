@@ -1,0 +1,509 @@
+{
+  "id": "voxel-dataviz-charts",
+  "name": "3D Data Charts & Mcfunction",
+  "version": "1.0.0",
+  "metadata": {
+    "description": "Turn CSV text into a parsed data table preview, a 2D PNG bar chart, a 3D Minecraft voxel chart schematic, a .mcfunction command script, and a Markdown report.",
+    "tags": [
+      "dataviz",
+      "mcfunction",
+      "charts",
+      "showcase"
+    ],
+    "tool": {
+      "schemaVersion": 1,
+      "slug": "voxel-dataviz-charts",
+      "timeout": 60,
+      "runtime": "any",
+      "output": "generic"
+    }
+  },
+  "format": 3,
+  "nodes": [
+    {
+      "id": "title",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "data": {
+        "field": {
+          "name": "title",
+          "label": "Chart title",
+          "description": "Heading included in the report and mcfunction comments.",
+          "type": {
+            "kind": "string",
+            "default": "Weekly Player Activity"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "dataset",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 120
+      },
+      "data": {
+        "field": {
+          "name": "dataset",
+          "label": "Dataset (CSV rows)",
+          "description": "One label,value pair per line.",
+          "type": {
+            "kind": "string",
+            "multiline": true,
+            "default": "Mon,42\nTue,68\nWed,55\nThu,91\nFri,124\nSat,160\nSun,138"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "chart_type",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 240
+      },
+      "data": {
+        "field": {
+          "name": "chart_type",
+          "label": "3D layout",
+          "description": "How series columns are arranged in 3D space.",
+          "type": {
+            "kind": "enum",
+            "options": [
+              "bars_3d",
+              "radial_towers",
+              "stepped_ribbon"
+            ],
+            "labels": {
+              "bars_3d": "Classic 3D Bar Chart",
+              "radial_towers": "Radial Ring Towers",
+              "stepped_ribbon": "Stepped Area Ribbon"
+            },
+            "default": "bars_3d"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "max_height",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 360
+      },
+      "data": {
+        "field": {
+          "name": "max_height",
+          "label": "Peak bar height",
+          "description": "Height of the largest value in blocks.",
+          "type": {
+            "kind": "number",
+            "min": 6,
+            "max": 32,
+            "step": 1,
+            "integer": true,
+            "widget": "slider",
+            "default": 18
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "base_block",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 480
+      },
+      "data": {
+        "field": {
+          "name": "base_block",
+          "label": "Plinth block",
+          "description": "Material for the chart floor and axes.",
+          "type": {
+            "kind": "block",
+            "default": "minecraft:polished_deepslate"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "accent_block",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 600
+      },
+      "data": {
+        "field": {
+          "name": "accent_block",
+          "label": "Peak cap block",
+          "description": "Highlight block placed on top of the tallest column.",
+          "type": {
+            "kind": "block",
+            "default": "minecraft:gold_block"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "parse",
+      "type": "code",
+      "position": {
+        "x": 380,
+        "y": 180
+      },
+      "data": {
+        "label": "Parse CSV & Render 2D Chart",
+        "code": "type Inputs = { dataset: string; max_height: number };\ntype Row = { series: string; value: number; share_pct: number; height_blocks: number };\ntype Outputs = { rows: Row[]; chart2d: Image };\n\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.25, 'Parsing dataset & drawing 2D chart');\n  const parsed: Array<{ series: string; value: number }> = [];\n  for (const rawLine of String(inputs.dataset || '').split(/\\r?\\n/)) {\n    const line = rawLine.trim();\n    if (!line || line.startsWith('#')) continue;\n    const [series, rawVal] = line.split(',').map((s) => s.trim());\n    const value = Number(rawVal);\n    if (series && Number.isFinite(value)) parsed.push({ series, value: Math.max(0, value) });\n  }\n  if (!parsed.length) throw new Error('Enter at least one label,value row.');\n\n  const maxVal = Math.max(1, ...parsed.map((p) => p.value));\n  const sumVal = Math.max(1, parsed.reduce((a, p) => a + p.value, 0));\n  const rows: Row[] = parsed.map((p) => ({\n    series: p.series,\n    value: p.value,\n    share_pct: Math.round((p.value / sumVal) * 1000) / 10,\n    height_blocks: Math.max(1, Math.round((p.value / maxVal) * inputs.max_height)),\n  }));\n\n  // Draw crisp 320x160 2D bar chart PNG\n  const w = 320;\n  const h = 160;\n  const img = Image.create(w, h);\n  img.fill(18, 20, 24, 255);\n  // Horizontal gridlines\n  for (let i = 1; i <= 4; i++) {\n    const gy = Math.round(16 + (i / 4) * (h - 32));\n    for (let x = 16; x < w - 16; x++) img.setPixel(x, gy, 44, 48, 56, 255);\n  }\n  const gap = 8;\n  const usableW = w - 32;\n  const barW = Math.max(6, Math.floor((usableW - gap * (rows.length - 1)) / rows.length));\n  const paletteStops: [number, number, number][] = [[56, 139, 253], [45, 212, 191], [251, 191, 36], [249, 115, 22]];\n  rows.forEach((row, idx) => {\n    const ratio = row.value / maxVal;\n    const bh = Math.max(3, Math.round(ratio * (h - 36)));\n    const x0 = 16 + idx * (barW + gap);\n    const isPeak = row.value === maxVal;\n    const rgb = isPeak ? [250, 204, 21] : Image.ramp(paletteStops, ratio);\n    for (let y = h - 16 - bh; y < h - 16; y++) {\n      const topGlow = y < h - 16 - bh + 3 ? 1.15 : 1.0;\n      for (let x = x0; x < Math.min(w - 16, x0 + barW); x++) {\n        img.setPixel(x, y, Math.min(255, Math.round(rgb[0] * topGlow)), Math.min(255, Math.round(rgb[1] * topGlow)), Math.min(255, Math.round(rgb[2] * topGlow)), 255);\n      }\n    }\n  });\n  return { rows, chart2d: img };\n}",
+        "contract": {
+          "inputs": {
+            "dataset": {
+              "kind": "string"
+            },
+            "max_height": {
+              "kind": "number"
+            }
+          },
+          "outputs": {
+            "rows": {
+              "kind": "list",
+              "of": {
+                "kind": "object",
+                "fields": {
+                  "series": {
+                    "kind": "string"
+                  },
+                  "value": {
+                    "kind": "number"
+                  },
+                  "share_pct": {
+                    "kind": "number"
+                  },
+                  "height_blocks": {
+                    "kind": "number"
+                  }
+                }
+              }
+            },
+            "chart2d": {
+              "kind": "image"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "prev-table",
+      "type": "preview",
+      "position": {
+        "x": 380,
+        "y": -60
+      },
+      "data": {
+        "label": "Parsed Table",
+        "dataType": "array"
+      }
+    },
+    {
+      "id": "prev-chart2d",
+      "type": "preview",
+      "position": {
+        "x": 380,
+        "y": 460
+      },
+      "data": {
+        "label": "2D Bar Chart (PNG)",
+        "dataType": "image"
+      }
+    },
+    {
+      "id": "build",
+      "type": "code",
+      "position": {
+        "x": 820,
+        "y": 180
+      },
+      "data": {
+        "label": "Build 3D Chart & Mcfunction",
+        "code": "type Row = { series: string; value: number; share_pct: number; height_blocks: number };\ntype Inputs = {\n  title: string;\n  rows: Row[];\n  chart_type: 'bars_3d' | 'radial_towers' | 'stepped_ribbon';\n  base_block: string;\n  accent_block: string;\n};\ntype Outputs = { schematic: Build; commands: string; report: string };\n\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.65, 'Building 3D voxel chart');\n  const ramp = ['minecraft:blue_concrete', 'minecraft:cyan_concrete', 'minecraft:lime_concrete', 'minecraft:yellow_concrete', 'minecraft:orange_concrete'];\n  const rows = inputs.rows;\n  const peak = Math.max(...rows.map((r) => r.value));\n  const b = Build.create(inputs.title || 'Data Chart');\n  const mc = Mcfunction.builder();\n  mc.comment(inputs.title || 'Data Chart');\n  mc.comment(`Series count: ${rows.length}`);\n\n  if (inputs.chart_type === 'radial_towers') {\n    const radius = Math.max(5, Math.ceil(rows.length * 1.1));\n    for (let dx = -radius - 2; dx <= radius + 2; dx++) {\n      for (let dz = -radius - 2; dz <= radius + 2; dz++) {\n        if (Math.hypot(dx, dz) <= radius + 2) b.set(dx, 0, dz, inputs.base_block);\n      }\n    }\n    rows.forEach((row, i) => {\n      const angle = (i / rows.length) * Math.PI * 2;\n      const cx = Math.round(Math.cos(angle) * radius);\n      const cz = Math.round(Math.sin(angle) * radius);\n      const col = ramp[Math.min(ramp.length - 1, Math.floor((row.value / Math.max(1, peak)) * ramp.length))];\n      b.box(cx - 1, 1, cz - 1, cx + 1, row.height_blocks, cz + 1, col);\n      if (row.value === peak) b.box(cx - 1, row.height_blocks + 1, cz - 1, cx + 1, row.height_blocks + 1, cz + 1, inputs.accent_block);\n      mc.fill([cx - 1, 1, cz - 1], [cx + 1, row.height_blocks, cz + 1], col);\n    });\n  } else if (inputs.chart_type === 'stepped_ribbon') {\n    const span = rows.length * 3 + 2;\n    b.box(0, 0, 0, span, 0, 7, inputs.base_block);\n    rows.forEach((row, i) => {\n      const x0 = 2 + i * 3;\n      const col = ramp[Math.min(ramp.length - 1, Math.floor((row.value / Math.max(1, peak)) * ramp.length))];\n      b.box(x0, 1, 2, x0 + 2, row.height_blocks, 5, col);\n      if (row.value === peak) b.box(x0, row.height_blocks + 1, 2, x0 + 2, row.height_blocks + 1, 5, inputs.accent_block);\n      mc.fill([x0, 1, 2], [x0 + 2, row.height_blocks, 5], col);\n    });\n  } else {\n    const span = rows.length * 4 + 2;\n    b.box(0, 0, 0, span, 0, 7, inputs.base_block);\n    b.box(0, 1, 0, span, Math.max(...rows.map((r) => r.height_blocks)) + 2, 0, 'minecraft:gray_stained_glass');\n    rows.forEach((row, i) => {\n      const x0 = 2 + i * 4;\n      const col = ramp[Math.min(ramp.length - 1, Math.floor((row.value / Math.max(1, peak)) * ramp.length))];\n      b.box(x0, 1, 2, x0 + 2, row.height_blocks, 4, col);\n      if (row.value === peak) b.box(x0, row.height_blocks + 1, 2, x0 + 2, row.height_blocks + 1, 4, inputs.accent_block);\n      mc.fill([x0, 1, 2], [x0 + 2, row.height_blocks, 4], col);\n    });\n  }\n\n  const top = rows.find((r) => r.value === peak)!;\n  const report = [\n    `# ${inputs.title}`,\n    '',\n    `- Series: **${rows.length}**`,\n    `- Peak: **${top.series}** (${top.value}, ${top.share_pct}% share)`,\n    `- Total blocks placed: **${b.blockCount()}**`,\n    '',\n    '| Series | Value | Share % | Height |',\n    '| --- | ---: | ---: | ---: |',\n    ...rows.map((r) => `| ${r.series} | ${r.value} | ${r.share_pct}% | ${r.height_blocks} |`),\n  ].join('\\n');\n\n  return { schematic: b, commands: mc.toString(), report };\n}",
+        "contract": {
+          "inputs": {
+            "title": {
+              "kind": "string"
+            },
+            "rows": {
+              "kind": "list",
+              "of": {
+                "kind": "object",
+                "fields": {
+                  "series": {
+                    "kind": "string"
+                  },
+                  "value": {
+                    "kind": "number"
+                  },
+                  "share_pct": {
+                    "kind": "number"
+                  },
+                  "height_blocks": {
+                    "kind": "number"
+                  }
+                }
+              }
+            },
+            "chart_type": {
+              "kind": "enum",
+              "options": [
+                "bars_3d",
+                "radial_towers",
+                "stepped_ribbon"
+              ]
+            },
+            "base_block": {
+              "kind": "string"
+            },
+            "accent_block": {
+              "kind": "string"
+            }
+          },
+          "outputs": {
+            "schematic": {
+              "kind": "schematic"
+            },
+            "commands": {
+              "kind": "string"
+            },
+            "report": {
+              "kind": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "out-schematic",
+      "type": "output",
+      "position": {
+        "x": 1240,
+        "y": 0
+      },
+      "data": {
+        "label": "schematic",
+        "dataType": "schematic"
+      }
+    },
+    {
+      "id": "out-chart",
+      "type": "output",
+      "position": {
+        "x": 1240,
+        "y": 220
+      },
+      "data": {
+        "label": "chart_png",
+        "dataType": "image"
+      }
+    },
+    {
+      "id": "out-table",
+      "type": "output",
+      "position": {
+        "x": 1240,
+        "y": 440
+      },
+      "data": {
+        "label": "summary_table",
+        "dataType": "array"
+      }
+    },
+    {
+      "id": "exp-mcfunction",
+      "type": "export",
+      "position": {
+        "x": 1240,
+        "y": 600
+      },
+      "data": {
+        "label": "chart.mcfunction",
+        "format": "mcfunction",
+        "filename": "voxel_chart"
+      }
+    },
+    {
+      "id": "out-report",
+      "type": "output",
+      "position": {
+        "x": 1240,
+        "y": 760
+      },
+      "data": {
+        "label": "report.md",
+        "dataType": "string"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "source": "dataset",
+      "sourceHandle": "output",
+      "target": "parse",
+      "targetHandle": "dataset"
+    },
+    {
+      "id": "e2",
+      "source": "max_height",
+      "sourceHandle": "output",
+      "target": "parse",
+      "targetHandle": "max_height"
+    },
+    {
+      "id": "e3",
+      "source": "parse",
+      "sourceHandle": "rows",
+      "target": "prev-table",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e4",
+      "source": "parse",
+      "sourceHandle": "chart2d",
+      "target": "prev-chart2d",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e5",
+      "source": "title",
+      "sourceHandle": "output",
+      "target": "build",
+      "targetHandle": "title"
+    },
+    {
+      "id": "e6",
+      "source": "parse",
+      "sourceHandle": "rows",
+      "target": "build",
+      "targetHandle": "rows"
+    },
+    {
+      "id": "e7",
+      "source": "chart_type",
+      "sourceHandle": "output",
+      "target": "build",
+      "targetHandle": "chart_type"
+    },
+    {
+      "id": "e8",
+      "source": "base_block",
+      "sourceHandle": "output",
+      "target": "build",
+      "targetHandle": "base_block"
+    },
+    {
+      "id": "e9",
+      "source": "accent_block",
+      "sourceHandle": "output",
+      "target": "build",
+      "targetHandle": "accent_block"
+    },
+    {
+      "id": "e10",
+      "source": "build",
+      "sourceHandle": "schematic",
+      "target": "out-schematic",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e11",
+      "source": "parse",
+      "sourceHandle": "chart2d",
+      "target": "out-chart",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e12",
+      "source": "parse",
+      "sourceHandle": "rows",
+      "target": "out-table",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e13",
+      "source": "build",
+      "sourceHandle": "commands",
+      "target": "exp-mcfunction",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e14",
+      "source": "build",
+      "sourceHandle": "report",
+      "target": "out-report",
+      "targetHandle": "input"
+    }
+  ],
+  "interface": {
+    "version": 1,
+    "inputs": [
+      {
+        "section": {
+          "id": "sec-data",
+          "label": "Data Source",
+          "items": [
+            {
+              "field": "title"
+            },
+            {
+              "field": "dataset"
+            }
+          ]
+        }
+      },
+      {
+        "section": {
+          "id": "sec-style",
+          "label": "3D Chart Styling",
+          "items": [
+            {
+              "field": "chart_type"
+            },
+            {
+              "field": "max_height"
+            },
+            {
+              "field": "base_block"
+            },
+            {
+              "field": "accent_block"
+            }
+          ]
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "field": "out-schematic"
+      },
+      {
+        "field": "out-chart"
+      },
+      {
+        "field": "out-table"
+      },
+      {
+        "field": "out-report"
+      }
+    ]
+  }
+}

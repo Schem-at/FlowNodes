@@ -71,4 +71,37 @@ impl GraphTheme {
             mono_font_family: None,
         }
     }
+
+    /// Clean neutral daylight studio theme matching OpenSchematic / Linear light surfaces.
+    pub fn light() -> Self {
+        Self {
+            canvas_bg: rgba(0xf4f4f6ff).into(),
+            grid_dot: rgba(0xdcdcdeff).into(),
+            grid_dot_major: rgba(0xc4c4caff).into(),
+            node_bg: rgba(0xffffffff).into(),
+            node_header_bg: rgba(0xf7f7f9ff).into(),
+            node_border: rgba(0xdedee4ff).into(),
+            node_selected_border: rgba(0x18181bff).into(),
+            node_text: rgba(0x18181bff).into(),
+            node_muted_text: rgba(0x6b6b76ff).into(),
+            wire_default: rgba(0x8e8e98ff).into(),
+            wire_selected: rgba(0x18181bff).into(),
+            wire_invalid: rgba(0xc94a4aff).into(),
+            wire_cut_line: rgba(0xc94a4aee).into(),
+            port_default: rgba(0x7a7a85ff).into(),
+            port_ring: rgba(0xffffffff).into(),
+            marquee_fill: rgba(0x18181b10).into(),
+            marquee_border: rgba(0x52525b88).into(),
+            frame_bg: rgba(0xeaeaef66).into(),
+            frame_border: rgba(0xcacad2aa).into(),
+            reroute_fill: rgba(0xe6e6ecff).into(),
+            status_ok: rgba(0x2a8558ff).into(),
+            status_running: rgba(0xb57d2bff).into(),
+            status_error: rgba(0xc94a4aff).into(),
+            status_pruned: rgba(0x9a9aa4ff).into(),
+            grid_spacing: 24.0,
+            font_family: None,
+            mono_font_family: None,
+        }
+    }
 }

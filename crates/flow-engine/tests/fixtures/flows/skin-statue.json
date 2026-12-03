@@ -1,0 +1,711 @@
+{
+  "id": "skin-statue",
+  "name": "Skin statue",
+  "version": "1.1.0",
+  "metadata": {
+    "description": "A player skin as a standing block statue, one block per texel at 1x.",
+    "tool": {
+      "schemaVersion": 1,
+      "slug": "skin-statue",
+      "icon": "user",
+      "tags": [
+        "minecraft"
+      ],
+      "timeout": 60,
+      "output": "schematic",
+      "runtime": "any"
+    },
+    "examples": [
+      {
+        "name": "Classic skin",
+        "inputs": {
+          "username": "Notch",
+          "scale": 1
+        }
+      },
+      {
+        "name": "Larger statue",
+        "inputs": {
+          "username": "Notch",
+          "scale": 2
+        }
+      }
+    ]
+  },
+  "format": 3,
+  "nodes": [
+    {
+      "id": "username",
+      "type": "input",
+      "position": {
+        "x": 12,
+        "y": 1713
+      },
+      "data": {
+        "field": {
+          "name": "username",
+          "label": "Minecraft username",
+          "description": "Any Java Edition account.",
+          "type": {
+            "kind": "username"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "scale",
+      "type": "input",
+      "position": {
+        "x": 792,
+        "y": 402
+      },
+      "data": {
+        "field": {
+          "name": "scale",
+          "label": "Scale",
+          "description": "Blocks per texel. 1x is 32 blocks tall.",
+          "type": {
+            "kind": "number",
+            "min": 1,
+            "max": 4,
+            "step": 1,
+            "integer": true,
+            "default": 1
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "overlay",
+      "type": "input",
+      "position": {
+        "x": 792,
+        "y": 742
+      },
+      "data": {
+        "field": {
+          "name": "overlay",
+          "label": "Outer layer",
+          "description": "The hat and jacket layer of the skin.",
+          "type": {
+            "kind": "enum",
+            "options": [
+              "none",
+              "flat",
+              "shell"
+            ],
+            "labels": {
+              "none": "Skip it",
+              "flat": "Paint it onto the body",
+              "shell": "Build it one block out"
+            },
+            "default": "flat"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "overlay_parts",
+      "type": "input",
+      "position": {
+        "x": 792,
+        "y": 1082
+      },
+      "data": {
+        "field": {
+          "name": "overlay_parts",
+          "label": "Outer layer parts",
+          "description": "Choose which outer layers to include.",
+          "type": {
+            "kind": "set",
+            "options": [
+              "hat",
+              "jacket",
+              "right_sleeve",
+              "left_sleeve",
+              "right_pants",
+              "left_pants"
+            ],
+            "labels": {
+              "hat": "Hat",
+              "jacket": "Jacket",
+              "right_sleeve": "Right sleeve",
+              "left_sleeve": "Left sleeve",
+              "right_pants": "Right trouser leg",
+              "left_pants": "Left trouser leg"
+            },
+            "default": [
+              "hat",
+              "jacket",
+              "right_sleeve",
+              "left_sleeve",
+              "right_pants",
+              "left_pants"
+            ]
+          },
+          "advanced": true,
+          "widget": "skin-overlay",
+          "when": {
+            "field": "overlay",
+            "not": "none"
+          }
+        }
+      }
+    },
+    {
+      "id": "palette",
+      "type": "input",
+      "position": {
+        "x": 792,
+        "y": 62
+      },
+      "data": {
+        "field": {
+          "name": "palette",
+          "label": "Palette",
+          "description": "Which blocks the statue may use.",
+          "type": {
+            "kind": "palette",
+            "default": {
+              "preset": "solid",
+              "include": [],
+              "exclude": [],
+              "replace": {}
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "format",
+      "type": "input",
+      "position": {
+        "x": 3132,
+        "y": 644.6666666666667
+      },
+      "data": {
+        "field": {
+          "name": "format",
+          "label": "Format",
+          "description": "File format of the result: .schem for WorldEdit, .litematic for Litematica.",
+          "type": {
+            "kind": "enum",
+            "options": [
+              "schem",
+              "litematic"
+            ],
+            "labels": {
+              "schem": ".schem (WorldEdit)",
+              "litematic": ".litematic (Litematica)"
+            },
+            "default": "schem"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "decode",
+      "type": "code",
+      "position": {
+        "x": 472,
+        "y": 1663
+      },
+      "data": {
+        "label": "Load player skin",
+        "description": "Fetch and decode the selected player skin. Geometry stays in the following nodes.",
+        "code": "type Inputs = { username: MinecraftUsername };\ntype Outputs = { skin: SkinProfile };\n// Shared loader handles the profile request, PNG decoding and legacy skin expansion.\nasync function generate(inputs: Inputs): Promise<Outputs> {\n  progress(0.05, 'Loading the skin');\n  return { skin: await Blocks.skin(inputs.username) };\n}",
+        "width": 640,
+        "contract": {
+          "inputs": {
+            "username": {
+              "kind": "username"
+            }
+          },
+          "outputs": {
+            "skin": {
+              "kind": "unknown"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "palette-build",
+      "type": "code",
+      "position": {
+        "x": 1252,
+        "y": 12
+      },
+      "data": {
+        "label": "Resolve block palette",
+        "description": "Apply the preset, additions and exclusions using Nucleation.Palette and PaletteBuilder.",
+        "code": "type Inputs = { choice: BlockPalette };\ntype Outputs = { palette: Palette; replacements: Record<string, string> };\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.1, 'Resolving the palette');\n  const resolved = Blocks.palette(inputs.choice);\n  const palette = resolved.palette.forMaterial(false);\n  if (!palette.len()) throw new Error('Add an opaque block to the palette.');\n  return { palette, replacements: resolved.replace };\n}",
+        "width": 640,
+        "contract": {
+          "inputs": {
+            "choice": {
+              "kind": "palette"
+            }
+          },
+          "outputs": {
+            "palette": {
+              "kind": "native",
+              "className": "Palette"
+            },
+            "replacements": {
+              "kind": "unknown"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "geometry",
+      "type": "code",
+      "position": {
+        "x": 1252,
+        "y": 1048
+      },
+      "data": {
+        "label": "Unwrap skin onto statue",
+        "description": "Map each opaque skin texel to a surface voxel. Edit the UV layout, limbs, scale and outer-layer rules here.",
+        "code": "type Inputs = { skin: SkinProfile; scale: number; overlay: 'none' | 'flat' | 'shell'; overlay_parts: string[] };\ntype Outputs = { voxels: { color: number; positions: number[][] }[] };\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.2, 'Unwrapping the skin');\n  // Geometry is independent of material matching: group positions by their RGB colour.\n  const colors: ColorSource = { closest(r: number, g: number, b: number): string { return String((r << 16) | (g << 8) | b); } };\n  const builder = new StatueBuilder(inputs.skin.image, {\n    scale: inputs.scale, slim: inputs.skin.slim, overlay: inputs.overlay,\n    overlayParts: StatueBuilder.partsFromList(inputs.overlay_parts),\n  }, colors);\n  return { voxels: Object.entries(builder.blocks()).map(([color, positions]) => ({ color: Number(color), positions })) };\n}\n\n// Editable skin UVs, body-part positions, face priority and overlay geometry.\ntype Part = 'head' | 'body' | 'right_arm' | 'left_arm' | 'right_leg' | 'left_leg';\ntype Face = 'front' | 'back' | 'right' | 'left' | 'top' | 'bottom';\ntype Layer = 'base' | 'overlay';\ntype Overlay = 'none' | 'flat' | 'shell';\ntype Rgba = { r: number; g: number; b: number; a: number };\ntype ColorSource = { closest(r: number, g: number, b: number): string };\ntype BlockPositions = Record<string, number[][]>;\ntype StatueOptions = { scale?: number; overlay?: Overlay; overlayParts?: Record<string, boolean> | null; slim?: boolean };\n\nconst FACE_PRIORITY: Face[] = ['front', 'back', 'right', 'left', 'top', 'bottom'];\n\nconst OVERLAY_PARTS: Record<string, Part> = {\n    hat: 'head',\n    jacket: 'body',\n    right_sleeve: 'right_arm',\n    left_sleeve: 'left_arm',\n    right_pants: 'right_leg',\n    left_pants: 'left_leg',\n};\n\n/** Sheet origin of each part's base and overlay box. */\nconst ORIGIN: Record<Part, Record<Layer, [number, number]>> = {\n    head: { base: [0, 0], overlay: [32, 0] },\n    body: { base: [16, 16], overlay: [16, 32] },\n    right_arm: { base: [40, 16], overlay: [40, 32] },\n    left_arm: { base: [32, 48], overlay: [48, 48] },\n    right_leg: { base: [0, 16], overlay: [0, 32] },\n    left_leg: { base: [16, 48], overlay: [0, 48] },\n};\n\nconst SkinLayout = {\n    PARTS: ['head', 'body', 'right_arm', 'left_arm', 'right_leg', 'left_leg'] as Part[],\n    FACES: ['front', 'back', 'right', 'left', 'top', 'bottom'] as Face[],\n\n    size(part: Part, slim: boolean): { w: number; h: number; d: number } {\n        switch (part) {\n            case 'head': return { w: 8, h: 8, d: 8 };\n            case 'body': return { w: 8, h: 12, d: 4 };\n            case 'right_arm':\n            case 'left_arm': return { w: slim ? 3 : 4, h: 12, d: 4 };\n            case 'right_leg':\n            case 'left_leg': return { w: 4, h: 12, d: 4 };\n            default: throw new Error(`Unknown skin part ${part}`);\n        }\n    },\n\n    position(part: Part, slim: boolean): { x: number; y: number; z: number } {\n        const arm = slim ? 3 : 4;\n        switch (part) {\n            case 'head': return { x: arm, y: 24, z: 0 };\n            case 'body': return { x: arm, y: 12, z: 2 };\n            case 'right_arm': return { x: 0, y: 12, z: 2 };\n            case 'left_arm': return { x: arm + 8, y: 12, z: 2 };\n            case 'right_leg': return { x: arm, y: 0, z: 2 };\n            case 'left_leg': return { x: arm + 4, y: 0, z: 2 };\n            default: throw new Error(`Unknown skin part ${part}`);\n        }\n    },\n\n    texel(part: Part, face: Face, u: number, v: number, layer: Layer, slim: boolean): [number, number] {\n        const [ox, oy] = ORIGIN[part][layer];\n        const { w, d } = SkinLayout.size(part, slim);\n        let fx: number;\n        let fy: number;\n        switch (face) {\n            case 'top': [fx, fy] = [ox + d, oy]; break;\n            case 'bottom': [fx, fy] = [ox + d + w, oy]; break;\n            case 'right': [fx, fy] = [ox, oy + d]; break;\n            case 'front': [fx, fy] = [ox + d, oy + d]; break;\n            case 'left': [fx, fy] = [ox + d + w, oy + d]; break;\n            case 'back': [fx, fy] = [ox + 2 * d + w, oy + d]; break;\n            default: throw new Error(`Unknown face ${face}`);\n        }\n        return [fx + u, fy + v];\n    },\n\n    faceSize(part: Part, face: Face, slim: boolean): [number, number] {\n        const { w, h, d } = SkinLayout.size(part, slim);\n        switch (face) {\n            case 'front':\n            case 'back': return [w, h];\n            case 'right':\n            case 'left': return [d, h];\n            case 'top':\n            case 'bottom': return [w, d];\n            default: throw new Error(`Unknown face ${face}`);\n        }\n    },\n};\n\nfunction texelAt(texels: PixelImage, x: number, y: number): Rgba {\n    const i = (y * texels.width + x) * 4;\n    const d = texels.data;\n    return { r: d[i], g: d[i + 1], b: d[i + 2], a: d[i + 3] };\n}\n\nclass StatueBuilder {\n    texels: PixelImage;\n    scale: number;\n    overlay: Overlay;\n    slim: boolean;\n    colors: ColorSource;\n    partOverlay: Partial<Record<Part, boolean>>;\n\n    static partsFromList(on: string[]): Record<string, boolean> {\n        const map: Record<string, boolean> = {};\n        for (const option of Object.keys(OVERLAY_PARTS)) map[option] = on.includes(option);\n        return map;\n    }\n\n    constructor(texels: PixelImage, opts: StatueOptions = {}, colorSource: ColorSource) {\n        const { scale = 1, overlay = 'none', overlayParts = null, slim = false } = opts;\n        this.texels = texels;\n        this.scale = scale;\n        this.overlay = overlay;\n        this.slim = slim;\n        this.colors = colorSource;\n\n        const parts = overlayParts || StatueBuilder.partsFromList(Object.keys(OVERLAY_PARTS));\n        this.partOverlay = {};\n        for (const [option, part] of Object.entries(OVERLAY_PARTS)) {\n            this.partOverlay[part] = option in parts ? Boolean(parts[option]) : true;\n        }\n    }\n\n    grows(): boolean {\n        return this.overlay === 'shell' && Object.values(this.partOverlay).some(Boolean);\n    }\n\n    dimensions(): [number, number, number] {\n        const grow = this.grows() ? 1 : 0;\n        const arm = this.slim ? 3 : 4;\n        const w = arm * 2 + 8 + 2 * grow;\n        const h = 32 + grow;\n        const d = 8 + 2 * grow;\n        return [w * this.scale, h * this.scale, d * this.scale];\n    }\n\n    blocks(): BlockPositions {\n        const out: BlockPositions = {};\n        const seen = new Set<string>();\n        const shellShift = this.grows() ? 1 : 0;\n        for (const part of SkinLayout.PARTS) {\n            this._placePart(part, 'base', 0, out, seen, shellShift);\n            if (this.overlay === 'shell' && this.partOverlay[part]) {\n                this._placePart(part, 'overlay', 1, out, seen, shellShift);\n            }\n        }\n        return out;\n    }\n\n    _placePart(part: Part, layer: Layer, grow: number, out: BlockPositions, seen: Set<string>, shellShift: number): void {\n        const size = SkinLayout.size(part, this.slim);\n        const pos = SkinLayout.position(part, this.slim);\n        const w = size.w + 2 * grow;\n        let h = size.h + 2 * grow;\n        const d = size.d + 2 * grow;\n        const x0 = pos.x - grow + shellShift;\n        let y0 = pos.y - grow;\n        const z0 = pos.z - grow + shellShift;\n        if (grow && (part === 'right_leg' || part === 'left_leg')) {\n            y0 = 0;\n            h -= 1;\n        }\n        const flat = layer === 'base' && this.overlay === 'flat' && this.partOverlay[part];\n\n        for (let x = 0; x < w; x++) {\n            for (let y = 0; y < h; y++) {\n                for (let z = 0; z < d; z++) {\n                    const onSurface = x === 0 || x === w - 1 || y === 0 || y === h - 1 || z === 0 || z === d - 1;\n                    if (!onSurface) continue;\n\n                    const face = this._faceFor(x, y, z, w, h, d);\n                    let [u, v] = this._faceCoord(face, x, y, z, w, h, d);\n                    if (grow) {\n                        const [fw, fh] = SkinLayout.faceSize(part, face, this.slim);\n                        u = Math.max(0, Math.min(fw - 1, u - 1));\n                        v = Math.max(0, Math.min(fh - 1, v - 1));\n                    }\n\n                    const base = this._texelColour(part, face, u, v, layer);\n                    const over = flat ? this._texelColour(part, face, u, v, 'overlay') : null;\n                    const colour = over !== null && over.a >= 128 ? over : (base.a >= 128 ? base : null);\n                    if (colour === null) continue;\n\n                    const block = this.colors.closest(colour.r, colour.g, colour.b);\n                    this._emit(out, seen, block, x0 + x, y0 + y, z0 + z);\n                }\n            }\n        }\n    }\n\n    _texelColour(part: Part, face: Face, u: number, v: number, layer: Layer): Rgba {\n        const [px, py] = SkinLayout.texel(part, face, u, v, layer, this.slim);\n        return texelAt(this.texels, px, py);\n    }\n\n    _emit(out: BlockPositions, seen: Set<string>, block: string, bx: number, by: number, bz: number): void {\n        const s = this.scale;\n        for (let dx = 0; dx < s; dx++) {\n            for (let dy = 0; dy < s; dy++) {\n                for (let dz = 0; dz < s; dz++) {\n                    const x = bx * s + dx;\n                    const y = by * s + dy;\n                    const z = bz * s + dz;\n                    const key = `${x},${y},${z}`;\n                    if (seen.has(key)) continue;\n                    seen.add(key);\n                    if (!out[block]) out[block] = [];\n                    out[block].push([x, y, z]);\n                }\n            }\n        }\n    }\n\n    _faceFor(x: number, y: number, z: number, w: number, h: number, d: number): Face {\n        for (const face of FACE_PRIORITY) {\n            let on = false;\n            switch (face) {\n                case 'front': on = z === d - 1; break;\n                case 'back': on = z === 0; break;\n                case 'right': on = x === 0; break;\n                case 'left': on = x === w - 1; break;\n                case 'top': on = y === h - 1; break;\n                case 'bottom': on = y === 0; break;\n                default: on = false;\n            }\n            if (on) return face;\n        }\n        throw new Error('Surface block matched no face; onSurface and faceFor are out of sync.');\n    }\n\n    _faceCoord(face: Face, x: number, y: number, z: number, w: number, h: number, d: number): [number, number] {\n        const vDown = h - 1 - y;\n        switch (face) {\n            case 'front': return [x, vDown];\n            case 'back': return [w - 1 - x, vDown];\n            case 'right': return [z, vDown];\n            case 'left': return [d - 1 - z, vDown];\n            case 'top': return [x, z];\n            case 'bottom': return [x, d - 1 - z];\n            default: throw new Error(`Unknown face ${face}`);\n        }\n    }\n}",
+        "width": 640,
+        "contract": {
+          "inputs": {
+            "skin": {
+              "kind": "unknown"
+            },
+            "scale": {
+              "kind": "number"
+            },
+            "overlay": {
+              "kind": "enum",
+              "options": [
+                "none",
+                "flat",
+                "shell"
+              ]
+            },
+            "overlay_parts": {
+              "kind": "list",
+              "of": {
+                "kind": "string"
+              }
+            }
+          },
+          "outputs": {
+            "voxels": {
+              "kind": "list",
+              "of": {
+                "kind": "object",
+                "fields": {
+                  "color": {
+                    "kind": "number"
+                  },
+                  "positions": {
+                    "kind": "list",
+                    "of": {
+                      "kind": "list",
+                      "of": {
+                        "kind": "number"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "match",
+      "type": "code",
+      "position": {
+        "x": 2032,
+        "y": 40.33333333333326
+      },
+      "data": {
+        "label": "Match colours to blocks",
+        "description": "Use Nucleation’s colour matcher, then apply the selected block replacements.",
+        "code": "type Inputs = { voxels: { color: number; positions: number[][] }[]; palette: Palette; replacements: Record<string, string> };\ntype Outputs = { blocks: { block: string; positions: number[][] }[] };\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.45, 'Matching colours to blocks');\n  const blocks = new Map<string, number[][]>();\n  for (const { color, positions } of inputs.voxels) {\n    const nearest = inputs.palette.closest((color >> 16) & 255, (color >> 8) & 255, color & 255);\n    const block = inputs.replacements[nearest] || nearest;\n    const list = blocks.get(block) ?? [];\n    if (!blocks.has(block)) blocks.set(block, list);\n    for (const p of positions) list.push(p);\n  }\n  return { blocks: Array.from(blocks, ([block, positions]) => ({ block, positions })) };\n}",
+        "width": 640,
+        "contract": {
+          "inputs": {
+            "voxels": {
+              "kind": "list",
+              "of": {
+                "kind": "object",
+                "fields": {
+                  "color": {
+                    "kind": "number"
+                  },
+                  "positions": {
+                    "kind": "list",
+                    "of": {
+                      "kind": "list",
+                      "of": {
+                        "kind": "number"
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "palette": {
+              "kind": "native",
+              "className": "Palette"
+            },
+            "replacements": {
+              "kind": "unknown"
+            }
+          },
+          "outputs": {
+            "blocks": {
+              "kind": "list",
+              "of": {
+                "kind": "object",
+                "fields": {
+                  "block": {
+                    "kind": "string"
+                  },
+                  "positions": {
+                    "kind": "list",
+                    "of": {
+                      "kind": "list",
+                      "of": {
+                        "kind": "number"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "convert",
+      "type": "code",
+      "position": {
+        "x": 2812,
+        "y": 1171.3333333333335
+      },
+      "data": {
+        "label": "Place schematic blocks",
+        "description": "Create a native schematic and place each batch of blocks.",
+        "code": "type Inputs = { blocks: { block: string; positions: number[][] }[]; skin: SkinProfile };\ntype Outputs = { schematic: Build };\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.7, 'Placing blocks');\n  const schematic = Build.create(`${inputs.skin.name} statue`);\n  for (const { block, positions } of inputs.blocks) {\n    schematic.setBlocks(positions, block);\n  }\n  return { schematic };\n}",
+        "width": 640,
+        "contract": {
+          "inputs": {
+            "blocks": {
+              "kind": "list",
+              "of": {
+                "kind": "object",
+                "fields": {
+                  "block": {
+                    "kind": "string"
+                  },
+                  "positions": {
+                    "kind": "list",
+                    "of": {
+                      "kind": "list",
+                      "of": {
+                        "kind": "number"
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "skin": {
+              "kind": "unknown"
+            }
+          },
+          "outputs": {
+            "schematic": {
+              "kind": "schematic"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "measure",
+      "type": "code",
+      "position": {
+        "x": 3592,
+        "y": 1691.3333333333333
+      },
+      "data": {
+        "label": "Measure schematic",
+        "description": "Read dimensions and block counts directly from the generated schematic.",
+        "code": "type Inputs = { schematic: Build; skin: SkinProfile; format: 'schem' | 'litematic' };\ntype Outputs = { metadata: { dimensions: number[]; block_count: number; blocks_used: Record<string, number>; palette_size: number; placed: number; username: string; slim: boolean; format: string } };\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.9, 'Measuring the statue');\n  return { metadata: { ...Blocks.measure(inputs.schematic), username: inputs.skin.name, slim: inputs.skin.slim, format: inputs.format } };\n}",
+        "width": 640,
+        "contract": {
+          "inputs": {
+            "schematic": {
+              "kind": "schematic"
+            },
+            "skin": {
+              "kind": "unknown"
+            },
+            "format": {
+              "kind": "enum",
+              "options": [
+                "schem",
+                "litematic"
+              ]
+            }
+          },
+          "outputs": {
+            "metadata": {
+              "kind": "object",
+              "fields": {
+                "dimensions": {
+                  "kind": "list",
+                  "of": {
+                    "kind": "number"
+                  }
+                },
+                "block_count": {
+                  "kind": "number"
+                },
+                "blocks_used": {
+                  "kind": "unknown"
+                },
+                "palette_size": {
+                  "kind": "number"
+                },
+                "placed": {
+                  "kind": "number"
+                },
+                "username": {
+                  "kind": "string"
+                },
+                "slim": {
+                  "kind": "boolean"
+                },
+                "format": {
+                  "kind": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "output-schematic",
+      "type": "output",
+      "position": {
+        "x": 3592,
+        "y": 1091.3333333333335
+      },
+      "data": {
+        "label": "schematic",
+        "dataType": "schematic",
+        "width": 440,
+        "preview": true
+      }
+    },
+    {
+      "id": "output-metadata",
+      "type": "output",
+      "position": {
+        "x": 4372,
+        "y": 1741.3333333333333
+      },
+      "data": {
+        "label": "metadata",
+        "dataType": "object",
+        "width": 300,
+        "preview": true
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "username-output-decode-username",
+      "source": "username",
+      "sourceHandle": "output",
+      "target": "decode",
+      "targetHandle": "username"
+    },
+    {
+      "id": "palette-output-palette-build-choice",
+      "source": "palette",
+      "sourceHandle": "output",
+      "target": "palette-build",
+      "targetHandle": "choice"
+    },
+    {
+      "id": "scale-output-geometry-scale",
+      "source": "scale",
+      "sourceHandle": "output",
+      "target": "geometry",
+      "targetHandle": "scale"
+    },
+    {
+      "id": "overlay-output-geometry-overlay",
+      "source": "overlay",
+      "sourceHandle": "output",
+      "target": "geometry",
+      "targetHandle": "overlay"
+    },
+    {
+      "id": "overlay_parts-output-geometry-overlay_parts",
+      "source": "overlay_parts",
+      "sourceHandle": "output",
+      "target": "geometry",
+      "targetHandle": "overlay_parts"
+    },
+    {
+      "id": "decode-skin-geometry-skin",
+      "source": "decode",
+      "sourceHandle": "skin",
+      "target": "geometry",
+      "targetHandle": "skin"
+    },
+    {
+      "id": "geometry-voxels-match-voxels",
+      "source": "geometry",
+      "sourceHandle": "voxels",
+      "target": "match",
+      "targetHandle": "voxels"
+    },
+    {
+      "id": "palette-build-palette-match-palette",
+      "source": "palette-build",
+      "sourceHandle": "palette",
+      "target": "match",
+      "targetHandle": "palette"
+    },
+    {
+      "id": "palette-build-replacements-match-replacements",
+      "source": "palette-build",
+      "sourceHandle": "replacements",
+      "target": "match",
+      "targetHandle": "replacements"
+    },
+    {
+      "id": "match-blocks-convert-blocks",
+      "source": "match",
+      "sourceHandle": "blocks",
+      "target": "convert",
+      "targetHandle": "blocks"
+    },
+    {
+      "id": "decode-skin-convert-skin",
+      "source": "decode",
+      "sourceHandle": "skin",
+      "target": "convert",
+      "targetHandle": "skin"
+    },
+    {
+      "id": "convert-schematic-measure-schematic",
+      "source": "convert",
+      "sourceHandle": "schematic",
+      "target": "measure",
+      "targetHandle": "schematic"
+    },
+    {
+      "id": "decode-skin-measure-skin",
+      "source": "decode",
+      "sourceHandle": "skin",
+      "target": "measure",
+      "targetHandle": "skin"
+    },
+    {
+      "id": "convert-schematic-output-schematic-input",
+      "source": "convert",
+      "sourceHandle": "schematic",
+      "target": "output-schematic",
+      "targetHandle": "input"
+    },
+    {
+      "id": "measure-metadata-output-metadata-input",
+      "source": "measure",
+      "sourceHandle": "metadata",
+      "target": "output-metadata",
+      "targetHandle": "input"
+    },
+    {
+      "id": "format-output-measure-format",
+      "source": "format",
+      "sourceHandle": "output",
+      "target": "measure",
+      "targetHandle": "format"
+    }
+  ],
+  "interface": {
+    "version": 1,
+    "inputs": [
+      {
+        "section": {
+          "id": "section_1",
+          "label": "Source",
+          "items": [
+            {
+              "field": "username"
+            }
+          ]
+        }
+      },
+      {
+        "section": {
+          "id": "section_2",
+          "label": "Settings",
+          "items": [
+            {
+              "field": "scale"
+            },
+            {
+              "field": "overlay"
+            },
+            {
+              "field": "overlay_parts"
+            }
+          ]
+        }
+      },
+      {
+        "section": {
+          "id": "section_3",
+          "label": "Materials",
+          "items": [
+            {
+              "field": "palette"
+            }
+          ]
+        }
+      },
+      {
+        "section": {
+          "id": "section_4",
+          "label": "Export",
+          "items": [
+            {
+              "field": "format"
+            }
+          ]
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "field": "output-schematic"
+      },
+      {
+        "field": "output-metadata"
+      }
+    ]
+  }
+}

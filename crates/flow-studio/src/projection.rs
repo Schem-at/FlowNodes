@@ -707,12 +707,12 @@ fn render_inline_field_control(
                             .py(px(btn_py))
                             .rounded(px((3.0 * z).max(2.0)))
                             .cursor_pointer()
-                            .bg(rgba(BG_SURFACE))
-                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                            .bg(rgba(bg_surface()))
+                            .hover(|s| s.bg(rgba(bg_surface_hover())))
                             .border_1()
-                            .border_color(rgba(BORDER_CONTROL))
+                            .border_color(rgba(border_control()))
                             .text_size(px(font_sm))
-                            .text_color(rgba(TEXT_SECONDARY))
+                            .text_color(rgba(text_secondary()))
                             .on_click(move |_, window, cx| {
                                 cb_dec(
                                     InlineNodeAction::SetValue {
@@ -731,18 +731,18 @@ fn render_inline_field_control(
                             .px(px((4.0 * z).max(2.0)))
                             .py(px(btn_py))
                             .rounded(px((3.0 * z).max(2.0)))
-                            .bg(rgba(BG_INSET))
+                            .bg(rgba(bg_inset()))
                             .border_1()
                             .border_color(if snap.is_overridden {
-                                rgba(SEMANTIC_MODIFIED)
+                                rgba(semantic_modified())
                             } else {
-                                rgba(BORDER_SUBTLE)
+                                rgba(border_subtle())
                             })
                             .flex()
                             .justify_center()
                             .font_family(FONT_MONO)
                             .text_size(px(font_sm))
-                            .text_color(rgba(TEXT_PRIMARY))
+                            .text_color(rgba(text_primary()))
                             .child(if is_int {
                                 format!("{}", cur.round() as i64)
                             } else {
@@ -756,12 +756,12 @@ fn render_inline_field_control(
                             .py(px(btn_py))
                             .rounded(px((3.0 * z).max(2.0)))
                             .cursor_pointer()
-                            .bg(rgba(BG_SURFACE))
-                            .hover(|s| s.bg(rgba(BG_SURFACE_HOVER)))
+                            .bg(rgba(bg_surface()))
+                            .hover(|s| s.bg(rgba(bg_surface_hover())))
                             .border_1()
-                            .border_color(rgba(BORDER_CONTROL))
+                            .border_color(rgba(border_control()))
                             .text_size(px(font_sm))
-                            .text_color(rgba(TEXT_SECONDARY))
+                            .text_color(rgba(text_secondary()))
                             .on_click(move |_, window, cx| {
                                 cb_inc(
                                     InlineNodeAction::SetValue {
@@ -795,9 +795,9 @@ fn render_inline_field_control(
                             .h(px((4.0 * z).clamp(2.5, 7.0)))
                             .cursor_pointer()
                             .bg(if filled {
-                                rgba(SLIDER_FILL)
+                                rgba(slider_fill())
                             } else {
-                                rgba(SLIDER_TRACK)
+                                rgba(slider_track())
                             })
                             .on_click(move |_, window, cx| {
                                 cb_s(
@@ -858,9 +858,9 @@ fn render_inline_field_control(
                         .p(px((2.0 * z).max(1.0)))
                         .rounded_full()
                         .bg(if cur {
-                            rgba(SWITCH_ON_TRACK)
+                            rgba(switch_on_track())
                         } else {
-                            rgba(SWITCH_OFF_TRACK)
+                            rgba(switch_off_track())
                         })
                         .flex()
                         .items_center()
@@ -871,16 +871,16 @@ fn render_inline_field_control(
                                 .w(px(knob))
                                 .h(px(knob))
                                 .rounded_full()
-                                .bg(rgba(SWITCH_KNOB)),
+                                .bg(rgba(switch_knob())),
                         ),
                 )
                 .child(
                     div()
                         .text_size(px(font_xs))
                         .text_color(if cur {
-                            rgba(TEXT_PRIMARY)
+                            rgba(text_primary())
                         } else {
-                            rgba(TEXT_MUTED)
+                            rgba(text_muted())
                         })
                         .child(if cur { "On" } else { "Off" }),
                 )
@@ -916,14 +916,14 @@ fn render_inline_field_control(
                 .py(px((2.0 * z).max(1.0)))
                 .rounded(px((4.0 * z).max(2.0)))
                 .cursor_pointer()
-                .bg(rgba(BG_INSET))
+                .bg(rgba(bg_inset()))
                 .border_1()
-                .border_color(rgba(BORDER_CONTROL))
+                .border_color(rgba(border_control()))
                 .flex()
                 .items_center()
                 .justify_between()
                 .text_size(px(font_sm))
-                .text_color(rgba(TEXT_PRIMARY))
+                .text_color(rgba(text_primary()))
                 .on_click(move |_, window, cx| {
                     cb(
                         InlineNodeAction::SetValue {
@@ -935,7 +935,7 @@ fn render_inline_field_control(
                     );
                 })
                 .child(div().truncate().child(cur_lbl))
-                .child(div().text_color(rgba(TEXT_MUTED)).child("↓"))
+                .child(div().text_color(rgba(text_muted())).child("↓"))
                 .into_any_element()
         }
         FlowType::Block { .. } => {
@@ -958,9 +958,9 @@ fn render_inline_field_control(
                 .py(px((2.0 * z).max(1.0)))
                 .rounded(px((4.0 * z).max(2.0)))
                 .cursor_pointer()
-                .bg(rgba(BG_INSET))
+                .bg(rgba(bg_inset()))
                 .border_1()
-                .border_color(rgba(BORDER_CONTROL))
+                .border_color(rgba(border_control()))
                 .flex()
                 .items_center()
                 .gap(px((5.0 * z).max(2.0)))
@@ -978,7 +978,7 @@ fn render_inline_field_control(
                     div()
                         .flex_1()
                         .text_size(px(font_xs))
-                        .text_color(rgba(TEXT_PRIMARY))
+                        .text_color(rgba(text_primary()))
                         .truncate()
                         .child(short),
                 )
@@ -1010,9 +1010,9 @@ fn render_inline_field_control(
                 .py(px((2.0 * z).max(1.0)))
                 .rounded(px((4.0 * z).max(2.0)))
                 .cursor_pointer()
-                .bg(rgba(BG_INSET))
+                .bg(rgba(bg_inset()))
                 .border_1()
-                .border_color(rgba(BORDER_CONTROL))
+                .border_color(rgba(border_control()))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1029,7 +1029,7 @@ fn render_inline_field_control(
                 .child(
                     div()
                         .text_size(px(font_xs))
-                        .text_color(rgba(TEXT_SECONDARY))
+                        .text_color(rgba(text_secondary()))
                         .child(choice.preset),
                 )
                 .child(div().flex().gap(px(1.5)).children(swatches))
@@ -1051,11 +1051,11 @@ fn render_inline_field_control(
                 .py(px((2.0 * z).max(1.0)))
                 .rounded(px((4.0 * z).max(2.0)))
                 .cursor_pointer()
-                .bg(rgba(BG_SURFACE))
+                .bg(rgba(bg_surface()))
                 .border_1()
-                .border_color(rgba(BORDER_CONTROL))
+                .border_color(rgba(border_control()))
                 .text_size(px(font_xs))
-                .text_color(rgba(TEXT_PRIMARY))
+                .text_color(rgba(text_primary()))
                 .truncate()
                 .on_click(move |_, window, cx| {
                     cb(
@@ -1084,11 +1084,11 @@ fn render_inline_field_control(
                 .py(px((2.0 * z).max(1.0)))
                 .rounded(px((4.0 * z).max(2.0)))
                 .cursor_pointer()
-                .bg(rgba(BG_INSET))
+                .bg(rgba(bg_inset()))
                 .border_1()
-                .border_color(rgba(BORDER_CONTROL))
+                .border_color(rgba(border_control()))
                 .text_size(px(font_xs))
-                .text_color(rgba(TEXT_PRIMARY))
+                .text_color(rgba(text_primary()))
                 .truncate()
                 .on_click(move |_, window, cx| {
                     cb(
@@ -1142,9 +1142,9 @@ pub fn build_flow_body_renderer(
                 .h_full()
                 .p(px((5.0 * zoom).max(2.0)))
                 .rounded(px((4.0 * zoom).max(2.0)))
-                .bg(rgba(BG_INSET))
+                .bg(rgba(bg_inset()))
                 .border_1()
-                .border_color(rgba(BORDER_SUBTLE))
+                .border_color(rgba(border_subtle()))
                 .font_family(FONT_MONO)
                 .flex()
                 .flex_col()
@@ -1155,7 +1155,7 @@ pub fn build_flow_body_renderer(
                 box_el = box_el.child(
                     div()
                         .text_size(px(font_sz))
-                        .text_color(rgba(TEXT_SECONDARY))
+                        .text_color(rgba(text_secondary()))
                         .truncate()
                         .child(line.clone()),
                 );
@@ -1169,9 +1169,9 @@ pub fn build_flow_body_renderer(
                 .h_full()
                 .p(px((4.0 * zoom).max(2.0)))
                 .rounded(px((4.0 * zoom).max(2.0)))
-                .bg(rgba(BG_INSET))
+                .bg(rgba(bg_inset()))
                 .border_1()
-                .border_color(rgba(BORDER_SUBTLE))
+                .border_color(rgba(border_subtle()))
                 .flex()
                 .flex_col()
                 .gap(px((3.0 * zoom).max(1.0)))
@@ -1190,7 +1190,7 @@ pub fn build_flow_body_renderer(
                 div()
                     .font_family(FONT_MONO)
                     .text_size(px(font_sz))
-                    .text_color(rgba(TEXT_SECONDARY))
+                    .text_color(rgba(text_secondary()))
                     .truncate()
                     .child(summary.clone()),
             );
@@ -1204,14 +1204,14 @@ pub fn build_flow_body_renderer(
                     .h_full()
                     .px(px((6.0 * zoom).max(2.0)))
                     .rounded(px((4.0 * zoom).max(2.0)))
-                    .bg(rgba(BG_INSET))
+                    .bg(rgba(bg_inset()))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(border_subtle()))
                     .flex()
                     .items_center()
                     .font_family(FONT_MONO)
                     .text_size(px(font_sz))
-                    .text_color(rgba(TEXT_PRIMARY))
+                    .text_color(rgba(text_primary()))
                     .truncate()
                     .child(val.clone())
                     .into_any_element(),
@@ -1241,7 +1241,7 @@ pub fn build_flow_section_row_renderer(
                 div()
                     .w(px((122.0 * zoom).max(44.0)))
                     .text_size(px(font_lbl))
-                    .text_color(rgba(TEXT_PRIMARY))
+                    .text_color(rgba(text_primary()))
                     .truncate()
                     .child(row.label.clone()),
             )

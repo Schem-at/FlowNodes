@@ -198,6 +198,79 @@ impl FlowValue {
         }
     }
 
+    /// Produce a size-bounded JSON summary for `NodeTrace.value` previews.
+    /// Keeps the exact same shape as `to_json_summary()` while capping strings, lists,
+    /// objects, and total serialized byte size (`max_bytes`).
+    pub fn to_bounded_json_summary(&self, max_bytes: usize) -> Value {
+        let mut budget = max_bytes.max(128);
+        self.to_bounded_inner(&mut budget, 0)
+    }
+
+    fn to_bounded_inner(&self, budget: &mut usize, depth: usize) -> Value {
+        if *budget == 0 || depth > 8 {
+            return serde_json::json!({ "__truncated": true });
+        }
+        match self {
+            FlowValue::String(s) => {
+                let cap = (*budget).min(1024);
+                if s.len() <= cap {
+                    *budget = budget.saturating_sub(s.len() + 2);
+                    Value::String(s.clone())
+                } else {
+                    let mut end = cap.min(s.len());
+                    while end > 0 && !s.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    *budget = budget.saturating_sub(end + 16);
+                    Value::String(format!("{}… ({} bytes)", &s[..end], s.len()))
+                }
+            }
+            FlowValue::List(items) => {
+                let max_items = items.len().min(32);
+                let mut out = Vec::with_capacity(max_items + 1);
+                for item in items.iter().take(max_items) {
+                    if *budget < 32 {
+                        out.push(serde_json::json!({
+                            "__truncated": true,
+                            "total_items": items.len()
+                        }));
+                        return Value::Array(out);
+                    }
+                    out.push(item.to_bounded_inner(budget, depth + 1));
+                }
+                if items.len() > max_items {
+                    out.push(serde_json::json!({
+                        "__truncated": true,
+                        "total_items": items.len()
+                    }));
+                }
+                Value::Array(out)
+            }
+            FlowValue::Object(map) => {
+                let max_keys = map.len().min(48);
+                let mut out = Map::with_capacity(max_keys + 1);
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i >= max_keys || *budget < 32 {
+                        out.insert(
+                            "__truncated".to_owned(),
+                            serde_json::json!(map.len().saturating_sub(i)),
+                        );
+                        break;
+                    }
+                    *budget = budget.saturating_sub(k.len() + 4);
+                    out.insert(k.clone(), v.to_bounded_inner(budget, depth + 1));
+                }
+                Value::Object(out)
+            }
+            other => {
+                let v = other.to_json_summary();
+                let approx = serde_json::to_string(&v).map(|s| s.len()).unwrap_or(16);
+                *budget = budget.saturating_sub(approx);
+                v
+            }
+        }
+    }
+
     pub fn is_truthy(&self) -> bool {
         match self {
             FlowValue::Null => false,

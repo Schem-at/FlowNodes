@@ -1,0 +1,880 @@
+{
+  "id": "sculpted-archway-nodes",
+  "name": "Sculpted Archway (Nodes)",
+  "version": "1.0.0",
+  "metadata": {
+    "description": "Pure visual-node 3D SDF sculpture combining a standing torus archway, rounded plinth, crown sphere, noise carving, and Oklab color gradient — zero custom code.",
+    "tags": [
+      "no-code",
+      "sdf",
+      "architecture",
+      "sculpture"
+    ],
+    "tool": {
+      "schemaVersion": 1,
+      "slug": "sculpted-archway-nodes",
+      "timeout": 60,
+      "runtime": "any",
+      "output": "schematic"
+    }
+  },
+  "format": 3,
+  "nodes": [
+    {
+      "id": "ring_radius",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 40
+      },
+      "data": {
+        "field": {
+          "name": "ring_radius",
+          "label": "Arch radius",
+          "description": "Radius of the main standing archway ring in blocks.",
+          "type": {
+            "kind": "number",
+            "min": 8,
+            "max": 22,
+            "step": 1,
+            "integer": true,
+            "widget": "slider",
+            "default": 14
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "thickness",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 150
+      },
+      "data": {
+        "field": {
+          "name": "thickness",
+          "label": "Arch thickness",
+          "description": "Cross-section radius of the stone arch.",
+          "type": {
+            "kind": "number",
+            "min": 2,
+            "max": 6,
+            "step": 0.5,
+            "widget": "slider",
+            "default": 4
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "carve_strength",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 260
+      },
+      "data": {
+        "field": {
+          "name": "carve_strength",
+          "label": "Organic erosion",
+          "description": "3D noise displacement carved across the sculpture.",
+          "type": {
+            "kind": "number",
+            "min": 0,
+            "max": 5,
+            "step": 0.5,
+            "widget": "slider",
+            "default": 1.5
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "block_family",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 370
+      },
+      "data": {
+        "field": {
+          "name": "block_family",
+          "label": "Block family",
+          "description": "Minecraft block family used for the vertical color gradient.",
+          "type": {
+            "kind": "enum",
+            "options": [
+              "terracotta",
+              "concrete",
+              "wool",
+              "stone",
+              "wood"
+            ],
+            "default": "terracotta"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "arch_ring",
+      "type": "code",
+      "position": {
+        "x": 320,
+        "y": 20
+      },
+      "data": {
+        "label": "Torus (Ring)",
+        "preset": "shape-torus",
+        "presetCategory": "Shapes",
+        "code": "type Inputs = { major_r: Slider<{ min: 4; max: 36; step: 1; default: 14 }>; minor_r: Slider<{ min: 1; max: 12; step: 0.5; default: 4 }> };\ntype Outputs = { field: RustField };\nfunction generate(inputs: Inputs): Outputs {\n  return { field: Field.torus(Math.max(2, inputs.major_r), Math.max(1, inputs.minor_r)) };\n}",
+        "contract": {
+          "inputs": {
+            "major_r": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 4,
+              "max": 36,
+              "step": 1,
+              "default": 14
+            },
+            "minor_r": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 1,
+              "max": 12,
+              "step": 0.5,
+              "default": 4
+            }
+          },
+          "outputs": {
+            "field": {
+              "kind": "native",
+              "className": "Field"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "stand_arch",
+      "type": "code",
+      "position": {
+        "x": 620,
+        "y": 20
+      },
+      "data": {
+        "label": "Stand Upright",
+        "preset": "field-transform",
+        "presetCategory": "Shapes",
+        "code": "type Inputs = { field: RustField; x: Slider<{ min: -48; max: 48; step: 1; default: 0 }>; y: Slider<{ min: -48; max: 48; step: 1; default: 10 }>; z: Slider<{ min: -48; max: 48; step: 1; default: 0 }>; rot_x: Slider<{ min: -180; max: 180; step: 15; default: 90 }>; rot_y: Slider<{ min: -180; max: 180; step: 15; default: 0 }>; scale: Slider<{ min: 0.25; max: 3; step: 0.25; default: 1 }> };\ntype Outputs = { field: RustField };\nfunction generate(inputs: Inputs): Outputs {\n  let f = inputs.field;\n  const deg = Math.PI / 180;\n  if (inputs.scale !== 1 && inputs.scale > 0) f = f.scale(inputs.scale);\n  if (inputs.rot_x !== 0 || inputs.rot_y !== 0) f = f.rotate(inputs.rot_x * deg, inputs.rot_y * deg, 0);\n  if (inputs.x !== 0 || inputs.y !== 0 || inputs.z !== 0) f = f.translate(inputs.x, inputs.y, inputs.z);\n  return { field: f };\n}",
+        "contract": {
+          "inputs": {
+            "field": {
+              "kind": "native",
+              "className": "Field"
+            },
+            "x": {
+              "kind": "number",
+              "widget": "slider",
+              "min": -48,
+              "max": 48,
+              "step": 1,
+              "default": 0
+            },
+            "y": {
+              "kind": "number",
+              "widget": "slider",
+              "min": -48,
+              "max": 48,
+              "step": 1,
+              "default": 10
+            },
+            "z": {
+              "kind": "number",
+              "widget": "slider",
+              "min": -48,
+              "max": 48,
+              "step": 1,
+              "default": 0
+            },
+            "rot_x": {
+              "kind": "number",
+              "widget": "slider",
+              "min": -180,
+              "max": 180,
+              "step": 15,
+              "default": 90
+            },
+            "rot_y": {
+              "kind": "number",
+              "widget": "slider",
+              "min": -180,
+              "max": 180,
+              "step": 15,
+              "default": 0
+            },
+            "scale": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 0.25,
+              "max": 3,
+              "step": 0.25,
+              "default": 1
+            }
+          },
+          "outputs": {
+            "field": {
+              "kind": "native",
+              "className": "Field"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "plinth_box",
+      "type": "code",
+      "position": {
+        "x": 320,
+        "y": 210
+      },
+      "data": {
+        "label": "Plinth Box",
+        "preset": "shape-box",
+        "presetCategory": "Shapes",
+        "code": "type Inputs = { width: Slider<{ min: 2; max: 64; step: 1; default: 36 }>; height: Slider<{ min: 2; max: 64; step: 1; default: 5 }>; depth: Slider<{ min: 2; max: 64; step: 1; default: 18 }>; round: Slider<{ min: 0; max: 8; step: 0.5; default: 1 }> };\ntype Outputs = { field: RustField };\nfunction generate(inputs: Inputs): Outputs {\n  return { field: Field.box(Math.max(1, inputs.width) / 2, Math.max(1, inputs.height) / 2, Math.max(1, inputs.depth) / 2, Math.max(0, inputs.round)) };\n}",
+        "contract": {
+          "inputs": {
+            "width": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 2,
+              "max": 64,
+              "step": 1,
+              "default": 36
+            },
+            "height": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 2,
+              "max": 64,
+              "step": 1,
+              "default": 5
+            },
+            "depth": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 2,
+              "max": 64,
+              "step": 1,
+              "default": 18
+            },
+            "round": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 0,
+              "max": 8,
+              "step": 0.5,
+              "default": 1
+            }
+          },
+          "outputs": {
+            "field": {
+              "kind": "native",
+              "className": "Field"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "lower_plinth",
+      "type": "code",
+      "position": {
+        "x": 620,
+        "y": 210
+      },
+      "data": {
+        "label": "Position Plinth",
+        "preset": "field-transform",
+        "presetCategory": "Shapes",
+        "code": "type Inputs = { field: RustField; x: Slider<{ min: -48; max: 48; step: 1; default: 0 }>; y: Slider<{ min: -48; max: 48; step: 1; default: -4 }>; z: Slider<{ min: -48; max: 48; step: 1; default: 0 }>; rot_x: Slider<{ min: -180; max: 180; step: 15; default: 0 }>; rot_y: Slider<{ min: -180; max: 180; step: 15; default: 0 }>; scale: Slider<{ min: 0.25; max: 3; step: 0.25; default: 1 }> };\ntype Outputs = { field: RustField };\nfunction generate(inputs: Inputs): Outputs {\n  let f = inputs.field;\n  const deg = Math.PI / 180;\n  if (inputs.scale !== 1 && inputs.scale > 0) f = f.scale(inputs.scale);\n  if (inputs.rot_x !== 0 || inputs.rot_y !== 0) f = f.rotate(inputs.rot_x * deg, inputs.rot_y * deg, 0);\n  if (inputs.x !== 0 || inputs.y !== 0 || inputs.z !== 0) f = f.translate(inputs.x, inputs.y, inputs.z);\n  return { field: f };\n}",
+        "contract": {
+          "inputs": {
+            "field": {
+              "kind": "native",
+              "className": "Field"
+            },
+            "x": {
+              "kind": "number",
+              "widget": "slider",
+              "min": -48,
+              "max": 48,
+              "step": 1,
+              "default": 0
+            },
+            "y": {
+              "kind": "number",
+              "widget": "slider",
+              "min": -48,
+              "max": 48,
+              "step": 1,
+              "default": -4
+            },
+            "z": {
+              "kind": "number",
+              "widget": "slider",
+              "min": -48,
+              "max": 48,
+              "step": 1,
+              "default": 0
+            },
+            "rot_x": {
+              "kind": "number",
+              "widget": "slider",
+              "min": -180,
+              "max": 180,
+              "step": 15,
+              "default": 0
+            },
+            "rot_y": {
+              "kind": "number",
+              "widget": "slider",
+              "min": -180,
+              "max": 180,
+              "step": 15,
+              "default": 0
+            },
+            "scale": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 0.25,
+              "max": 3,
+              "step": 0.25,
+              "default": 1
+            }
+          },
+          "outputs": {
+            "field": {
+              "kind": "native",
+              "className": "Field"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "fuse_base",
+      "type": "code",
+      "position": {
+        "x": 920,
+        "y": 90
+      },
+      "data": {
+        "label": "Fuse Arch & Plinth",
+        "preset": "field-boolean",
+        "presetCategory": "Shapes",
+        "code": "type Inputs = { a: RustField; b: RustField; op: 'smooth_union' | 'union' | 'subtract' | 'intersect'; blend: Slider<{ min: 0.5; max: 12; step: 0.5; default: 3.5 }> };\ntype Outputs = { field: RustField };\nfunction generate(inputs: Inputs): Outputs {\n  if (inputs.op === 'union') return { field: inputs.a.union(inputs.b) };\n  if (inputs.op === 'subtract') return { field: inputs.a.subtract(inputs.b) };\n  if (inputs.op === 'intersect') return { field: inputs.a.intersect(inputs.b) };\n  return { field: inputs.a.smoothUnion(inputs.b, Math.max(0.1, inputs.blend)) };\n}",
+        "contract": {
+          "inputs": {
+            "a": {
+              "kind": "native",
+              "className": "Field"
+            },
+            "b": {
+              "kind": "native",
+              "className": "Field"
+            },
+            "op": {
+              "kind": "enum",
+              "options": [
+                "smooth_union",
+                "union",
+                "subtract",
+                "intersect"
+              ]
+            },
+            "blend": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 0.5,
+              "max": 12,
+              "step": 0.5,
+              "default": 3.5
+            }
+          },
+          "outputs": {
+            "field": {
+              "kind": "native",
+              "className": "Field"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "crown_orb",
+      "type": "code",
+      "position": {
+        "x": 620,
+        "y": 400
+      },
+      "data": {
+        "label": "Crown Sphere",
+        "preset": "shape-sphere",
+        "presetCategory": "Shapes",
+        "code": "type Inputs = { radius: Slider<{ min: 1; max: 48; step: 1; default: 6 }> };\ntype Outputs = { field: RustField };\nfunction generate(inputs: Inputs): Outputs {\n  return { field: Field.sphere(Math.max(1, inputs.radius)) };\n}",
+        "contract": {
+          "inputs": {
+            "radius": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 1,
+              "max": 48,
+              "step": 1,
+              "default": 6
+            }
+          },
+          "outputs": {
+            "field": {
+              "kind": "native",
+              "className": "Field"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "lift_crown",
+      "type": "code",
+      "position": {
+        "x": 920,
+        "y": 360
+      },
+      "data": {
+        "label": "Lift Crown",
+        "preset": "field-transform",
+        "presetCategory": "Shapes",
+        "code": "type Inputs = { field: RustField; x: Slider<{ min: -48; max: 48; step: 1; default: 0 }>; y: Slider<{ min: -48; max: 48; step: 1; default: 26 }>; z: Slider<{ min: -48; max: 48; step: 1; default: 0 }>; rot_x: Slider<{ min: -180; max: 180; step: 15; default: 0 }>; rot_y: Slider<{ min: -180; max: 180; step: 15; default: 0 }>; scale: Slider<{ min: 0.25; max: 3; step: 0.25; default: 1 }> };\ntype Outputs = { field: RustField };\nfunction generate(inputs: Inputs): Outputs {\n  let f = inputs.field;\n  const deg = Math.PI / 180;\n  if (inputs.scale !== 1 && inputs.scale > 0) f = f.scale(inputs.scale);\n  if (inputs.rot_x !== 0 || inputs.rot_y !== 0) f = f.rotate(inputs.rot_x * deg, inputs.rot_y * deg, 0);\n  if (inputs.x !== 0 || inputs.y !== 0 || inputs.z !== 0) f = f.translate(inputs.x, inputs.y, inputs.z);\n  return { field: f };\n}",
+        "contract": {
+          "inputs": {
+            "field": {
+              "kind": "native",
+              "className": "Field"
+            },
+            "x": {
+              "kind": "number",
+              "widget": "slider",
+              "min": -48,
+              "max": 48,
+              "step": 1,
+              "default": 0
+            },
+            "y": {
+              "kind": "number",
+              "widget": "slider",
+              "min": -48,
+              "max": 48,
+              "step": 1,
+              "default": 26
+            },
+            "z": {
+              "kind": "number",
+              "widget": "slider",
+              "min": -48,
+              "max": 48,
+              "step": 1,
+              "default": 0
+            },
+            "rot_x": {
+              "kind": "number",
+              "widget": "slider",
+              "min": -180,
+              "max": 180,
+              "step": 15,
+              "default": 0
+            },
+            "rot_y": {
+              "kind": "number",
+              "widget": "slider",
+              "min": -180,
+              "max": 180,
+              "step": 15,
+              "default": 0
+            },
+            "scale": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 0.25,
+              "max": 3,
+              "step": 0.25,
+              "default": 1
+            }
+          },
+          "outputs": {
+            "field": {
+              "kind": "native",
+              "className": "Field"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "fuse_crown",
+      "type": "code",
+      "position": {
+        "x": 1220,
+        "y": 140
+      },
+      "data": {
+        "label": "Merge Crown",
+        "preset": "field-boolean",
+        "presetCategory": "Shapes",
+        "code": "type Inputs = { a: RustField; b: RustField; op: 'smooth_union' | 'union' | 'subtract' | 'intersect'; blend: Slider<{ min: 0.5; max: 12; step: 0.5; default: 2.5 }> };\ntype Outputs = { field: RustField };\nfunction generate(inputs: Inputs): Outputs {\n  if (inputs.op === 'union') return { field: inputs.a.union(inputs.b) };\n  if (inputs.op === 'subtract') return { field: inputs.a.subtract(inputs.b) };\n  if (inputs.op === 'intersect') return { field: inputs.a.intersect(inputs.b) };\n  return { field: inputs.a.smoothUnion(inputs.b, Math.max(0.1, inputs.blend)) };\n}",
+        "contract": {
+          "inputs": {
+            "a": {
+              "kind": "native",
+              "className": "Field"
+            },
+            "b": {
+              "kind": "native",
+              "className": "Field"
+            },
+            "op": {
+              "kind": "enum",
+              "options": [
+                "smooth_union",
+                "union",
+                "subtract",
+                "intersect"
+              ]
+            },
+            "blend": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 0.5,
+              "max": 12,
+              "step": 0.5,
+              "default": 2.5
+            }
+          },
+          "outputs": {
+            "field": {
+              "kind": "native",
+              "className": "Field"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "displace",
+      "type": "code",
+      "position": {
+        "x": 1520,
+        "y": 140
+      },
+      "data": {
+        "label": "Noise Displace",
+        "preset": "field-displace",
+        "presetCategory": "Shapes",
+        "code": "type Inputs = { field: RustField; scale: Slider<{ min: 0.02; max: 0.25; step: 0.01; default: 0.09 }>; strength: Slider<{ min: 0; max: 12; step: 0.5; default: 1.5 }>; seed: NumberField<{ min: 1; max: 9999; step: 1; default: 21 }> };\ntype Outputs = { field: RustField };\nfunction generate(inputs: Inputs): Outputs {\n  if (inputs.strength <= 0) return { field: inputs.field };\n  const noise = Field.perlin3(Math.max(0.01, inputs.scale), Math.round(inputs.seed), 3);\n  return { field: inputs.field.displace(noise, inputs.strength) };\n}",
+        "contract": {
+          "inputs": {
+            "field": {
+              "kind": "native",
+              "className": "Field"
+            },
+            "scale": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 0.02,
+              "max": 0.25,
+              "step": 0.01,
+              "default": 0.09
+            },
+            "strength": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 0,
+              "max": 12,
+              "step": 0.5,
+              "default": 1.5
+            },
+            "seed": {
+              "kind": "number",
+              "widget": "input",
+              "min": 1,
+              "max": 9999,
+              "step": 1,
+              "default": 21
+            }
+          },
+          "outputs": {
+            "field": {
+              "kind": "native",
+              "className": "Field"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "gradient",
+      "type": "code",
+      "position": {
+        "x": 1520,
+        "y": 380
+      },
+      "data": {
+        "label": "Sunset Gradient",
+        "preset": "mat-gradient",
+        "presetCategory": "Materials",
+        "code": "type Inputs = { color_a: TextField<{ default: '#f97316' }>; color_b: TextField<{ default: '#1e3a8a' }>; family: 'terracotta' | 'concrete' | 'wool' | 'stone' | 'wood'; axis: 'y' | 'x' | 'z'; span: Slider<{ min: 4; max: 64; step: 2; default: 26 }>; dither: Toggle<{ default: true }> };\ntype Outputs = { material: Material };\nfunction generate(inputs: Inputs): Outputs {\n  const s = Math.max(2, inputs.span);\n  return { material: Material.oklabGradient(inputs.color_a, inputs.color_b, { family: inputs.family, axis: inputs.axis, min: -s, max: s, dither: inputs.dither }) };\n}",
+        "contract": {
+          "inputs": {
+            "color_a": {
+              "kind": "string",
+              "default": "#f97316"
+            },
+            "color_b": {
+              "kind": "string",
+              "default": "#1e3a8a"
+            },
+            "family": {
+              "kind": "enum",
+              "options": [
+                "terracotta",
+                "concrete",
+                "wool",
+                "stone",
+                "wood"
+              ]
+            },
+            "axis": {
+              "kind": "enum",
+              "options": [
+                "y",
+                "x",
+                "z"
+              ]
+            },
+            "span": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 4,
+              "max": 64,
+              "step": 2,
+              "default": 26
+            },
+            "dither": {
+              "kind": "boolean",
+              "default": true
+            }
+          },
+          "outputs": {
+            "material": {
+              "kind": "native",
+              "className": "Material"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "voxelize",
+      "type": "code",
+      "position": {
+        "x": 1840,
+        "y": 210
+      },
+      "data": {
+        "label": "Voxelize Shape",
+        "preset": "field-voxelize",
+        "presetCategory": "Shapes",
+        "code": "type Inputs = { field: RustField; material: Material; block: Block<{ default: 'minecraft:stone_bricks' }> };\ntype Outputs = { schematic: Build; blocks: number };\nfunction generate(inputs: Inputs): Outputs {\n  const mat = inputs.material || Material.solid(inputs.block || 'minecraft:stone_bricks');\n  const schematic = inputs.field.voxelize(mat, { name: 'Sculpted Archway' });\n  return { schematic, blocks: schematic.blockCount() };\n}",
+        "contract": {
+          "inputs": {
+            "field": {
+              "kind": "native",
+              "className": "Field"
+            },
+            "material": {
+              "kind": "native",
+              "className": "Material"
+            },
+            "block": {
+              "kind": "block",
+              "default": "minecraft:stone_bricks"
+            }
+          },
+          "outputs": {
+            "schematic": {
+              "kind": "schematic"
+            },
+            "blocks": {
+              "kind": "number"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "out_schematic",
+      "type": "output",
+      "position": {
+        "x": 2160,
+        "y": 210
+      },
+      "data": {
+        "label": "schematic",
+        "dataType": "schematic"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "source": "ring_radius",
+      "sourceHandle": "output",
+      "target": "arch_ring",
+      "targetHandle": "major_r"
+    },
+    {
+      "id": "e2",
+      "source": "thickness",
+      "sourceHandle": "output",
+      "target": "arch_ring",
+      "targetHandle": "minor_r"
+    },
+    {
+      "id": "e3",
+      "source": "arch_ring",
+      "sourceHandle": "field",
+      "target": "stand_arch",
+      "targetHandle": "field"
+    },
+    {
+      "id": "e4",
+      "source": "plinth_box",
+      "sourceHandle": "field",
+      "target": "lower_plinth",
+      "targetHandle": "field"
+    },
+    {
+      "id": "e5",
+      "source": "stand_arch",
+      "sourceHandle": "field",
+      "target": "fuse_base",
+      "targetHandle": "a"
+    },
+    {
+      "id": "e6",
+      "source": "lower_plinth",
+      "sourceHandle": "field",
+      "target": "fuse_base",
+      "targetHandle": "b"
+    },
+    {
+      "id": "e7",
+      "source": "crown_orb",
+      "sourceHandle": "field",
+      "target": "lift_crown",
+      "targetHandle": "field"
+    },
+    {
+      "id": "e8",
+      "source": "fuse_base",
+      "sourceHandle": "field",
+      "target": "fuse_crown",
+      "targetHandle": "a"
+    },
+    {
+      "id": "e9",
+      "source": "lift_crown",
+      "sourceHandle": "field",
+      "target": "fuse_crown",
+      "targetHandle": "b"
+    },
+    {
+      "id": "e10",
+      "source": "fuse_crown",
+      "sourceHandle": "field",
+      "target": "displace",
+      "targetHandle": "field"
+    },
+    {
+      "id": "e11",
+      "source": "carve_strength",
+      "sourceHandle": "output",
+      "target": "displace",
+      "targetHandle": "strength"
+    },
+    {
+      "id": "e12",
+      "source": "block_family",
+      "sourceHandle": "output",
+      "target": "gradient",
+      "targetHandle": "family"
+    },
+    {
+      "id": "e13",
+      "source": "displace",
+      "sourceHandle": "field",
+      "target": "voxelize",
+      "targetHandle": "field"
+    },
+    {
+      "id": "e14",
+      "source": "gradient",
+      "sourceHandle": "material",
+      "target": "voxelize",
+      "targetHandle": "material"
+    },
+    {
+      "id": "e15",
+      "source": "voxelize",
+      "sourceHandle": "schematic",
+      "target": "out_schematic",
+      "targetHandle": "input"
+    }
+  ],
+  "interface": {
+    "version": 1,
+    "inputs": [
+      {
+        "section": {
+          "id": "archway-controls",
+          "label": "Archway & Finish",
+          "description": "Live shape proportions and gradient material controls.",
+          "items": [
+            {
+              "field": "ring_radius"
+            },
+            {
+              "field": "thickness"
+            },
+            {
+              "field": "carve_strength"
+            },
+            {
+              "field": "block_family"
+            }
+          ]
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "field": "out_schematic"
+      }
+    ]
+  }
+}

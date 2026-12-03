@@ -1,7 +1,9 @@
-//! Format 3 DAG executor with wave-grouped Kahn topological sort, per-node content-hash
-//! memoization, native Rust preset fast-path, and QuickJS-NG script execution.
+//! Format 3 DAG executor with wave-grouped Kahn topological sort, whole-run deadline,
+//! cooperative cancellation, Rust-side allocation caps, per-node content-hash memoization,
+//! per-node trace value previews, per-node progress events, and QuickJS-NG + native execution.
 
 use crate::doc::{FlowDocument, FlowEdge, FlowNode};
+use crate::error::{FlowError, RunGuard};
 use crate::export::{decode_image_bytes, export_value};
 use crate::js::{JsRuntime, SandboxLimits};
 use crate::presets::try_execute_native_preset;
@@ -15,25 +17,43 @@ use nucleation::formats::manager;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-/// Execution configuration for `FlowEngine::run`.
+/// Execution configuration and resource caps for `FlowEngine`.
 #[derive(Clone, Debug)]
 pub struct EngineOptions {
-    /// Per-node JS execution timeout (default: 30 seconds).
+    /// Whole-run wall-clock deadline in milliseconds (default: 30,000 ms; 0 = unlimited).
     pub timeout_ms: u64,
-    /// Hard JS heap memory limit in bytes (default: 256 MiB).
+    /// Hard QuickJS heap memory limit in bytes (default: 256 MiB).
     pub max_memory_bytes: usize,
-    /// Hard JS stack size in bytes (default: 8 MiB).
+    /// Hard QuickJS call stack size in bytes (default: 8 MiB).
     pub max_stack_bytes: usize,
+    /// Maximum blocks permitted in a single `UniversalSchematic` build (default: 2,000,000).
+    pub max_blocks_per_build: usize,
+    /// Maximum cells permitted in a single `Grid2D` (`width * height`, default: 4096 * 4096).
+    pub max_grid_cells: usize,
+    /// Maximum size of any single exported artifact in bytes (default: 16 MiB).
+    pub max_artifact_bytes: usize,
+    /// Maximum cumulative Rust-side host allocations per run in bytes (default: 128 MiB).
+    pub max_total_host_bytes: usize,
+    /// Maximum raw input/asset byte payload size (default: 16 MiB).
+    pub max_asset_bytes: usize,
+    /// Maximum node executions per run, including `repeat`/`map` subgraph iterations (default: 5,000).
+    pub max_node_executions: usize,
+    /// Maximum serialized JSON summary bytes stored per node in `NodeTrace.value` (default: 16 KiB).
+    pub max_trace_value_bytes: usize,
+    /// Cooperative cancellation flag checked between nodes, in `repeat`/`map`, native presets,
+    /// simulation ticks, and the QuickJS interrupt handler.
+    pub cancel: Option<Arc<AtomicBool>>,
     /// Enable per-node content-hash memoization across runs (default: true).
     pub use_cache: bool,
     /// Enable native Rust fast-path for unmodified visual preset nodes (default: true).
     pub use_native_presets: bool,
     /// Validate inputs against the flow interface before running (default: true).
     pub validate_inputs: bool,
-    /// Record per-node trace entries (default: true).
+    /// Record per-node trace entries including bounded value summaries (default: true).
     pub trace: bool,
 }
 
@@ -44,6 +64,14 @@ impl Default for EngineOptions {
             timeout_ms: limits.timeout_ms,
             max_memory_bytes: limits.max_memory_bytes,
             max_stack_bytes: limits.max_stack_bytes,
+            max_blocks_per_build: 2_000_000,
+            max_grid_cells: 4096 * 4096,
+            max_artifact_bytes: 16 * 1024 * 1024,
+            max_total_host_bytes: 128 * 1024 * 1024,
+            max_asset_bytes: 16 * 1024 * 1024,
+            max_node_executions: 5_000,
+            max_trace_value_bytes: 16 * 1024,
+            cancel: None,
             use_cache: true,
             use_native_presets: true,
             validate_inputs: true,
@@ -52,7 +80,7 @@ impl Default for EngineOptions {
     }
 }
 
-/// Per-node execution trace telemetry.
+/// Per-node execution trace telemetry (compatible with `flow-studio` live node previews).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeTrace {
     pub node_id: String,
@@ -62,6 +90,8 @@ pub struct NodeTrace {
     pub ms: f64,
     pub cached: bool,
     pub native_fast_path: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -76,6 +106,7 @@ pub struct RunStats {
     pub nodes_cached: usize,
     pub nodes_native: usize,
     pub wave_count: usize,
+    pub host_bytes_used: usize,
 }
 
 /// Complete result returned by `FlowEngine::run`.
@@ -101,6 +132,7 @@ impl ExecutionResult {
             "stats": self.stats,
             "trace": self.trace,
             "logs": self.logs,
+            "progress": self.progress,
             "validation_issues": self.validation_issues,
         })
     }
@@ -147,9 +179,10 @@ impl MemoCache {
             && !self.order.is_empty()
         {
             if let Some(oldest) = self.order.pop_front()
-                && let Some(removed) = self.entries.remove(&oldest) {
-                    self.total_weight = self.total_weight.saturating_sub(removed.weight);
-                }
+                && let Some(removed) = self.entries.remove(&oldest)
+            {
+                self.total_weight = self.total_weight.saturating_sub(removed.weight);
+            }
         }
         self.total_weight += weight;
         self.order.push_back(key);
@@ -170,40 +203,46 @@ pub struct FlowEngine {
     ts_cache: TsCompilerCache,
     memo: MemoCache,
     default_providers: Arc<DefaultHostProviders>,
+    active_providers: Arc<dyn HostProviders>,
     options: EngineOptions,
 }
 
 impl FlowEngine {
     /// Create a new `FlowEngine` with default options and offline `DefaultHostProviders`.
-    pub fn new() -> Result<Self, String> {
+    pub fn new() -> Result<Self, FlowError> {
         Self::with_options(EngineOptions::default())
     }
 
     /// Create a new `FlowEngine` with custom resource limits & options.
-    pub fn with_options(options: EngineOptions) -> Result<Self, String> {
+    pub fn with_options(options: EngineOptions) -> Result<Self, FlowError> {
         let default_providers = Arc::new(DefaultHostProviders::new());
+        let active_providers: Arc<dyn HostProviders> = default_providers.clone();
         let limits = SandboxLimits {
             timeout_ms: options.timeout_ms,
             max_memory_bytes: options.max_memory_bytes,
             max_stack_bytes: options.max_stack_bytes,
         };
-        let js = JsRuntime::new(default_providers.clone(), &limits)?;
+        let js = JsRuntime::new(Arc::clone(&active_providers), &limits)?;
         Ok(Self {
             js,
             ts_cache: TsCompilerCache::new(),
             memo: MemoCache::new(128, 4_000_000),
             default_providers,
+            active_providers,
             options,
         })
     }
 
-    /// Install a custom `HostProviders` implementation (e.g., HTTP skin fetcher, Schemati API, mod logger).
+    /// Install a custom `HostProviders` implementation (e.g., HTTP skin fetcher, Schemati API, progress listener).
     pub fn set_providers(&mut self, providers: Arc<dyn HostProviders>) {
+        self.active_providers = Arc::clone(&providers);
         self.js.set_providers(providers);
     }
 
-    /// Update engine options.
+    /// Update engine options (also updates QuickJS heap & stack limits immediately).
     pub fn set_options(&mut self, options: EngineOptions) {
+        self.js
+            .set_limits(options.max_memory_bytes, options.max_stack_bytes);
         self.options = options;
     }
 
@@ -212,32 +251,42 @@ impl FlowEngine {
         self.memo.clear();
     }
 
+    fn make_run_guard(&self) -> Arc<RunGuard> {
+        Arc::new(RunGuard::new(
+            self.options.timeout_ms,
+            self.options.cancel.clone(),
+            self.options.max_blocks_per_build,
+            self.options.max_grid_cells,
+            self.options.max_artifact_bytes,
+            self.options.max_total_host_bytes,
+            self.options.max_asset_bytes,
+            self.options.max_node_executions,
+        ))
+    }
+
     /// Execute a Format 3 `FlowDocument` with JSON inputs.
     pub fn run(
         &mut self,
         doc: &FlowDocument,
         raw_inputs: &Map<String, Value>,
-    ) -> Result<ExecutionResult, String> {
+    ) -> Result<ExecutionResult, FlowError> {
         let total_start = Instant::now();
         let _ = self.default_providers.take_logs();
         let _ = self.default_providers.take_progress();
+        let guard = self.make_run_guard();
+        guard.check()?;
 
         let iface_fields = doc.normalized_inputs();
-        let (validated_json, validation_issues) = if self.options.validate_inputs && !iface_fields.is_empty() {
-            let v = validate_inputs(&iface_fields, raw_inputs);
-            if !v.ok {
-                let summary = v
-                    .issues
-                    .iter()
-                    .map(|i| format!("{}: {}", i.field, i.message))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                return Err(format!("Input validation failed: {summary}"));
-            }
-            (v.values, v.issues)
-        } else {
-            (raw_inputs.clone(), Vec::new())
-        };
+        let (validated_json, validation_issues) =
+            if self.options.validate_inputs && !iface_fields.is_empty() {
+                let v = validate_inputs(&iface_fields, raw_inputs);
+                if !v.ok {
+                    return Err(FlowError::validation(v.issues));
+                }
+                (v.values, v.issues)
+            } else {
+                (raw_inputs.clone(), Vec::new())
+            };
 
         let mut external_inputs = IndexMap::with_capacity(validated_json.len());
         for (k, v) in validated_json {
@@ -252,6 +301,7 @@ impl FlowEngine {
         let outputs = self.execute_graph(
             doc,
             &external_inputs,
+            &guard,
             &mut trace,
             &mut stats,
             &mut pointer_tokens,
@@ -259,6 +309,7 @@ impl FlowEngine {
         )?;
         stats.run_ms = run_start.elapsed().as_secs_f64() * 1000.0;
         stats.total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+        stats.host_bytes_used = guard.host_bytes_used();
 
         Ok(ExecutionResult {
             outputs,
@@ -270,15 +321,17 @@ impl FlowEngine {
         })
     }
 
-    /// Execute a Format 3 `FlowDocument` with typed `FlowValue` inputs (useful for subgraphs or Rust callers).
+    /// Execute a Format 3 `FlowDocument` with typed `FlowValue` inputs.
     pub fn run_typed(
         &mut self,
         doc: &FlowDocument,
         inputs: &IndexMap<String, FlowValue>,
-    ) -> Result<ExecutionResult, String> {
+    ) -> Result<ExecutionResult, FlowError> {
         let total_start = Instant::now();
         let _ = self.default_providers.take_logs();
         let _ = self.default_providers.take_progress();
+        let guard = self.make_run_guard();
+        guard.check()?;
 
         let mut trace = IndexMap::new();
         let mut stats = RunStats::default();
@@ -288,6 +341,7 @@ impl FlowEngine {
         let outputs = self.execute_graph(
             doc,
             inputs,
+            &guard,
             &mut trace,
             &mut stats,
             &mut pointer_tokens,
@@ -295,6 +349,7 @@ impl FlowEngine {
         )?;
         stats.run_ms = run_start.elapsed().as_secs_f64() * 1000.0;
         stats.total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+        stats.host_bytes_used = guard.host_bytes_used();
 
         Ok(ExecutionResult {
             outputs,
@@ -306,17 +361,22 @@ impl FlowEngine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_graph(
         &mut self,
         doc: &FlowDocument,
         external_inputs: &IndexMap<String, FlowValue>,
+        guard: &Arc<RunGuard>,
         trace: &mut IndexMap<String, NodeTrace>,
         stats: &mut RunStats,
         pointer_tokens: &mut HashMap<usize, u64>,
         depth: usize,
-    ) -> Result<IndexMap<String, FlowValue>, String> {
+    ) -> Result<IndexMap<String, FlowValue>, FlowError> {
+        guard.check()?;
         if depth > 16 {
-            return Err("Subgraph nesting depth limit (16) exceeded".to_owned());
+            return Err(FlowError::limit_exceeded(
+                "Subgraph nesting depth limit (16) exceeded",
+            ));
         }
 
         let waves = topo_sort_waves(&doc.nodes, &doc.edges)?;
@@ -333,11 +393,22 @@ impl FlowEngine {
             *outgoing_count.entry(e.source.as_str()).or_insert(0) += 1;
         }
 
-        // node_id -> { port_name -> FlowValue }
+        // Count top-level executable nodes for per-node progress reporting ("node X of Y").
+        let total_progress_nodes = if depth == 0 {
+            doc.nodes
+                .iter()
+                .filter(|n| is_executable_node_type(n.node_type.as_str()))
+                .count()
+        } else {
+            0
+        };
+        let mut completed_progress_nodes = 0usize;
+
         let mut node_outputs: HashMap<String, IndexMap<String, FlowValue>> = HashMap::new();
 
         for wave in waves {
             for node_id in wave {
+                guard.check()?;
                 let Some(&node) = node_map.get(node_id.as_str()) else {
                     continue;
                 };
@@ -346,11 +417,28 @@ impl FlowEngine {
                     continue;
                 }
 
+                let is_exec = is_executable_node_type(ntype);
+                if is_exec {
+                    guard.record_node_execution()?;
+                    if depth == 0 && total_progress_nodes > 0 {
+                        let step_num = completed_progress_nodes + 1;
+                        let pct = ((completed_progress_nodes as f64) / (total_progress_nodes as f64))
+                            * 100.0;
+                        self.active_providers.on_progress(
+                            pct,
+                            &format!(
+                                "node {step_num} of {total_progress_nodes}: {}",
+                                node.label()
+                            ),
+                        );
+                    }
+                }
+
                 let t0 = Instant::now();
                 let mut cached = false;
                 let mut native_fast_path = false;
 
-                let result_ports: Result<IndexMap<String, FlowValue>, String> = match ntype {
+                let result_ports: Result<IndexMap<String, FlowValue>, FlowError> = match ntype {
                     "input" | "file_input" => {
                         let val = eval_input_node(node, external_inputs);
                         let mut m = IndexMap::with_capacity(2);
@@ -369,7 +457,7 @@ impl FlowEngine {
                         m.insert("output".to_owned(), val);
                         Ok(m)
                     }
-                    "asset" => eval_asset_node(node),
+                    "asset" => eval_asset_node(node, guard),
                     "preview" | "viewer" | "reroute" | "inspect" => {
                         let val = resolve_first_input(node, &incoming, &node_map, &node_outputs)
                             .unwrap_or(FlowValue::Null);
@@ -441,13 +529,13 @@ impl FlowEngine {
                             self.execute_graph(
                                 &subdoc,
                                 &in_map,
+                                guard,
                                 trace,
                                 stats,
                                 pointer_tokens,
                                 depth + 1,
                             )
                         } else {
-                            // Simple ternary fallback when branch uses wired `then`/`else` ports instead of subgraphs
                             let key = if cond { "then" } else { "else" };
                             let v = in_map.get(key).cloned().unwrap_or(FlowValue::Null);
                             let mut m = IndexMap::with_capacity(1);
@@ -458,18 +546,23 @@ impl FlowEngine {
                     "group" => {
                         let in_map = gather_node_inputs(node, &incoming, &node_map, &node_outputs);
                         let Some(subdoc) = node.subgraph("subgraph") else {
-                            return Err(format!("group node '{}' missing subgraph", node.id));
+                            return Err(FlowError::invalid_graph(format!(
+                                "group node '{}' missing subgraph",
+                                node.id
+                            )));
                         };
                         let mut sub_inputs = in_map.clone();
                         for bp in node.boundary_ports("groupInputs") {
                             if !sub_inputs.contains_key(&bp.name)
-                                && let Some(def) = bp.default {
-                                    sub_inputs.insert(bp.name, FlowValue::from_json(def));
-                                }
+                                && let Some(def) = bp.default
+                            {
+                                sub_inputs.insert(bp.name, FlowValue::from_json(def));
+                            }
                         }
                         let sub_out = self.execute_graph(
                             &subdoc,
                             &sub_inputs,
+                            guard,
                             trace,
                             stats,
                             pointer_tokens,
@@ -494,7 +587,10 @@ impl FlowEngine {
                     "map" => {
                         let in_map = gather_node_inputs(node, &incoming, &node_map, &node_outputs);
                         let Some(subdoc) = node.subgraph("subgraph") else {
-                            return Err(format!("map node '{}' missing subgraph", node.id));
+                            return Err(FlowError::invalid_graph(format!(
+                                "map node '{}' missing subgraph",
+                                node.id
+                            )));
                         };
                         let result_port = node.data_str("resultPort").unwrap_or("result");
                         let list = match in_map.get("list").or_else(|| in_map.get("items")) {
@@ -503,12 +599,14 @@ impl FlowEngine {
                         };
                         let mut results = Vec::with_capacity(list.len());
                         for (idx, item) in list.into_iter().enumerate() {
+                            guard.check()?;
                             let mut iter_in = in_map.clone();
                             iter_in.insert("item".to_owned(), item);
                             iter_in.insert("index".to_owned(), FlowValue::Number(idx as f64));
                             let sub_out = self.execute_graph(
                                 &subdoc,
                                 &iter_in,
+                                guard,
                                 trace,
                                 stats,
                                 pointer_tokens,
@@ -530,7 +628,10 @@ impl FlowEngine {
                     "repeat" => {
                         let in_map = gather_node_inputs(node, &incoming, &node_map, &node_outputs);
                         let Some(subdoc) = node.subgraph("subgraph") else {
-                            return Err(format!("repeat node '{}' missing subgraph", node.id));
+                            return Err(FlowError::invalid_graph(format!(
+                                "repeat node '{}' missing subgraph",
+                                node.id
+                            )));
                         };
                         let default_count = node.data_f64("defaultCount").unwrap_or(3.0);
                         let max_iters = node
@@ -550,12 +651,14 @@ impl FlowEngine {
                             .cloned()
                             .unwrap_or(FlowValue::Null);
                         for i in 0..iters {
+                            guard.check()?;
                             let mut iter_in = in_map.clone();
                             iter_in.insert("state".to_owned(), state);
                             iter_in.insert("index".to_owned(), FlowValue::Number(i as f64));
                             let sub_out = self.execute_graph(
                                 &subdoc,
                                 &iter_in,
+                                guard,
                                 trace,
                                 stats,
                                 pointer_tokens,
@@ -581,7 +684,9 @@ impl FlowEngine {
                             .data_str("filename")
                             .or_else(|| node.data_str("label"))
                             .unwrap_or(&node.id);
-                        let art = export_value(&val, fmt, stem)?;
+                        let art = export_value(&val, fmt, stem).map_err(FlowError::export)?;
+                        guard.check_artifact_bytes(art.data.len())?;
+                        guard.reserve_host_bytes(art.data.len())?;
                         let mut m = IndexMap::with_capacity(2);
                         m.insert("file".to_owned(), FlowValue::Artifact(Arc::new(art.clone())));
                         m.insert("output".to_owned(), FlowValue::Artifact(Arc::new(art)));
@@ -597,7 +702,6 @@ impl FlowEngine {
                             || code.contains("Date.now")
                             || code.contains("Schemati.");
 
-                        // Compute deterministic memoization key from node ID + code + input fingerprints
                         let cache_key = if self.options.use_cache && !non_det {
                             compute_node_cache_key(&node.id, code, &in_map, pointer_tokens)
                         } else {
@@ -616,6 +720,7 @@ impl FlowEngine {
                                     node,
                                     code,
                                     &in_map,
+                                    guard,
                                     &mut native_fast_path,
                                     stats,
                                 );
@@ -630,36 +735,46 @@ impl FlowEngine {
                                 node,
                                 code,
                                 &in_map,
+                                guard,
                                 &mut native_fast_path,
                                 stats,
                             )
                         }
                     }
-                    other => Err(format!("Unsupported Flow node type '{other}' (node '{}')", node.id)),
+                    other => Err(FlowError::invalid_graph(format!(
+                        "Unsupported Flow node type '{other}' (node '{}')",
+                        node.id
+                    ))),
                 };
 
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 match result_ports {
                     Ok(ports) => {
-                        if matches!(
-                            ntype,
-                            "code"
-                                | "script"
-                                | "export"
-                                | "bundle"
-                                | "unbundle"
-                                | "switch"
-                                | "branch"
-                                | "group"
-                                | "map"
-                                | "repeat"
-                        ) {
+                        if is_exec {
                             stats.nodes_executed += 1;
                             if native_fast_path {
                                 stats.nodes_native += 1;
                             }
+                            if depth == 0 && total_progress_nodes > 0 {
+                                completed_progress_nodes += 1;
+                                let pct = ((completed_progress_nodes as f64)
+                                    / (total_progress_nodes as f64))
+                                    * 100.0;
+                                self.active_providers.on_progress(
+                                    pct,
+                                    &format!(
+                                        "completed node {completed_progress_nodes} of {total_progress_nodes}: {}",
+                                        node.label()
+                                    ),
+                                );
+                            }
                         }
                         if depth == 0 && self.options.trace {
+                            let val_summary = summarize_node_ports(
+                                ntype,
+                                &ports,
+                                self.options.max_trace_value_bytes,
+                            );
                             trace.insert(
                                 node.id.clone(),
                                 NodeTrace {
@@ -670,6 +785,7 @@ impl FlowEngine {
                                     ms: elapsed_ms,
                                     cached,
                                     native_fast_path,
+                                    value: Some(val_summary),
                                     error: None,
                                 },
                             );
@@ -677,6 +793,7 @@ impl FlowEngine {
                         node_outputs.insert(node.id.clone(), ports);
                     }
                     Err(err) => {
+                        let err = err.with_node(&node.id, &node.label());
                         if depth == 0 && self.options.trace {
                             trace.insert(
                                 node.id.clone(),
@@ -688,11 +805,12 @@ impl FlowEngine {
                                     ms: elapsed_ms,
                                     cached,
                                     native_fast_path,
-                                    error: Some(err.clone()),
+                                    value: None,
+                                    error: Some(err.message.clone()),
                                 },
                             );
                         }
-                        return Err(format!("Node '{}' ({}): {err}", node.label(), node.id));
+                        return Err(err);
                     }
                 }
             }
@@ -768,24 +886,81 @@ impl FlowEngine {
         node: &FlowNode,
         code: &str,
         inputs: &IndexMap<String, FlowValue>,
+        guard: &Arc<RunGuard>,
         native_fast_path: &mut bool,
         stats: &mut RunStats,
-    ) -> Result<IndexMap<String, FlowValue>, String> {
+    ) -> Result<IndexMap<String, FlowValue>, FlowError> {
+        guard.check()?;
         if self.options.use_native_presets
-            && let Some(native_out) = try_execute_native_preset(node, inputs)? {
-                *native_fast_path = true;
-                return Ok(native_out);
-            }
+            && let Some(native_out) = try_execute_native_preset(node, inputs, guard)?
+        {
+            *native_fast_path = true;
+            return Ok(native_out);
+        }
         let ct0 = Instant::now();
-        let compiled = self.ts_cache.compile_node(code)?;
+        let compiled = self
+            .ts_cache
+            .compile_node(code)
+            .map_err(FlowError::compile)?;
         stats.compile_ms += ct0.elapsed().as_secs_f64() * 1000.0;
-        self.js.execute_node(
-            &node.label(),
-            &compiled,
-            inputs,
-            Duration::from_millis(self.options.timeout_ms),
-        )
+        self.js
+            .execute_node(&node.label(), &compiled, inputs, Arc::clone(guard))
     }
+}
+
+fn is_executable_node_type(ntype: &str) -> bool {
+    matches!(
+        ntype,
+        "code"
+            | "script"
+            | "export"
+            | "bundle"
+            | "unbundle"
+            | "switch"
+            | "branch"
+            | "group"
+            | "map"
+            | "repeat"
+            | "asset"
+    )
+}
+
+fn summarize_node_ports(
+    ntype: &str,
+    ports: &IndexMap<String, FlowValue>,
+    max_bytes: usize,
+) -> Value {
+    if matches!(
+        ntype,
+        "input"
+            | "file_input"
+            | "constant"
+            | "asset"
+            | "preview"
+            | "viewer"
+            | "reroute"
+            | "inspect"
+            | "output"
+            | "switch"
+            | "export"
+    ) {
+        if let Some(v) = ports
+            .get("file")
+            .or_else(|| ports.get("value"))
+            .or_else(|| ports.get("output"))
+            .or_else(|| ports.values().next())
+        {
+            return v.to_bounded_json_summary(max_bytes);
+        }
+        return Value::Null;
+    }
+    if ports.len() == 1
+        && let Some((k, v)) = ports.iter().next()
+        && matches!(k.as_str(), "output" | "value")
+    {
+        return v.to_bounded_json_summary(max_bytes);
+    }
+    FlowValue::Object(ports.clone()).to_bounded_json_summary(max_bytes)
 }
 
 fn eval_input_node(node: &FlowNode, external_inputs: &IndexMap<String, FlowValue>) -> FlowValue {
@@ -815,15 +990,30 @@ fn eval_input_node(node: &FlowNode, external_inputs: &IndexMap<String, FlowValue
     FlowValue::Null
 }
 
-fn eval_asset_node(node: &FlowNode) -> Result<IndexMap<String, FlowValue>, String> {
+fn eval_asset_node(
+    node: &FlowNode,
+    guard: &RunGuard,
+) -> Result<IndexMap<String, FlowValue>, FlowError> {
+    guard.check()?;
     let b64 = node
         .data_str("base64")
         .or_else(|| node.data_str("data"))
         .unwrap_or("");
+    let est_bytes = (b64.len() / 4).saturating_mul(3);
+    guard.check_asset_bytes(est_bytes)?;
+
     let clean: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(clean)
-        .map_err(|e| format!("asset base64 decode failed: {e}"))?;
+        .map_err(|e| FlowError::asset(format!("asset base64 decode failed: {e}")))?;
+    if bytes.len() > guard.max_asset_bytes {
+        return Err(guard.trip(FlowError::asset(format!(
+            "Decoded asset ({} bytes) exceeds max_asset_bytes ({})",
+            bytes.len(),
+            guard.max_asset_bytes
+        ))));
+    }
+
     let kind = node
         .data_str("assetType")
         .or_else(|| node.data_str("kind"))
@@ -832,12 +1022,19 @@ fn eval_asset_node(node: &FlowNode) -> Result<IndexMap<String, FlowValue>, Strin
     let val = match kind.as_str() {
         "schematic" | "schem" | "litematic" => {
             let mgr = manager::get_manager();
-            let guard = mgr.lock().map_err(|e| e.to_string())?;
-            let schem = guard.read(&bytes).map_err(|e| e.to_string())?;
+            let lock = mgr
+                .lock()
+                .map_err(|e| FlowError::asset(format!("format manager lock poisoned: {e}")))?;
+            let limits = guard.decode_limits();
+            let schem = lock
+                .read_bounded(&bytes, &limits)
+                .map_err(|e| FlowError::asset(format!("bounded schematic decode failed: {e}")))?;
+            guard.check_blocks(schem.total_blocks().max(0) as usize)?;
             FlowValue::Schematic(Arc::new(schem))
         }
         "image" | "png" => {
-            let img = decode_image_bytes(&bytes, None)?;
+            let img = decode_image_bytes(&bytes, None).map_err(FlowError::asset)?;
+            guard.check_grid_dims(img.width as usize, img.height as usize)?;
             FlowValue::Image(Arc::new(img))
         }
         _ => FlowValue::Bytes(Arc::new(bytes)),
@@ -857,7 +1054,6 @@ fn gather_node_inputs(
     let mut out = IndexMap::new();
     let contract = node.code_contract();
 
-    // 1. Seed defaults from contract inputs and any inline `data.values` / `data.params` overrides
     for (name, ty) in &contract.inputs {
         let def = ty.default_json_value();
         if !def.is_null() {
@@ -874,7 +1070,6 @@ fn gather_node_inputs(
         }
     }
 
-    // 2. Overlay wired edges (resolving passthrough nodes up to 32 hops)
     if let Some(edges) = incoming.get(node.id.as_str()) {
         for edge in edges {
             let target_port = edge
@@ -917,17 +1112,18 @@ fn resolve_edge_value(
             src_node.node_type.as_str(),
             "preview" | "viewer" | "reroute" | "inspect"
         )
-            && let Some(up_edge) = incoming
-                .get(src_node.id.as_str())
-                .and_then(|list| list.first())
-            {
-                return resolve_edge_value(up_edge, incoming, node_map, node_outputs, hops + 1);
-            }
+        && let Some(up_edge) = incoming
+            .get(src_node.id.as_str())
+            .and_then(|list| list.first())
+    {
+        return resolve_edge_value(up_edge, incoming, node_map, node_outputs, hops + 1);
+    }
     let ports = node_outputs.get(&edge.source)?;
     if let Some(handle) = edge.source_handle.as_deref().filter(|s| !s.is_empty())
-        && let Some(v) = ports.get(handle) {
-            return Some(v.clone());
-        }
+        && let Some(v) = ports.get(handle)
+    {
+        return Some(v.clone());
+    }
     ports
         .get("output")
         .or_else(|| ports.get("value"))
@@ -936,8 +1132,11 @@ fn resolve_edge_value(
 }
 
 /// Wave-grouped Kahn topological sort over all nodes in the graph.
-/// Returns `Err` if a cycle is detected.
-pub fn topo_sort_waves(nodes: &[FlowNode], edges: &[FlowEdge]) -> Result<Vec<Vec<String>>, String> {
+/// Returns `Err(FlowError { code: ErrorCode::CycleDetected, .. })` if a cycle is detected.
+pub fn topo_sort_waves(
+    nodes: &[FlowNode],
+    edges: &[FlowEdge],
+) -> Result<Vec<Vec<String>>, FlowError> {
     let mut in_degree: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
     let mut adj: HashMap<&str, Vec<&str>> = HashMap::with_capacity(nodes.len());
 
@@ -948,7 +1147,9 @@ pub fn topo_sort_waves(nodes: &[FlowNode], edges: &[FlowEdge]) -> Result<Vec<Vec
 
     for e in edges {
         if in_degree.contains_key(e.source.as_str()) && in_degree.contains_key(e.target.as_str()) {
-            adj.entry(e.source.as_str()).or_default().push(e.target.as_str());
+            adj.entry(e.source.as_str())
+                .or_default()
+                .push(e.target.as_str());
             *in_degree.get_mut(e.target.as_str()).unwrap() += 1;
         }
     }
@@ -979,7 +1180,7 @@ pub fn topo_sort_waves(nodes: &[FlowNode], edges: &[FlowEdge]) -> Result<Vec<Vec
     }
 
     if visited != nodes.len() {
-        return Err("Flow graph contains a cycle".to_owned());
+        return Err(FlowError::cycle("Flow graph contains a cycle"));
     }
     Ok(waves)
 }

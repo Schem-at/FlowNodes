@@ -62,8 +62,8 @@ fn configure_studio_theme(cx: &mut gpui::App) {
     gpui_component::Theme::update(cx, |theme| {
         theme.font_family = crate::theme::FONT_SANS.into();
         theme.mono_font_family = crate::theme::FONT_MONO.into();
-        theme.colors.border = gpui::rgba(crate::theme::BORDER_SUBTLE).into();
-        theme.colors.drag_border = gpui::rgba(crate::theme::TAB_ACTIVE_INDICATOR).into();
+        theme.colors.border = gpui::rgba(crate::theme::border_subtle()).into();
+        theme.colors.drag_border = gpui::rgba(crate::theme::tab_active_indicator()).into();
     });
 }
 
@@ -162,6 +162,8 @@ pub fn run_native() {
 thread_local! {
     static APP_HANDLE: std::cell::RefCell<Option<gpui::ApplicationHandle>> =
         const { std::cell::RefCell::new(None) };
+    static STUDIO_ENTITY: std::cell::RefCell<Option<gpui::WeakEntity<crate::app::FlowStudioView>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Official `gpui_web` WASM entrypoint for Flow Web SPA (`/studio/index.html`).
@@ -185,6 +187,10 @@ pub fn start_flow_studio() -> Result<(), wasm_bindgen::JsValue> {
 
         cx.open_window(gpui::WindowOptions::default(), |window, cx| {
             let studio = cx.new(|cx| crate::app::FlowStudioView::new_web(window, cx));
+            let weak = studio.downgrade();
+            STUDIO_ENTITY.with(|cell| {
+                *cell.borrow_mut() = Some(weak);
+            });
             cx.new(|cx| gpui_component::Root::new(studio, window, cx))
         })
         .expect("Failed to open Flow Studio web window");
@@ -195,4 +201,29 @@ pub fn start_flow_studio() -> Result<(), wasm_bindgen::JsValue> {
         *cell.borrow_mut() = Some(handle);
     });
     Ok(())
+}
+
+/// Dynamically update Flow Studio's theme (`"dark"` | `"light"`) and optional JSON hex color
+/// overrides (`'{"bgApp":"#ffffff","canvasBg":"#f5f5f7"}'`) at runtime from the host SPA.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn set_flow_studio_theme(mode: &str, overrides_json: Option<String>) {
+    let parsed_mode = crate::theme::StudioThemeMode::parse(mode);
+    let overrides: Option<serde_json::Map<String, serde_json::Value>> = overrides_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
+    crate::theme::set_theme(parsed_mode, overrides.as_ref());
+    APP_HANDLE.with(|app_cell| {
+        if let Some(handle) = app_cell.borrow().as_ref() {
+            let _ = handle.update(|cx| {
+                STUDIO_ENTITY.with(|ent_cell| {
+                    if let Some(weak) = ent_cell.borrow().as_ref() {
+                        let _ = weak.update(cx, |studio, cx| {
+                            studio.apply_studio_theme(parsed_mode, overrides.as_ref(), cx);
+                        });
+                    }
+                });
+            });
+        }
+    });
 }

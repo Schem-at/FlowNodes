@@ -3,6 +3,7 @@
 
 pub(crate) mod host;
 
+use crate::error::{FlowError, RunGuard};
 use crate::providers::HostProviders;
 use crate::ts::CompiledNodeCode;
 use crate::value::{fnv_hash_str, Artifact, FlowValue, RgbaImage};
@@ -15,9 +16,7 @@ use rquickjs::{
 };
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 const PRELUDE_JS: &str = include_str!("prelude.js");
 
@@ -47,42 +46,39 @@ pub struct JsRuntime {
     runtime: Runtime,
     context: Context,
     store: Rc<RefCell<HostStore>>,
-    deadline: Arc<Mutex<Option<Instant>>>,
-    timed_out: Arc<AtomicBool>,
+    active_guard: Arc<Mutex<Arc<RunGuard>>>,
 }
 
 impl JsRuntime {
-    pub fn new(providers: Arc<dyn HostProviders>, limits: &SandboxLimits) -> Result<Self, String> {
-        let runtime = Runtime::new().map_err(|e| format!("QuickJS init failed: {e}"))?;
+    pub fn new(providers: Arc<dyn HostProviders>, limits: &SandboxLimits) -> Result<Self, FlowError> {
+        let runtime = Runtime::new()
+            .map_err(|e| FlowError::script(format!("QuickJS init failed: {e}")))?;
         runtime.set_memory_limit(limits.max_memory_bytes);
         runtime.set_max_stack_size(limits.max_stack_bytes);
 
-        let deadline: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-        let timed_out = Arc::new(AtomicBool::new(false));
+        let default_guard = Arc::new(RunGuard::unlimited());
+        let active_guard = Arc::new(Mutex::new(Arc::clone(&default_guard)));
         {
-            let dl = Arc::clone(&deadline);
-            let to = Arc::clone(&timed_out);
+            let ag = Arc::clone(&active_guard);
             runtime.set_interrupt_handler(Some(Box::new(move || {
-                if let Ok(guard) = dl.try_lock()
-                    && let Some(end) = *guard
-                        && Instant::now() >= end {
-                            to.store(true, Ordering::Relaxed);
-                            return true;
-                        }
+                if let Ok(guard) = ag.try_lock() {
+                    return guard.should_interrupt();
+                }
                 false
             })));
         }
 
-        let context = Context::full(&runtime).map_err(|e| format!("QuickJS context failed: {e}"))?;
-        let store = Rc::new(RefCell::new(HostStore::new(providers)));
+        let context = Context::full(&runtime)
+            .map_err(|e| FlowError::script(format!("QuickJS context failed: {e}")))?;
+        let store = Rc::new(RefCell::new(HostStore::new(providers, default_guard)));
 
-        context.with(|ctx| -> Result<(), String> {
+        context.with(|ctx| -> Result<(), FlowError> {
             install_host_bindings(&ctx, Rc::clone(&store))
                 .catch(&ctx)
-                .map_err(|e| format_caught_error("installing host bindings", e))?;
+                .map_err(|e| FlowError::script(format_caught_error("installing host bindings", e)))?;
             ctx.eval::<(), _>(PRELUDE_JS)
                 .catch(&ctx)
-                .map_err(|e| format_caught_error("evaluating Flow prelude", e))?;
+                .map_err(|e| FlowError::script(format_caught_error("evaluating Flow prelude", e)))?;
             Ok(())
         })?;
 
@@ -90,38 +86,44 @@ impl JsRuntime {
             runtime,
             context,
             store,
-            deadline,
-            timed_out,
+            active_guard,
         })
+    }
+
+    pub fn set_limits(&self, max_memory_bytes: usize, max_stack_bytes: usize) {
+        self.runtime.set_memory_limit(max_memory_bytes);
+        self.runtime.set_max_stack_size(max_stack_bytes);
     }
 
     pub fn set_providers(&self, providers: Arc<dyn HostProviders>) {
         self.store.borrow_mut().providers = providers;
     }
 
-    /// Execute a compiled Format 3 code node with the given input port map and deadline.
+    /// Execute a compiled Format 3 code node under the shared whole-run `RunGuard`.
     pub fn execute_node(
         &self,
         node_label: &str,
         compiled: &CompiledNodeCode,
         inputs: &IndexMap<String, FlowValue>,
-        timeout: Duration,
-    ) -> Result<IndexMap<String, FlowValue>, String> {
-        // Clear stale handles from previous node calls while preserving cached JS functions.
-        self.store.borrow_mut().clear_handles();
-        self.timed_out.store(false, Ordering::Relaxed);
-        if let Ok(mut dl) = self.deadline.lock() {
-            *dl = Some(Instant::now() + timeout);
+        guard: Arc<RunGuard>,
+    ) -> Result<IndexMap<String, FlowValue>, FlowError> {
+        guard.check()?;
+        {
+            let mut st = self.store.borrow_mut();
+            st.clear_handles();
+            st.guard = Arc::clone(&guard);
+        }
+        if let Ok(mut ag) = self.active_guard.lock() {
+            *ag = Arc::clone(&guard);
         }
 
         let fn_key = format!("fn_{:016x}", fnv_hash_str(&compiled.entry_js));
-        let result = self.context.with(|ctx| -> Result<IndexMap<String, FlowValue>, String> {
-            // Retrieve or compile+cache the JS entry function on `globalThis.__flowFnCache`
+        let result = self.context.with(|ctx| -> Result<IndexMap<String, FlowValue>, FlowError> {
             let cache: Object<'_> = ctx
                 .globals()
                 .get("__flowFnCache")
                 .catch(&ctx)
-                .map_err(|e| format_caught_error(node_label, e))?;
+                .map_err(|e| self.classify_caught(&guard, node_label, e))?;
 
             let entry_fn: Function<'_> = match cache.get::<_, JsValue<'_>>(&fn_key) {
                 Ok(v) if v.is_function() => v.into_function().unwrap(),
@@ -129,42 +131,40 @@ impl JsRuntime {
                     let f: Function<'_> = ctx
                         .eval(compiled.entry_js.as_str())
                         .catch(&ctx)
-                        .map_err(|e| format_caught_error(node_label, e))?;
+                        .map_err(|e| self.classify_caught(&guard, node_label, e))?;
                     let _ = cache.set(&fn_key, f.clone());
                     f
                 }
             };
 
-            // Marshal inputs into QuickJS values
             let js_inputs = Object::new(ctx.clone())
                 .catch(&ctx)
-                .map_err(|e| format_caught_error(node_label, e))?;
+                .map_err(|e| self.classify_caught(&guard, node_label, e))?;
             for (k, v) in inputs {
                 let jv = flow_to_js(&ctx, v, &self.store)
                     .catch(&ctx)
-                    .map_err(|e| format_caught_error(node_label, e))?;
+                    .map_err(|e| self.classify_caught(&guard, node_label, e))?;
                 js_inputs
                     .set(k.as_str(), jv)
                     .catch(&ctx)
-                    .map_err(|e| format_caught_error(node_label, e))?;
+                    .map_err(|e| self.classify_caught(&guard, node_label, e))?;
             }
 
-            // Call the async entry function and drive the QuickJS microtask queue to completion
             let ret: JsValue<'_> = entry_fn
                 .call((js_inputs,))
                 .catch(&ctx)
-                .map_err(|e| self.format_exec_error(node_label, e))?;
+                .map_err(|e| self.classify_caught(&guard, node_label, e))?;
 
             let resolved: JsValue<'_> = if let Some(promise) = ret.as_promise().cloned() {
                 drive_promise(&ctx, promise)
-                    .map_err(|e| self.format_timeout_or_msg(node_label, e))?
+                    .map_err(|e| self.classify_msg(&guard, node_label, e))?
             } else {
                 ret
             };
 
             let out_val = js_to_flow(&resolved, &self.store)
                 .catch(&ctx)
-                .map_err(|e| format_caught_error(node_label, e))?;
+                .map_err(|e| self.classify_caught(&guard, node_label, e))?;
 
             match out_val {
                 FlowValue::Object(map) => Ok(map),
@@ -176,28 +176,47 @@ impl JsRuntime {
             }
         });
 
-        // Disarm interrupt timer and clear temporary handles (Arcs live on in returned FlowValues!)
-        if let Ok(mut dl) = self.deadline.lock() {
-            *dl = None;
+        let idle = Arc::new(RunGuard::unlimited());
+        if let Ok(mut ag) = self.active_guard.lock() {
+            *ag = Arc::clone(&idle);
         }
-        self.store.borrow_mut().clear_handles();
-        // Run GC periodically if memory gets high so long multi-node flows stay lean
+        {
+            let mut st = self.store.borrow_mut();
+            st.clear_handles();
+            st.guard = idle;
+        }
         self.runtime.run_gc();
+
+        if result.is_ok() {
+            guard.check()?;
+        }
         result
     }
 
-    fn format_exec_error(&self, node_label: &str, err: CaughtError<'_>) -> String {
-        if self.timed_out.load(Ordering::Relaxed) {
-            return format!("{node_label}: execution timed out");
+    fn classify_caught(&self, guard: &RunGuard, node_label: &str, err: CaughtError<'_>) -> FlowError {
+        if let Some(tripped) = guard.take_tripped() {
+            return tripped;
         }
-        format_caught_error(node_label, err)
+        let msg = format_caught_error(node_label, err);
+        classify_message_error(msg)
     }
 
-    fn format_timeout_or_msg(&self, node_label: &str, msg: String) -> String {
-        if self.timed_out.load(Ordering::Relaxed) {
-            return format!("{node_label}: execution timed out");
+    fn classify_msg(&self, guard: &RunGuard, node_label: &str, msg: String) -> FlowError {
+        if let Some(tripped) = guard.take_tripped() {
+            return tripped;
         }
-        format!("{node_label}: {msg}")
+        classify_message_error(format!("{node_label}: {msg}"))
+    }
+}
+
+fn classify_message_error(msg: String) -> FlowError {
+    let lower = msg.to_lowercase();
+    if lower.contains("out of memory") || lower.contains("memory limit") {
+        FlowError::memory_limit(msg)
+    } else if lower.contains("interrupted") || lower.contains("timed out") {
+        FlowError::timeout(msg)
+    } else {
+        FlowError::script(msg)
     }
 }
 

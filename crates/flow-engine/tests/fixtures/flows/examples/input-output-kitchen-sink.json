@@ -1,0 +1,726 @@
+{
+  "id": "input-output-kitchen-sink",
+  "name": "Inputs, SDF Slices & ZIP Bundle",
+  "version": "1.0.0",
+  "metadata": {
+    "description": "Showcase of every Format-3 input control (text, slider, int, boolean, enum, block, color, vec3, multi-select set) with intermediate SDF distance slices, layer density curves, and a multi-file ZIP export.",
+    "tags": [
+      "showcase",
+      "sdf",
+      "inputs",
+      "outputs",
+      "zip"
+    ],
+    "tool": {
+      "schemaVersion": 1,
+      "slug": "input-output-kitchen-sink",
+      "timeout": 60,
+      "runtime": "any",
+      "output": "generic"
+    }
+  },
+  "format": 3,
+  "nodes": [
+    {
+      "id": "project_name",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "data": {
+        "field": {
+          "name": "project_name",
+          "label": "Monument name",
+          "description": "Single-line string input.",
+          "type": {
+            "kind": "string",
+            "default": "Obsidian Ring"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "shape",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 110
+      },
+      "data": {
+        "field": {
+          "name": "shape",
+          "label": "SDF primitive",
+          "description": "Select the 3D signed distance sculpture.",
+          "type": {
+            "kind": "enum",
+            "options": [
+              "torus",
+              "arch",
+              "crystal",
+              "nested_spheres"
+            ],
+            "labels": {
+              "torus": "Torus Ring",
+              "arch": "Sculpted Arch",
+              "crystal": "Hollow Crystal",
+              "nested_spheres": "Merged Spheres"
+            },
+            "default": "torus"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "radius",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 220
+      },
+      "data": {
+        "field": {
+          "name": "radius",
+          "label": "Outer radius",
+          "description": "Slider input controlling the sculpture radius.",
+          "type": {
+            "kind": "number",
+            "min": 6,
+            "max": 18,
+            "step": 1,
+            "integer": true,
+            "widget": "slider",
+            "default": 12
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "thickness",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 330
+      },
+      "data": {
+        "field": {
+          "name": "thickness",
+          "label": "Wall thickness",
+          "description": "Plain integer number input.",
+          "type": {
+            "kind": "number",
+            "min": 2,
+            "max": 6,
+            "step": 1,
+            "integer": true,
+            "default": 3
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "hollow",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 440
+      },
+      "data": {
+        "field": {
+          "name": "hollow",
+          "label": "Hollow shell",
+          "description": "Boolean toggle to carve out the interior.",
+          "type": {
+            "kind": "boolean",
+            "default": false
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "accent_color_a",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 550
+      },
+      "data": {
+        "field": {
+          "name": "accent_color_a",
+          "label": "Bottom gradient color",
+          "description": "Hex color picker for the lower Oklab stop.",
+          "type": {
+            "kind": "string",
+            "widget": "color",
+            "default": "#38bdf8"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "accent_color_b",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 660
+      },
+      "data": {
+        "field": {
+          "name": "accent_color_b",
+          "label": "Top gradient color",
+          "description": "Hex color picker for the upper Oklab stop.",
+          "type": {
+            "kind": "string",
+            "widget": "color",
+            "default": "#a855f7"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "plinth_block",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 770
+      },
+      "data": {
+        "field": {
+          "name": "plinth_block",
+          "label": "Plinth block",
+          "description": "Minecraft block picker for base & pillars.",
+          "type": {
+            "kind": "block",
+            "default": "minecraft:deepslate_bricks"
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "features",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 880
+      },
+      "data": {
+        "field": {
+          "name": "features",
+          "label": "Architectural trim",
+          "description": "Multi-select set of optional architectural details.",
+          "type": {
+            "kind": "set",
+            "options": [
+              "base_plinth",
+              "corner_pillars",
+              "lanterns",
+              "gold_ring"
+            ],
+            "labels": {
+              "base_plinth": "Base plinth",
+              "corner_pillars": "Corner pillars",
+              "lanterns": "Corner lanterns",
+              "gold_ring": "Gold inlay ring"
+            },
+            "default": [
+              "base_plinth",
+              "corner_pillars",
+              "lanterns"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "offset",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 990
+      },
+      "data": {
+        "field": {
+          "name": "offset",
+          "label": "Translation [X, Y, Z]",
+          "description": "Vec3 spatial offset.",
+          "type": {
+            "kind": "vec3",
+            "default": [
+              0,
+              0,
+              0
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "notes",
+      "type": "input",
+      "position": {
+        "x": 0,
+        "y": 1100
+      },
+      "data": {
+        "field": {
+          "name": "notes",
+          "label": "Manifest notes",
+          "description": "Multiline text saved into the JSON manifest & ZIP bundle.",
+          "type": {
+            "kind": "string",
+            "multiline": true,
+            "default": "Generated with Flow Format-3.\nIncludes SDF cross-section, BOM, and 3D schematic."
+          }
+        }
+      }
+    },
+    {
+      "id": "sdf_stage",
+      "type": "code",
+      "position": {
+        "x": 400,
+        "y": 240
+      },
+      "data": {
+        "label": "Construct SDF & Cross-Section",
+        "code": "type Inputs = {\n  shape: 'torus' | 'arch' | 'crystal' | 'nested_spheres';\n  radius: number;\n  thickness: number;\n  hollow: boolean;\n};\ntype Outputs = { field: RustField; sdfGrid: RustGrid; isoSlice: Image };\n\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.25, 'Building signed distance field');\n  const r = inputs.radius;\n  const t = inputs.thickness;\n  let field: RustField;\n  if (inputs.shape === 'arch') {\n    const outer = Field.box(r, r, t + 1, 2);\n    const cutout = Field.cylinder(r * 0.58, t + 4).rotate(Math.PI / 2, 0, 0).translate(0, -2, 0);\n    field = outer.subtract(cutout);\n  } else if (inputs.shape === 'crystal') {\n    const body = Field.ellipsoid(r * 0.65, r * 1.15, r * 0.65);\n    const band = Field.torus(r * 0.72, t * 0.55);\n    field = body.smoothUnion(band, 1.5);\n  } else if (inputs.shape === 'nested_spheres') {\n    field = Field.sphere(r * 0.65)\n      .smoothUnion(Field.sphere(r * 0.5).translate(r * 0.45, r * 0.3, 0), 2.5)\n      .smoothUnion(Field.sphere(r * 0.5).translate(-r * 0.45, -r * 0.25, 0), 2.5);\n  } else {\n    field = Field.torus(r * 0.72, t);\n  }\n  if (inputs.hollow) field = field.shell(1.5);\n\n  // Sample horizontal SDF slice at Y=0 into an interactive NGRD Grid2D\n  const res = 64;\n  const span = r * 2.6;\n  const sdfGrid = Grid.fromField(field, res, res, { minX: -span / 2, minZ: -span / 2, y: 0, step: span / res });\n\n  // Render crisp SDF iso-contour PNG (blue inside, bright gold surface, banded exterior)\n  const scale = 3;\n  const iso = Image.create(res * scale, res * scale);\n  for (let z = 0; z < res; z++) {\n    for (let x = 0; x < res; x++) {\n      const d = sdfGrid.get(x, z);\n      let rgb: [number, number, number];\n      if (Math.abs(d) < 0.45) {\n        rgb = [250, 204, 21];\n      } else if (d < 0) {\n        const k = Math.min(1, Math.abs(d) / (r * 0.6));\n        rgb = [Math.round(30 + (1 - k) * 40), Math.round(100 + (1 - k) * 90), Math.round(215 + (1 - k) * 35)];\n      } else {\n        const band = Math.abs(Math.sin(d * 1.4)) > 0.9 ? 1 : 0;\n        const fade = Math.max(0, 1 - d / (r * 1.4));\n        rgb = band\n          ? [Math.round(62 + fade * 40), Math.round(68 + fade * 45), Math.round(82 + fade * 55)]\n          : [Math.round(18 + fade * 22), Math.round(20 + fade * 25), Math.round(26 + fade * 32)];\n      }\n      for (let dy = 0; dy < scale; dy++) {\n        for (let dx = 0; dx < scale; dx++) {\n          iso.setPixel(x * scale + dx, z * scale + dy, rgb[0], rgb[1], rgb[2], 255);\n        }\n      }\n    }\n  }\n  return { field, sdfGrid, isoSlice: iso };\n}",
+        "contract": {
+          "inputs": {
+            "shape": {
+              "kind": "enum",
+              "options": [
+                "torus",
+                "arch",
+                "crystal",
+                "nested_spheres"
+              ]
+            },
+            "radius": {
+              "kind": "number"
+            },
+            "thickness": {
+              "kind": "number"
+            },
+            "hollow": {
+              "kind": "boolean"
+            }
+          },
+          "outputs": {
+            "field": {
+              "kind": "native",
+              "className": "Field"
+            },
+            "sdfGrid": {
+              "kind": "native",
+              "className": "Grid2D"
+            },
+            "isoSlice": {
+              "kind": "image"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "prev-sdf-grid",
+      "type": "preview",
+      "position": {
+        "x": 400,
+        "y": -50
+      },
+      "data": {
+        "label": "SDF Slice (NGRD)",
+        "dataType": "grid"
+      }
+    },
+    {
+      "id": "prev-iso",
+      "type": "preview",
+      "position": {
+        "x": 400,
+        "y": 540
+      },
+      "data": {
+        "label": "SDF Iso-Contours",
+        "dataType": "image"
+      }
+    },
+    {
+      "id": "voxelize_stage",
+      "type": "code",
+      "position": {
+        "x": 840,
+        "y": 240
+      },
+      "data": {
+        "label": "Voxelize, Dress & Bundle",
+        "code": "type Inputs = {\n  project_name: string;\n  field: RustField;\n  radius: number;\n  accent_color_a: string;\n  accent_color_b: string;\n  plinth_block: string;\n  features: string[];\n  offset: number[];\n  notes: string;\n  isoSlice: Image;\n};\ntype BomRow = { block: string; count: number; share_pct: number };\ntype Outputs = {\n  schematic: Build;\n  bom: BomRow[];\n  manifest: {};\n  bundle: {};\n  densityImg: Image;\n};\n\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.65, 'Voxelizing monument');\n  const r = Math.ceil(inputs.radius);\n  const mat = Material.oklabGradient(inputs.accent_color_a, inputs.accent_color_b, {\n    family: 'concrete',\n    axis: 'y',\n    min: -r,\n    max: r,\n    dither: true,\n  });\n  const b = inputs.field.voxelize(mat, {\n    name: inputs.project_name || 'Monument',\n    bounds: [-r - 3, -r - 3, -r - 3, r + 3, r + 3, r + 3],\n  });\n  const feats = new Set(inputs.features || []);\n  const baseY = -r - 2;\n  if (feats.has('base_plinth')) {\n    b.box(-r - 2, baseY - 1, -r - 2, r + 2, baseY, r + 2, inputs.plinth_block);\n  }\n  if (feats.has('corner_pillars')) {\n    for (const sx of [-r - 2, r + 2]) {\n      for (const sz of [-r - 2, r + 2]) {\n        b.box(sx, baseY, sz, sx, baseY + 5, sz, inputs.plinth_block);\n        if (feats.has('lanterns')) b.set(sx, baseY + 6, sz, 'minecraft:lantern');\n      }\n    }\n  }\n  if (feats.has('gold_ring')) {\n    for (let x = -r - 2; x <= r + 2; x++) {\n      b.set(x, baseY, -r - 2, 'minecraft:gold_block');\n      b.set(x, baseY, r + 2, 'minecraft:gold_block');\n    }\n  }\n  const ox = Number(inputs.offset?.[0] ?? 0);\n  const oy = Number(inputs.offset?.[1] ?? 0);\n  const oz = Number(inputs.offset?.[2] ?? 0);\n  if (ox || oy || oz) b.translate(ox, oy, oz);\n\n  // Build BOM & layer density chart from block counts\n  const counts = b.counts(false);\n  const total = Math.max(1, b.blockCount());\n  const bom: BomRow[] = counts.slice(0, 16).map((c) => ({\n    block: c.block.replace(/^minecraft:/, ''),\n    count: c.count,\n    share_pct: Math.round((c.count / total) * 1000) / 10,\n  }));\n\n  // Render horizontal bar chart of top 10 blocks\n  const top = bom.slice(0, 10);\n  const maxC = Math.max(1, ...top.map((t) => t.count));\n  const dw = 240;\n  const dh = 130;\n  const densityImg = Image.create(dw, dh);\n  densityImg.fill(18, 20, 24, 255);\n  top.forEach((row, idx) => {\n    const bw = Math.max(4, Math.round((row.count / maxC) * (dw - 24)));\n    const y0 = 10 + idx * 11;\n    const col = Image.ramp([[56, 189, 248], [168, 85, 247]], idx / Math.max(1, top.length - 1));\n    for (let y = y0; y < y0 + 7; y++) {\n      for (let x = 12; x < 12 + bw; x++) {\n        densityImg.setPixel(x, y, col[0], col[1], col[2], 255);\n      }\n    }\n  });\n\n  const m = Blocks.measure(b);\n  const manifest = {\n    name: inputs.project_name,\n    notes: inputs.notes,\n    dimensions: m.dimensions,\n    block_count: m.block_count,\n    palette_size: m.palette_size,\n    features: Array.from(feats),\n    offset: [ox, oy, oz],\n  };\n  const bundle = {\n    'monument.schem': b,\n    'sdf_slice.png': inputs.isoSlice,\n    'manifest.json': manifest,\n    'bom.csv': Table.toCsv(bom),\n  };\n  return { schematic: b, bom, manifest, bundle, densityImg };\n}",
+        "contract": {
+          "inputs": {
+            "project_name": {
+              "kind": "string"
+            },
+            "field": {
+              "kind": "native",
+              "className": "Field"
+            },
+            "radius": {
+              "kind": "number"
+            },
+            "accent_color_a": {
+              "kind": "string"
+            },
+            "accent_color_b": {
+              "kind": "string"
+            },
+            "plinth_block": {
+              "kind": "string"
+            },
+            "features": {
+              "kind": "list",
+              "of": {
+                "kind": "string"
+              }
+            },
+            "offset": {
+              "kind": "list",
+              "of": {
+                "kind": "number"
+              }
+            },
+            "notes": {
+              "kind": "string"
+            },
+            "isoSlice": {
+              "kind": "image"
+            }
+          },
+          "outputs": {
+            "schematic": {
+              "kind": "schematic"
+            },
+            "bom": {
+              "kind": "list",
+              "of": {
+                "kind": "object",
+                "fields": {
+                  "block": {
+                    "kind": "string"
+                  },
+                  "count": {
+                    "kind": "number"
+                  },
+                  "share_pct": {
+                    "kind": "number"
+                  }
+                }
+              }
+            },
+            "manifest": {
+              "kind": "object",
+              "fields": {}
+            },
+            "bundle": {
+              "kind": "object",
+              "fields": {}
+            },
+            "densityImg": {
+              "kind": "image"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "prev-density",
+      "type": "preview",
+      "position": {
+        "x": 840,
+        "y": -50
+      },
+      "data": {
+        "label": "Block Distribution Chart",
+        "dataType": "image"
+      }
+    },
+    {
+      "id": "out-schematic",
+      "type": "output",
+      "position": {
+        "x": 1280,
+        "y": 0
+      },
+      "data": {
+        "label": "schematic",
+        "dataType": "schematic"
+      }
+    },
+    {
+      "id": "out-bom",
+      "type": "output",
+      "position": {
+        "x": 1280,
+        "y": 240
+      },
+      "data": {
+        "label": "bom_table",
+        "dataType": "array"
+      }
+    },
+    {
+      "id": "out-manifest",
+      "type": "output",
+      "position": {
+        "x": 1280,
+        "y": 420
+      },
+      "data": {
+        "label": "manifest",
+        "dataType": "object"
+      }
+    },
+    {
+      "id": "exp-zip",
+      "type": "export",
+      "position": {
+        "x": 1280,
+        "y": 600
+      },
+      "data": {
+        "label": "showcase_bundle.zip",
+        "format": "zip",
+        "filename": "showcase_bundle"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "source": "shape",
+      "sourceHandle": "output",
+      "target": "sdf_stage",
+      "targetHandle": "shape"
+    },
+    {
+      "id": "e2",
+      "source": "radius",
+      "sourceHandle": "output",
+      "target": "sdf_stage",
+      "targetHandle": "radius"
+    },
+    {
+      "id": "e3",
+      "source": "thickness",
+      "sourceHandle": "output",
+      "target": "sdf_stage",
+      "targetHandle": "thickness"
+    },
+    {
+      "id": "e4",
+      "source": "hollow",
+      "sourceHandle": "output",
+      "target": "sdf_stage",
+      "targetHandle": "hollow"
+    },
+    {
+      "id": "e5",
+      "source": "sdf_stage",
+      "sourceHandle": "sdfGrid",
+      "target": "prev-sdf-grid",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e6",
+      "source": "sdf_stage",
+      "sourceHandle": "isoSlice",
+      "target": "prev-iso",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e7",
+      "source": "project_name",
+      "sourceHandle": "output",
+      "target": "voxelize_stage",
+      "targetHandle": "project_name"
+    },
+    {
+      "id": "e8",
+      "source": "sdf_stage",
+      "sourceHandle": "field",
+      "target": "voxelize_stage",
+      "targetHandle": "field"
+    },
+    {
+      "id": "e9",
+      "source": "radius",
+      "sourceHandle": "output",
+      "target": "voxelize_stage",
+      "targetHandle": "radius"
+    },
+    {
+      "id": "e10",
+      "source": "accent_color_a",
+      "sourceHandle": "output",
+      "target": "voxelize_stage",
+      "targetHandle": "accent_color_a"
+    },
+    {
+      "id": "e11",
+      "source": "accent_color_b",
+      "sourceHandle": "output",
+      "target": "voxelize_stage",
+      "targetHandle": "accent_color_b"
+    },
+    {
+      "id": "e12",
+      "source": "plinth_block",
+      "sourceHandle": "output",
+      "target": "voxelize_stage",
+      "targetHandle": "plinth_block"
+    },
+    {
+      "id": "e13",
+      "source": "features",
+      "sourceHandle": "output",
+      "target": "voxelize_stage",
+      "targetHandle": "features"
+    },
+    {
+      "id": "e14",
+      "source": "offset",
+      "sourceHandle": "output",
+      "target": "voxelize_stage",
+      "targetHandle": "offset"
+    },
+    {
+      "id": "e15",
+      "source": "notes",
+      "sourceHandle": "output",
+      "target": "voxelize_stage",
+      "targetHandle": "notes"
+    },
+    {
+      "id": "e16",
+      "source": "sdf_stage",
+      "sourceHandle": "isoSlice",
+      "target": "voxelize_stage",
+      "targetHandle": "isoSlice"
+    },
+    {
+      "id": "e17",
+      "source": "voxelize_stage",
+      "sourceHandle": "densityImg",
+      "target": "prev-density",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e18",
+      "source": "voxelize_stage",
+      "sourceHandle": "schematic",
+      "target": "out-schematic",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e19",
+      "source": "voxelize_stage",
+      "sourceHandle": "bom",
+      "target": "out-bom",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e20",
+      "source": "voxelize_stage",
+      "sourceHandle": "manifest",
+      "target": "out-manifest",
+      "targetHandle": "input"
+    },
+    {
+      "id": "e21",
+      "source": "voxelize_stage",
+      "sourceHandle": "bundle",
+      "target": "exp-zip",
+      "targetHandle": "input"
+    }
+  ],
+  "interface": {
+    "version": 1,
+    "inputs": [
+      {
+        "section": {
+          "id": "sec-primitives",
+          "label": "Primitives",
+          "items": [
+            {
+              "field": "project_name"
+            },
+            {
+              "field": "shape"
+            },
+            {
+              "field": "radius"
+            },
+            {
+              "field": "thickness"
+            },
+            {
+              "field": "hollow"
+            }
+          ]
+        }
+      },
+      {
+        "section": {
+          "id": "sec-minecraft",
+          "label": "Materials & Trim",
+          "items": [
+            {
+              "field": "accent_color_a"
+            },
+            {
+              "field": "accent_color_b"
+            },
+            {
+              "field": "plinth_block"
+            },
+            {
+              "field": "features"
+            },
+            {
+              "field": "offset"
+            }
+          ]
+        }
+      },
+      {
+        "section": {
+          "id": "sec-notes",
+          "label": "Manifest",
+          "items": [
+            {
+              "field": "notes"
+            }
+          ]
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "field": "out-schematic"
+      },
+      {
+        "field": "out-bom"
+      },
+      {
+        "field": "out-manifest"
+      }
+    ]
+  }
+}

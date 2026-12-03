@@ -1,0 +1,269 @@
+{
+  "id": "sdf-playground",
+  "name": "SDF playground",
+  "version": "1.0.0",
+  "metadata": {
+    "description": "Compose native distance fields, blend shapes, and fill them with a material. Remix the graph to explore the complete Sdf API.",
+    "tool": {
+      "schemaVersion": 1,
+      "slug": "sdf-playground",
+      "icon": "cube",
+      "tags": [
+        "shape",
+        "educative"
+      ],
+      "timeout": 60,
+      "output": "generic",
+      "runtime": "any"
+    },
+    "examples": [
+      {
+        "name": "Default example",
+        "inputs": {
+          "radius": 12,
+          "blend": 4
+        }
+      }
+    ]
+  },
+  "format": 3,
+  "nodes": [
+    {
+      "id": "radius",
+      "type": "input",
+      "position": {
+        "x": 12,
+        "y": 332
+      },
+      "data": {
+        "field": {
+          "name": "radius",
+          "label": "Sphere radius",
+          "description": "Radius of the sphere in blocks; the box is sized from it.",
+          "type": {
+            "kind": "number",
+            "min": 2,
+            "max": 24,
+            "step": 1,
+            "integer": true,
+            "widget": "slider",
+            "default": 12
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "blend",
+      "type": "input",
+      "position": {
+        "x": 12,
+        "y": 12
+      },
+      "data": {
+        "field": {
+          "name": "blend",
+          "label": "Blend distance",
+          "description": "How far the sphere and the box melt into each other, in blocks. 0 is a hard join.",
+          "type": {
+            "kind": "number",
+            "min": 0,
+            "max": 12,
+            "step": 1,
+            "integer": true,
+            "widget": "slider",
+            "default": 4
+          },
+          "required": true
+        }
+      }
+    },
+    {
+      "id": "field",
+      "type": "code",
+      "position": {
+        "x": 412,
+        "y": 18.66666666666667
+      },
+      "data": {
+        "label": "Compose fields",
+        "code": "const radius = input.slider('radius', { min: 2, max: 24, default: 12 });\nconst blend = input.slider('blend', { min: 0, max: 12, default: 4 });\nprogress(0.2, 'Composing fields');\nconst sphere = Field.sphere(radius);\nconst box = Field.box(radius * 0.8, radius * 0.8, radius * 0.8, 1).translate(radius, 0, 0);\nreturn { field: sphere.smoothUnion(box, blend) };",
+        "contract": {
+          "inputs": {
+            "radius": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 2,
+              "max": 24,
+              "default": 12
+            },
+            "blend": {
+              "kind": "number",
+              "widget": "slider",
+              "min": 0,
+              "max": 12,
+              "default": 4
+            }
+          },
+          "outputs": {
+            "field": {
+              "kind": "native",
+              "className": "Field"
+            }
+          }
+        },
+        "io": {
+          "inputs": {
+            "radius": {
+              "type": "number"
+            },
+            "blend": {
+              "type": "number"
+            }
+          },
+          "outputs": {
+            "field": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "fill",
+      "type": "code",
+      "position": {
+        "x": 1152,
+        "y": 18.66666666666667
+      },
+      "data": {
+        "label": "Fill native shape",
+        "code": "const field = input.field('field');\nprogress(0.5, 'Filling the shape');\nconst mat = Material.oklabGradient('#38bdf8', '#1e3a8a', { family: 'concrete', axis: 'y', min: -16, max: 16, dither: true });\nconst schematic = field!.voxelize(mat, { name: 'SDF blend' });\nreturn { schematic, definition: { blocks: schematic.blockCount() } };",
+        "contract": {
+          "inputs": {
+            "field": {
+              "kind": "native",
+              "className": "Field"
+            }
+          },
+          "outputs": {
+            "schematic": {
+              "kind": "schematic"
+            },
+            "definition": {
+              "kind": "object",
+              "fields": {
+                "blocks": {
+                  "kind": "number"
+                }
+              }
+            }
+          }
+        },
+        "io": {
+          "inputs": {
+            "field": {
+              "type": "object"
+            }
+          },
+          "outputs": {
+            "schematic": {
+              "type": "schematic"
+            },
+            "definition": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "out-schematic",
+      "type": "output",
+      "position": {
+        "x": 1892,
+        "y": 12
+      },
+      "data": {
+        "label": "schematic",
+        "dataType": "schematic"
+      }
+    },
+    {
+      "id": "out-definition",
+      "type": "output",
+      "position": {
+        "x": 1892,
+        "y": 332
+      },
+      "data": {
+        "label": "definition",
+        "dataType": "object"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "radius-field-radius",
+      "source": "radius",
+      "target": "field",
+      "sourceHandle": "output",
+      "targetHandle": "radius"
+    },
+    {
+      "id": "blend-field-blend",
+      "source": "blend",
+      "target": "field",
+      "sourceHandle": "output",
+      "targetHandle": "blend"
+    },
+    {
+      "id": "field-fill-field",
+      "source": "field",
+      "target": "fill",
+      "sourceHandle": "field",
+      "targetHandle": "field"
+    },
+    {
+      "id": "out-schematic",
+      "source": "fill",
+      "target": "out-schematic",
+      "sourceHandle": "schematic",
+      "targetHandle": "input"
+    },
+    {
+      "id": "out-definition",
+      "source": "fill",
+      "target": "out-definition",
+      "sourceHandle": "definition",
+      "targetHandle": "input"
+    }
+  ],
+  "interface": {
+    "version": 1,
+    "inputs": [
+      {
+        "section": {
+          "id": "section_1",
+          "label": "Settings",
+          "items": [
+            {
+              "field": "radius"
+            },
+            {
+              "field": "blend"
+            }
+          ]
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "field": "out-schematic"
+      },
+      {
+        "field": "out-definition"
+      }
+    ]
+  }
+}
