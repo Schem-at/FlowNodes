@@ -3991,6 +3991,7 @@ dependencies = [
 [[package]]
 name = "mc-tick"
 version = "0.1.0"
+source = "git+https://github.com/Schem-at/Nucleation.git?tag=v0.14.1#113d18211e561e1d0144a6bdf3ab14d0e95fd9f3"
 dependencies = [
  "blake3",
  "smallvec",
@@ -4278,6 +4279,7 @@ dependencies = [
 [[package]]
 name = "nucleation"
 version = "0.14.1"
+source = "git+https://github.com/Schem-at/Nucleation.git?tag=v0.14.1#113d18211e561e1d0144a6bdf3ab14d0e95fd9f3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4317,6 +4319,7 @@ dependencies = [
 [[package]]
 name = "nucleation-hdl"
 version = "0.1.0"
+source = "git+https://github.com/Schem-at/Nucleation.git?tag=v0.14.1#113d18211e561e1d0144a6bdf3ab14d0e95fd9f3"
 dependencies = [
  "mc-tick",
 ]
