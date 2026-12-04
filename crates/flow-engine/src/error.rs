@@ -423,34 +423,71 @@ impl RunGuard {
         Ok(())
     }
 
-    /// Construct Nucleation `DecodeLimits` derived from this guard's configured caps.
+    /// Construct Nucleation `DecodeLimits` derived from this guard's configured caps
+    /// and bounded above by `DecodeLimits::default()`.
     ///
     /// Follows the same per-run volume rules as building (`check_sdf_volume`): when the
     /// host raises `max_sdf_sample_volume`, a schematic's bounding-box volume may be up to
-    /// that cap while `check_blocks` still enforces `max_blocks_per_build` on non-air blocks.
+    /// that cap (bounded by `DecodeLimits::default().max_volume`) while `check_blocks`
+    /// still enforces `max_blocks_per_build` on non-air blocks.
     pub fn decode_limits(&self) -> DecodeLimits {
-        let mut limits = DecodeLimits::default();
+        let defaults = DecodeLimits::default();
+        let mut limits = defaults.clone();
         let max_vol = if self.max_sdf_sample_volume > nucleation::sdf::MAX_SDF_SAMPLE_VOLUME {
-            (self.max_sdf_sample_volume as usize)
+            usize::try_from(self.max_sdf_sample_volume)
+                .unwrap_or(usize::MAX)
                 .max(self.max_blocks_per_build)
-                .max(1)
         } else {
-            self.max_blocks_per_build.max(1)
+            self.max_blocks_per_build
         };
-        limits.max_input_bytes = limits.max_input_bytes.min(self.max_asset_bytes);
-        limits.max_volume = max_vol;
-        limits.max_nbt_collection_items = limits.max_nbt_collection_items.max(max_vol);
-        // Sponge BlockData streams straight into 16³ chunks without buffering the
-        // decompressed byte stream, so allow ~2× max_vol for varint overhead.
-        limits.max_decompressed_bytes = self
-            .max_total_host_bytes
-            .max(max_vol.saturating_mul(2))
-            .min(1_200_000_000)
-            .max(1);
+        limits.max_input_bytes = defaults.max_input_bytes.min(self.max_asset_bytes.max(1));
+        limits.max_decompressed_bytes = defaults
+            .max_decompressed_bytes
+            .min(self.max_total_host_bytes.max(1));
+        limits.max_volume = defaults.max_volume.min(max_vol.max(1));
+        limits.max_nbt_collection_items = defaults
+            .max_nbt_collection_items
+            .min(limits.max_decompressed_bytes.max(16_384));
         limits
     }
 
     pub fn host_bytes_used(&self) -> usize {
         self.host_bytes_used.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_limits_respect_both_guard_caps_and_nucleation_defaults() {
+        let defaults = DecodeLimits::default();
+
+        // Tight custom host budget must never be exceeded by decode_limits.
+        let tight = RunGuard::new(
+            10_000,
+            None,
+            5_000_000,
+            1_000_000,
+            8 * 1024 * 1024,
+            4 * 1024 * 1024,
+            2 * 1024 * 1024,
+            100,
+        );
+        let lim = tight.decode_limits();
+        assert_eq!(lim.max_input_bytes, 2 * 1024 * 1024);
+        assert_eq!(lim.max_decompressed_bytes, 4 * 1024 * 1024);
+        assert!(lim.max_decompressed_bytes <= tight.max_total_host_bytes);
+        assert!(lim.max_nbt_collection_items <= lim.max_decompressed_bytes);
+        assert!(lim.max_volume <= tight.max_blocks_per_build);
+
+        // Raised SDF volume + huge guard must still stay within DecodeLimits::default().
+        let huge = RunGuard::unlimited().with_sdf_sample_volume(u64::MAX);
+        let lim_huge = huge.decode_limits();
+        assert!(lim_huge.max_input_bytes <= defaults.max_input_bytes);
+        assert!(lim_huge.max_decompressed_bytes <= defaults.max_decompressed_bytes);
+        assert!(lim_huge.max_volume <= defaults.max_volume);
+        assert!(lim_huge.max_nbt_collection_items <= defaults.max_nbt_collection_items);
     }
 }

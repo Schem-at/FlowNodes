@@ -427,7 +427,7 @@ pub struct SchematicModel {
     #[cfg(target_arch = "wasm32")]
     schematic: Option<UniversalSchematic>,
     #[cfg(target_arch = "wasm32")]
-    raw_bytes: Option<(Arc<[u8]>, String, bool)>,
+    raw_bytes: Option<(Arc<[u8]>, String)>,
     pub dims: [i32; 3],
     pub min_y: i32,
     #[allow(dead_code)]
@@ -444,14 +444,20 @@ pub struct SchematicModel {
     pub thumbnail: Option<Arc<RenderImage>>,
 }
 
-/// Defensible decode limits for untrusted / user-picked files opened in the editor.
-/// Prevents hostile compressed files from allocating toward the 4 GiB WASM ceiling.
-pub fn untrusted_decode_limits() -> DecodeLimits {
+/// Unified defensible decode limits for all schematics opened in the editor
+/// (both flow run outputs and user-picked files, since shared flows are untrusted).
+///
+/// Every bound stays at or below `DecodeLimits::default()`. Sponge `.schem`
+/// `BlockData` streams straight into narrow 4-bit/8-bit 16³ chunks without
+/// buffering the decompressed byte stream, so 512 MiB decompressed / 512M
+/// bounding volume covers up to ~200M-block builds while preventing hostile
+/// inputs from allocating toward the 4 GiB WASM ceiling.
+pub fn editor_decode_limits() -> DecodeLimits {
     let mut limits = DecodeLimits::default();
     limits.max_input_bytes = 64 * 1024 * 1024;
-    limits.max_volume = 256_000_000;
-    limits.max_decompressed_bytes = 384 * 1024 * 1024;
-    limits.max_nbt_collection_items = 256_000_000;
+    limits.max_volume = 512 * 1024 * 1024;
+    limits.max_decompressed_bytes = 512 * 1024 * 1024;
+    limits.max_nbt_collection_items = 512 * 1024 * 1024;
     limits.max_nbt_nodes = 8_000_000;
     limits.max_palette_entries = 65_536;
     limits.max_block_entities = 250_000;
@@ -459,27 +465,8 @@ pub fn untrusted_decode_limits() -> DecodeLimits {
     limits
 }
 
-/// Decode limits for artifacts returned by the editor's own `flow-engine` run.
-/// Large `.schem` BlockData streams straight into narrow 16³ chunks without buffering.
-pub fn run_output_decode_limits() -> DecodeLimits {
-    let mut limits = DecodeLimits::default();
-    limits.max_input_bytes = 128 * 1024 * 1024;
-    limits.max_volume = 1_000_000_000;
-    limits.max_decompressed_bytes = 1_200_000_000;
-    limits.max_nbt_collection_items = 1_000_000_000;
-    limits.max_nbt_nodes = 16_000_000;
-    limits.max_palette_entries = 65_536;
-    limits.max_block_entities = 250_000;
-    limits.max_entities = 100_000;
-    limits
-}
-
-fn decode_schematic_bytes(bytes: &[u8], ext: &str, from_run_output: bool) -> Result<UniversalSchematic> {
-    let limits = if from_run_output {
-        run_output_decode_limits()
-    } else {
-        untrusted_decode_limits()
-    };
+fn decode_schematic_bytes(bytes: &[u8], ext: &str) -> Result<UniversalSchematic> {
+    let limits = editor_decode_limits();
 
     if ext.eq_ignore_ascii_case("schem") {
         nucleation::formats::schematic::from_schematic_bounded(bytes, &limits)
@@ -497,22 +484,18 @@ fn decode_schematic_bytes(bytes: &[u8], ext: &str, from_run_output: bool) -> Res
 
 impl SchematicModel {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        Self::from_bytes_for(bytes, "", false)
+        Self::from_bytes_with_hint(bytes, "")
     }
 
     pub fn from_bytes_with_hint(bytes: &[u8], ext: &str) -> Result<Self> {
-        Self::from_bytes_for(bytes, ext, false)
-    }
-
-    pub fn from_bytes_for(bytes: &[u8], ext: &str, from_run_output: bool) -> Result<Self> {
-        let schematic = decode_schematic_bytes(bytes, ext, from_run_output)?;
+        let schematic = decode_schematic_bytes(bytes, ext)?;
         #[cfg(target_arch = "wasm32")]
         {
             let mut model = Self::from_schematic(schematic);
             // Drop the decoded UniversalSchematic now that GPU buffers + thumbnail are uploaded,
             // retaining only the compact compressed bytes (~0.3–2 MiB) for export / late pack reload.
             model.schematic = None;
-            model.raw_bytes = Some((Arc::from(bytes), ext.to_owned(), from_run_output));
+            model.raw_bytes = Some((Arc::from(bytes), ext.to_owned()));
             Ok(model)
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -701,12 +684,12 @@ impl SchematicModel {
     pub fn export_schem_bytes(&self) -> Result<Vec<u8>> {
         #[cfg(target_arch = "wasm32")]
         {
-            if let Some((bytes, ext, from_run_output)) = &self.raw_bytes {
+            if let Some((bytes, ext)) = &self.raw_bytes {
                 // Re-encode through Nucleation's streaming reader/writer so saved
                 // `.schem` files preserve the exact normalized metadata (Offset [0,0,0]
                 // and Metadata.mc_version) that WorldEdit and the native build expect,
                 // without materializing a dense volume buffer.
-                let schematic = decode_schematic_bytes(bytes, ext, *from_run_output)?;
+                let schematic = decode_schematic_bytes(bytes, ext)?;
                 let mgr = get_manager();
                 let guard = mgr
                     .lock()
@@ -810,8 +793,8 @@ impl SchematicModel {
         let decoded_tmp;
         let schematic = if let Some(s) = self.schematic.as_ref() {
             s
-        } else if let Some((bytes, ext, from_run_output)) = &self.raw_bytes {
-            decoded_tmp = decode_schematic_bytes(bytes, ext, *from_run_output).ok()?;
+        } else if let Some((bytes, ext)) = &self.raw_bytes {
+            decoded_tmp = decode_schematic_bytes(bytes, ext).ok()?;
             &decoded_tmp
         } else {
             return None;
@@ -865,8 +848,8 @@ impl SchematicModel {
         let decoded_tmp;
         let schematic = if let Some(s) = self.schematic.as_ref() {
             s
-        } else if let Some((bytes, ext, from_run_output)) = &self.raw_bytes {
-            let Ok(s) = decode_schematic_bytes(bytes, ext, *from_run_output) else {
+        } else if let Some((bytes, ext)) = &self.raw_bytes {
+            let Ok(s) = decode_schematic_bytes(bytes, ext) else {
                 return;
             };
             decoded_tmp = s;
@@ -926,7 +909,7 @@ mod tests {
         let _ = neg.set_block_from_string(-12, -12, -12, "minecraft:stone");
         let _ = neg.set_block_from_string(-10, -10, -10, "minecraft:stone");
         let raw_engine_schem = nucleation::formats::schematic::to_schematic(&neg).unwrap();
-        let loaded = SchematicModel::from_bytes_for(&raw_engine_schem, "schem", true).unwrap();
+        let loaded = SchematicModel::from_bytes_with_hint(&raw_engine_schem, "schem").unwrap();
         let saved = loaded.export_schem_bytes().unwrap();
 
         let ref_decoded = nucleation::formats::schematic::from_schematic(&raw_engine_schem).unwrap();
@@ -1025,6 +1008,20 @@ mod tests {
 
         cam.exit_first_person();
         assert!(!cam.first_person);
+    }
+
+    #[test]
+    fn editor_decode_limits_stay_within_nucleation_defaults() {
+        let defaults = DecodeLimits::default();
+        let limits = editor_decode_limits();
+        assert!(limits.max_input_bytes <= defaults.max_input_bytes);
+        assert!(limits.max_decompressed_bytes <= defaults.max_decompressed_bytes);
+        assert!(limits.max_volume <= defaults.max_volume);
+        assert!(limits.max_nbt_collection_items <= defaults.max_nbt_collection_items);
+        assert!(limits.max_nbt_nodes <= defaults.max_nbt_nodes);
+        assert!(limits.max_palette_entries <= defaults.max_palette_entries);
+        assert!(limits.max_block_entities <= defaults.max_block_entities);
+        assert!(limits.max_entities <= defaults.max_entities);
     }
 
     #[test]

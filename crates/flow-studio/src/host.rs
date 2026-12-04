@@ -9,6 +9,7 @@
 use serde_json::{Map, Value};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::bundle::load_flow_bytes;
 use crate::flow_doc::FlowDocument;
@@ -42,19 +43,25 @@ pub struct InitialContext {
     pub theme_colors: Option<Map<String, Value>>,
 }
 
+/// Maximum size of a user-picked input file in the browser editor.
+/// Checked on the JS `Uint8Array` length *before* copying bytes into WASM memory,
+/// matching `flow-engine`'s default `max_asset_bytes` (16 MiB).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub const MAX_PICKED_FILE_BYTES: usize = 16 * 1024 * 1024;
+
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub struct FileInputPayload {
     pub field_name: String,
     pub name: String,
-    pub bytes: Vec<u8>,
+    pub bytes: Arc<Vec<u8>>,
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub struct PickedFile {
     pub name: String,
-    pub bytes: Vec<u8>,
+    pub bytes: Arc<Vec<u8>>,
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -307,7 +314,7 @@ pub fn save_native_export(flow: &FlowDocument, as_bundle: bool) -> Result<String
 mod web_bridge {
     use super::*;
     use crate::runner::{FlowRunResult, NodeTraceEntry, RunStats, map_viewers_to_nodes};
-    use crate::viewers::{data::viewer_from_json, decode_artifact_bytes_for};
+    use crate::viewers::{data::viewer_from_json, decode_artifact_bytes};
     use indexmap::IndexMap;
     use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
     use std::collections::HashMap;
@@ -631,7 +638,7 @@ mod web_bridge {
                 let Some(bytes) = prop_bytes(&item, "bytes") else {
                     continue;
                 };
-                match decode_artifact_bytes_for(&bytes, &filename, &format, true) {
+                match decode_artifact_bytes(&bytes, &filename, &format) {
                     Ok(viewer) => {
                         output_viewers.insert(key, viewer);
                     }
@@ -723,9 +730,22 @@ mod web_bridge {
             return Ok(None);
         }
         let name = prop_str(&val, "name").unwrap_or_else(|| "upload.bin".to_owned());
-        let bytes = prop_bytes(&val, "bytes")
+        let arr = Reflect::get(&val, &JsValue::from_str("bytes"))
+            .ok()
+            .and_then(|v| v.dyn_into::<Uint8Array>().ok())
             .ok_or_else(|| "pickFile returned object without Uint8Array bytes".to_owned())?;
-        Ok(Some(PickedFile { name, bytes }))
+        let byte_len = arr.byte_length() as usize;
+        if byte_len > super::MAX_PICKED_FILE_BYTES {
+            return Err(format!(
+                "File '{name}' ({:.1} MiB) exceeds the {} MiB input file limit",
+                byte_len as f64 / (1024.0 * 1024.0),
+                super::MAX_PICKED_FILE_BYTES / (1024 * 1024)
+            ));
+        }
+        Ok(Some(PickedFile {
+            name,
+            bytes: super::Arc::new(arr.to_vec()),
+        }))
     }
 
     pub fn download_file(filename: &str, bytes: &[u8]) {

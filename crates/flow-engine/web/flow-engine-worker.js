@@ -117,9 +117,75 @@ async function initEngine(wasmUrl) {
   memRef = memory;
 }
 
+const DEFAULT_MAX_ASSET_BYTES = 16 * 1024 * 1024;
+
+function decodedBase64Bytes(b64) {
+  const len = b64.length;
+  if (len === 0) return 0;
+  let pad = 0;
+  if (b64.charCodeAt(len - 1) === 61) pad++;
+  if (len > 1 && b64.charCodeAt(len - 2) === 61) pad++;
+  return Math.floor((len * 3) / 4) - pad;
+}
+
+function precheckInputAssetLimits(inputs, options) {
+  let optsObj = options;
+  if (typeof options === "string") {
+    try {
+      optsObj = JSON.parse(options);
+    } catch {
+      optsObj = null;
+    }
+  }
+  const maxAssetBytes =
+    typeof optsObj?.max_asset_bytes === "number" && optsObj.max_asset_bytes > 0
+      ? optsObj.max_asset_bytes
+      : DEFAULT_MAX_ASSET_BYTES;
+
+  if (typeof inputs === "string") {
+    if (inputs.length > maxAssetBytes) {
+      try {
+        return precheckInputAssetLimits(JSON.parse(inputs), optsObj);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  if (!inputs || typeof inputs !== "object") return null;
+  for (const [key, val] of Object.entries(inputs)) {
+    if (!val || typeof val !== "object") continue;
+    let byteLen = 0;
+    if (typeof val.base64 === "string") {
+      byteLen = decodedBase64Bytes(val.base64);
+    } else if (typeof val.data === "string") {
+      byteLen = decodedBase64Bytes(val.data);
+    } else if (val.bytes instanceof Uint8Array) {
+      byteLen = val.bytes.byteLength;
+    }
+    if (byteLen > maxAssetBytes) {
+      return {
+        ok: false,
+        error_code: "asset_error",
+        error: `Asset '${key}' (${byteLen} bytes) exceeds max_asset_bytes (${maxAssetBytes})`,
+        outputs: {},
+        artifacts: {},
+        logs: [],
+        trace: [],
+      };
+    }
+  }
+  return null;
+}
+
 function runFlow(flowJson, inputs, options) {
   if (!instance) {
     throw new Error("flow_engine not initialized; send { type: 'init', wasmUrl } first");
+  }
+  const rejected = precheckInputAssetLimits(inputs, options);
+  if (rejected) {
+    return rejected;
   }
   const inputsStr = typeof inputs === "string" ? inputs : JSON.stringify(inputs ?? {});
   const optsStr = typeof options === "string" ? options : JSON.stringify(options ?? {});

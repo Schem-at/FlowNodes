@@ -30,6 +30,10 @@ use crate::viewers::schematic::CameraState;
 /// Maximum total GPU vertices resident across cached scenes (~138 MiB VRAM with u16 indices).
 /// Exceeding this budget evicts older cached scenes first, then steps down LOD instead of OOM.
 const MAX_GPU_VERTICES: usize = 6_000_000;
+/// Minimum uploaded vertex count (~23 MiB VRAM) before a single `webglcontextlost`
+/// shortly after upload is blamed on GPU memory pressure and steps down LOD.
+/// Lightweight scenes that lose context transiently recover at full 1× detail.
+const GPU_OOM_FALLBACK_MIN_VERTICES: usize = 1_000_000;
 const MAX_CACHED_SCENES: usize = 4;
 const TILE_TEX_WIDTH: usize = 256;
 
@@ -269,6 +273,15 @@ impl GpuScene {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct LastUpload {
+    model_id: u64,
+    lod: u32,
+    vertices: usize,
+    finished_at_ms: f64,
+    in_progress: bool,
+}
+
 struct WebGlViewport {
     canvas: HtmlCanvasElement,
     gl: GL,
@@ -288,11 +301,15 @@ struct WebGlViewport {
     scenes: Vec<GpuScene>,
     use_clock: u64,
     context_lost: bool,
-    /// Per-model minimum LOD stepped down when GPU OOM or WebGL context loss occurs.
+    /// Per-model minimum LOD stepped down when GPU OOM or repeated post-upload loss occurs.
     min_lod_for_model: HashMap<u64, u32>,
-    /// Most recent upload `(model_id, lod_step, perf_now_ms)` so an asynchronous
-    /// GPU OOM arriving as `webglcontextlost` right after upload steps down LOD.
-    last_upload: Option<(u64, u32, f64)>,
+    /// Most recent upload metadata so an asynchronous GPU OOM arriving as
+    /// `webglcontextlost` right after a heavy upload steps down LOD, while transient
+    /// context loss on small builds recovers at full 1× detail.
+    last_upload: Option<LastUpload>,
+    /// Consecutive recent context-loss count for `(model_id, lod)` so even a smaller
+    /// scene that repeatedly crashes a constrained GPU will still step down instead of looping.
+    recent_loss_streak: Option<(u64, u32, u32)>,
     last_rect: Option<(f32, f32, f32, f32)>,
     last_clip_quantized: Option<[i32; 4]>,
     visible: bool,
@@ -764,16 +781,42 @@ impl WebGlViewport {
                             for scene in vp.scenes.drain(..) {
                                 scene.dispose(&vp.gl, true);
                             }
-                            // If a context loss arrives during or right after an upload,
-                            // treat it as GPU OOM and step down LOD on recovery.
-                            if let Some((mid, lod, ts)) = vp.last_upload
-                                && (now - ts) < 5_000.0
-                            {
-                                let next = next_coarser_lod(lod);
-                                vp.min_lod_for_model.insert(mid, next);
-                                log::warn!(
-                                    "flow-studio: WebGL context lost after LOD {lod}x upload -> stepping down to LOD {next}x"
-                                );
+                            // Only blame a recent context loss on GPU memory pressure when
+                            // the uploaded scene was genuinely heavy (>= 1M vertices) or
+                            // the exact same (model, lod) has already lost context repeatedly
+                            // right after upload. Small scenes recover at full 1× detail.
+                            if let Some(u) = vp.last_upload {
+                                let recent = u.in_progress || (now - u.finished_at_ms) < 5_000.0;
+                                let is_heavy = u.vertices >= GPU_OOM_FALLBACK_MIN_VERTICES;
+                                let streak = match vp.recent_loss_streak {
+                                    Some((mid, lod, n))
+                                        if mid == u.model_id && lod == u.lod && recent =>
+                                    {
+                                        n + 1
+                                    }
+                                    _ if recent => 1,
+                                    _ => 0,
+                                };
+                                vp.recent_loss_streak = if streak > 0 {
+                                    Some((u.model_id, u.lod, streak))
+                                } else {
+                                    None
+                                };
+                                if recent && (is_heavy || streak >= 2) {
+                                    let next = next_coarser_lod(u.lod);
+                                    vp.min_lod_for_model.insert(u.model_id, next);
+                                    log::warn!(
+                                        "flow-studio: WebGL context lost after LOD {}x upload ({} verts, streak={streak}) -> stepping down to LOD {next}x",
+                                        u.lod,
+                                        u.vertices
+                                    );
+                                } else {
+                                    log::info!(
+                                        "flow-studio: WebGL context lost on lightweight scene ({} verts, LOD {}x) -> restoring at full detail",
+                                        u.vertices,
+                                        u.lod
+                                    );
+                                }
                             }
                         }
                     });
@@ -830,6 +873,7 @@ impl WebGlViewport {
             context_lost: false,
             min_lod_for_model: HashMap::new(),
             last_upload: None,
+            recent_loss_streak: None,
             last_rect: None,
             last_clip_quantized: None,
             visible: false,
@@ -875,6 +919,7 @@ impl WebGlViewport {
         }
         self.min_lod_for_model.clear();
         self.last_upload = None;
+        self.recent_loss_streak = None;
         self.stage_verts = Vec::new();
         self.stage_indices = Vec::new();
     }
@@ -1004,7 +1049,13 @@ impl WebGlViewport {
 
         for &lod in lod_candidates {
             self.remove_scene(key);
-            self.last_upload = Some((model_id, lod, perf_now_ms()));
+            self.last_upload = Some(LastUpload {
+                model_id,
+                lod,
+                vertices: 0,
+                finished_at_ms: perf_now_ms(),
+                in_progress: true,
+            });
 
             let mut stream = match schematic.stream_compact_chunks(pack, &cfg, lod) {
                 Ok(s) => s,
@@ -1062,6 +1113,9 @@ impl WebGlViewport {
                     chunks.push(gpu_chunk);
                     total_verts += cv;
                     total_tris += ct;
+                    if let Some(u) = self.last_upload.as_mut() {
+                        u.vertices = total_verts;
+                    }
                 }
                 drop(chunk);
 
@@ -1091,17 +1145,31 @@ impl WebGlViewport {
 
             if lost_mid_upload {
                 self.context_lost = true;
-                let next = next_coarser_lod(lod);
-                self.min_lod_for_model.insert(model_id, next);
-                log::warn!(
-                    "flow-studio: WebGL context lost during LOD {lod}x upload -> stepping down to LOD {next}x"
-                );
+                let streak = match self.recent_loss_streak {
+                    Some((mid, prev_lod, n)) if mid == model_id && prev_lod == lod => n + 1,
+                    _ => 1,
+                };
+                self.recent_loss_streak = Some((model_id, lod, streak));
+                let is_heavy = total_verts >= GPU_OOM_FALLBACK_MIN_VERTICES;
+                let note = if is_heavy || streak >= 2 {
+                    let next = next_coarser_lod(lod);
+                    self.min_lod_for_model.insert(model_id, next);
+                    log::warn!(
+                        "flow-studio: WebGL context lost during LOD {lod}x upload ({total_verts} verts, streak={streak}) -> stepping down to LOD {next}x"
+                    );
+                    "WebGL context lost — recovering at coarser detail..."
+                } else {
+                    log::info!(
+                        "flow-studio: WebGL context lost during lightweight LOD {lod}x upload ({total_verts} verts) -> will retry at full detail"
+                    );
+                    "WebGL context lost — restoring..."
+                };
                 return UploadSummary {
                     lod_step: lod,
                     chunk_count: 0,
                     total_vertices: 0,
                     total_triangles: 0,
-                    note: Some("WebGL context lost — recovering at coarser detail...".to_owned()),
+                    note: Some(note.to_owned()),
                 };
             }
 
@@ -1159,7 +1227,16 @@ impl WebGlViewport {
                 summary: summary.clone(),
                 last_used: self.use_clock,
             });
-            self.last_upload = Some((model_id, lod, perf_now_ms()));
+            self.last_upload = Some(LastUpload {
+                model_id,
+                lod,
+                vertices: total_verts,
+                finished_at_ms: perf_now_ms(),
+                in_progress: false,
+            });
+            if matches!(self.recent_loss_streak, Some((mid, _, _)) if mid != model_id) {
+                self.recent_loss_streak = None;
+            }
             log::info!(
                 "flow-studio: streamed {} chunks ({} verts, {} tris, LOD {}x, cached_scenes={})",
                 summary.chunk_count,

@@ -56,8 +56,6 @@ use crate::theme::*;
 use crate::viewers::ViewerData;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::viewers::decode_artifact_file;
-#[cfg(target_arch = "wasm32")]
-use crate::viewers::decode_artifact_bytes;
 use crate::viewers::panel::{ViewerPanelEvent, ViewerPanelView};
 
 #[derive(Clone, Debug)]
@@ -1661,7 +1659,9 @@ impl FlowStudioView {
                         .next()
                         .unwrap_or("")
                         .to_lowercase();
-                    let preview = decode_artifact_bytes(&picked.bytes, &picked.name, &ext).ok();
+                    let preview =
+                        crate::viewers::decode_artifact_arc(picked.bytes.clone(), &picked.name, &ext)
+                            .ok();
                     let _ = this.update(cx, |studio, cx| {
                         let name = picked.name.clone();
                         if let Some(node) = studio.flow.find_node_mut(&node_id) {

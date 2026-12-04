@@ -150,23 +150,36 @@ pub fn decode_artifact_file(path: &Path, format_hint: Option<&str>) -> Result<Vi
         })
         .unwrap_or_default();
 
-    decode_artifact_bytes_for(&bytes, &filename, &ext, true)
+    decode_artifact_arc(Arc::new(bytes), &filename, &ext)
 }
 
 /// Decode raw artifact bytes into `ViewerData` based on magic bytes and format/extension.
-/// Uses tighter decode limits suitable for untrusted / user-picked files.
 pub fn decode_artifact_bytes(bytes: &[u8], filename: &str, ext: &str) -> Result<ViewerData> {
-    decode_artifact_bytes_for(bytes, filename, ext, false)
+    decode_artifact_inner(bytes, None, filename, ext)
 }
 
-/// Decode raw artifact bytes into `ViewerData`, selecting tighter limits for user-picked
-/// files (`from_run_output = false`) and larger streaming limits for engine run outputs.
-pub fn decode_artifact_bytes_for(
-    bytes: &[u8],
+/// Decode shared `Arc<Vec<u8>>` artifact bytes into `ViewerData`, avoiding extra byte
+/// copies when falling back to `ViewerData::File` or `ViewerData::Text`.
+pub fn decode_artifact_arc(
+    bytes: Arc<Vec<u8>>,
     filename: &str,
     ext: &str,
-    from_run_output: bool,
 ) -> Result<ViewerData> {
+    let slice: &[u8] = bytes.as_slice();
+    decode_artifact_inner(slice, Some(&bytes), filename, ext)
+}
+
+fn decode_artifact_inner(
+    bytes: &[u8],
+    shared: Option<&Arc<Vec<u8>>>,
+    filename: &str,
+    ext: &str,
+) -> Result<ViewerData> {
+    let clone_shared = || match shared {
+        Some(arc) => arc.clone(),
+        None => Arc::new(bytes.to_vec()),
+    };
+
     // 1. NGRD binary Grid2D
     if ((bytes.len() >= 12 && &bytes[0..4] == b"NGRD") || ext == "ngrd")
         && let Ok(grid) = DecodedGrid::from_bytes(bytes)
@@ -182,7 +195,7 @@ pub fn decode_artifact_bytes_for(
         ext,
         "schem" | "litematic" | "mcstructure" | "schematic" | "snapshot"
     ) {
-        match SchematicModel::from_bytes_for(bytes, ext, from_run_output) {
+        match SchematicModel::from_bytes_with_hint(bytes, ext) {
             Ok(model) => return Ok(ViewerData::Schematic(Arc::new(model))),
             Err(err) => {
                 #[cfg(target_arch = "wasm32")]
@@ -191,7 +204,7 @@ pub fn decode_artifact_bytes_for(
                     filename: filename.to_owned(),
                     format: ext.to_owned(),
                     byte_len: bytes.len(),
-                    raw_bytes: Arc::new(bytes.to_vec()),
+                    raw_bytes: clone_shared(),
                     decode_note: Some(format!(
                         "Could not preview as 3D schematic ({err}); file is intact for inspection and download."
                     )),
@@ -200,7 +213,7 @@ pub fn decode_artifact_bytes_for(
         }
     }
     if matches!(ext, "nbt" | "snbt")
-        && let Ok(model) = SchematicModel::from_bytes_for(bytes, ext, from_run_output)
+        && let Ok(model) = SchematicModel::from_bytes_with_hint(bytes, ext)
     {
         return Ok(ViewerData::Schematic(Arc::new(model)));
     }
@@ -228,7 +241,7 @@ pub fn decode_artifact_bytes_for(
             content: text.to_owned(),
             format: ext.to_owned(),
             line_count,
-            raw_bytes: Arc::new(bytes.to_vec()),
+            raw_bytes: clone_shared(),
         });
     }
 
@@ -236,7 +249,7 @@ pub fn decode_artifact_bytes_for(
     if let Ok(img) = DecodedImage::from_bytes(bytes, ext) {
         return Ok(ViewerData::Image(Arc::new(img)));
     }
-    if let Ok(model) = SchematicModel::from_bytes_for(bytes, "", from_run_output) {
+    if let Ok(model) = SchematicModel::from_bytes_with_hint(bytes, "") {
         return Ok(ViewerData::Schematic(Arc::new(model)));
     }
 
@@ -248,7 +261,7 @@ pub fn decode_artifact_bytes_for(
             ext.to_owned()
         },
         byte_len: bytes.len(),
-        raw_bytes: Arc::new(bytes.to_vec()),
+        raw_bytes: clone_shared(),
         decode_note: None,
     })
 }
@@ -296,7 +309,7 @@ mod tests {
     #[test]
     fn undecodable_schem_falls_back_to_downloadable_file_with_note() {
         let junk = b"not a valid gzip schematic";
-        let viewer = decode_artifact_bytes_for(junk, "broken.schem", "schem", true).unwrap();
+        let viewer = decode_artifact_bytes(junk, "broken.schem", "schem").unwrap();
         match viewer {
             ViewerData::File {
                 filename,
