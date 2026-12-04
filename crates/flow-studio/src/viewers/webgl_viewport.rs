@@ -189,6 +189,8 @@ struct WebGlViewport {
 }
 
 thread_local! {
+    /// The area the view may show in (left, top, right, bottom), and the clip last applied.
+    static CLIP: RefCell<(Option<[f32; 4]>, String)> = const { RefCell::new((None, String::new())) };
     static VIEWPORT: RefCell<Option<WebGlViewport>> = const { RefCell::new(None) };
 }
 
@@ -701,8 +703,31 @@ pub fn sync_and_render(
             vp.set_visible(true);
             let (pw, ph) = vp.sync_rect(x, y, w, h);
             vp.draw_scene(cam, min_y, max_y_rel, pw, ph);
+            CLIP.with(|clip| {
+                let mut clip = clip.borrow_mut();
+                let inset = match clip.0 {
+                    Some([left, top, right, bottom]) => format!(
+                        "inset({:.1}px {:.1}px {:.1}px {:.1}px)",
+                        (top - y).max(0.0),
+                        (x + w - right).max(0.0),
+                        (y + h - bottom).max(0.0),
+                        (left - x).max(0.0),
+                    ),
+                    None => "none".to_owned(),
+                };
+                if clip.1 != inset {
+                    let _ = vp.canvas.style().set_property("clip-path", &inset);
+                    clip.1 = inset;
+                }
+            });
         }
     });
+}
+
+/// The view sits above the editor's own drawing, so nothing there clips it. This keeps it inside
+/// the panel it belongs to when that panel scrolls it partly out of sight.
+pub fn clip_to(left: f32, top: f32, right: f32, bottom: f32) {
+    CLIP.with(|clip| clip.borrow_mut().0 = Some([left, top, right, bottom]));
 }
 
 /// Hide the hardware WebGL2 `<canvas>` immediately (when switching tabs, non-schematic viewers,

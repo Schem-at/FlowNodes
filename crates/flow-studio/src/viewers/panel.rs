@@ -710,10 +710,17 @@ impl ViewerPanelView {
             .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
             .child(
                 canvas(
-                    move |bounds, _, _app| {
+                    move |bounds, _window, _app| {
                         *bounds_ref.borrow_mut() = bounds;
                         #[cfg(target_arch = "wasm32")]
                         if !snapshot_3d {
+                            let mask = _window.content_mask().bounds;
+                            crate::viewers::webgl_viewport::clip_to(
+                                mask.origin.x.into(),
+                                mask.origin.y.into(),
+                                (mask.origin.x + mask.size.width).into(),
+                                (mask.origin.y + mask.size.height).into(),
+                            );
                             if gl_blocked || _app.has_active_drag() {
                                 crate::viewers::webgl_viewport::hide();
                             } else {
