@@ -96,9 +96,13 @@ void main() {
         vec2 half_px = 0.5 * u_atlas_inv_size;
         vec2 tile_span = max(v_tile_rect.zw - 2.0 * half_px, vec2(0.0));
         vec2 atlas_uv = v_tile_rect.xy + half_px + frac_uv * tile_span;
-        vec2 uv_dx = dFdx(v_uv) * v_tile_rect.zw;
-        vec2 uv_dy = dFdy(v_uv) * v_tile_rect.zw;
+        // Clamp derivatives so mip selection stays inside this 16x16 tile and
+        // never averages across adjacent atlas tiles or empty padding at far zoom.
+        vec2 max_grad = v_tile_rect.zw * 0.125;
+        vec2 uv_dx = clamp(dFdx(v_uv) * v_tile_rect.zw, -max_grad, max_grad);
+        vec2 uv_dy = clamp(dFdy(v_uv) * v_tile_rect.zw, -max_grad, max_grad);
         tex = textureGrad(u_atlas, atlas_uv, uv_dx, uv_dy);
+        tex.a = 1.0;
     }
 
     float mat_alpha = tex.a * v_color.a;
@@ -373,6 +377,61 @@ fn upload_compact_batch(
     })
 }
 
+fn dilate_transparent_rgb(width: usize, height: usize, pixels: &[u8]) -> Vec<u8> {
+    let mut buf = pixels.to_vec();
+    let mut next = buf.clone();
+    // Spread RGB from opaque/translucent texels into adjacent alpha==0 padding
+    // without modifying alpha, preventing dark RGB bleeding during mipmap generation.
+    for _ in 0..4 {
+        let mut changed = false;
+        for y in 0..height {
+            for x in 0..width {
+                let i = (y * width + x) * 4;
+                if buf[i + 3] != 0 || (buf[i] | buf[i + 1] | buf[i + 2]) != 0 {
+                    continue;
+                }
+                let mut r = 0u32;
+                let mut g = 0u32;
+                let mut b = 0u32;
+                let mut count = 0u32;
+                for dy in -1i32..=1 {
+                    let ny = y as i32 + dy;
+                    if ny < 0 || ny >= height as i32 {
+                        continue;
+                    }
+                    for dx in -1i32..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nx = x as i32 + dx;
+                        if nx < 0 || nx >= width as i32 {
+                            continue;
+                        }
+                        let ni = (ny as usize * width + nx as usize) * 4;
+                        if buf[ni + 3] != 0 || (buf[ni] | buf[ni + 1] | buf[ni + 2]) != 0 {
+                            r += buf[ni] as u32;
+                            g += buf[ni + 1] as u32;
+                            b += buf[ni + 2] as u32;
+                            count += 1;
+                        }
+                    }
+                }
+                if count > 0 {
+                    next[i] = (r / count) as u8;
+                    next[i + 1] = (g / count) as u8;
+                    next[i + 2] = (b / count) as u8;
+                    changed = true;
+                }
+            }
+        }
+        buf.copy_from_slice(&next);
+        if !changed {
+            break;
+        }
+    }
+    buf
+}
+
 fn upload_atlas_tex(gl: &GL, width: u32, height: u32, pixels: &[u8]) -> Option<(WebGlTexture, [f32; 2])> {
     let tex = gl.create_texture()?;
     gl.bind_texture(GL::TEXTURE_2D, Some(&tex));
@@ -382,8 +441,10 @@ fn upload_atlas_tex(gl: &GL, width: u32, height: u32, pixels: &[u8]) -> Option<(
     let w = width.max(1) as i32;
     let h = height.max(1) as i32;
     let fallback_px = [255u8, 255, 255, 255];
+    let dilated;
     let (tw, th, px) = if pixels.len() == (w as usize * h as usize * 4) {
-        (w, h, pixels)
+        dilated = dilate_transparent_rgb(w as usize, h as usize, pixels);
+        (w, h, dilated.as_slice())
     } else {
         (1, 1, &fallback_px[..])
     };
@@ -407,6 +468,9 @@ fn upload_atlas_tex(gl: &GL, width: u32, height: u32, pixels: &[u8]) -> Option<(
         GL::TEXTURE_MIN_FILTER,
         GL::NEAREST_MIPMAP_LINEAR as i32,
     );
+    // Cap mipmap chain at level 3 (2x2 per 16x16 tile) so distant views never
+    // bleed across tile borders in the shared atlas.
+    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MAX_LEVEL, 3);
     gl.generate_mipmap(GL::TEXTURE_2D);
     gl.bind_texture(GL::TEXTURE_2D, None);
     Some((tex, [1.0 / tw as f32, 1.0 / th as f32]))
