@@ -24,6 +24,8 @@ use crate::viewers::schematic::CameraState;
 pub enum ViewerPanelEvent {
     EnterImmersive,
     ExitImmersive,
+    /// A snapshot viewer drew through the shared WebGL view, which now holds its picture.
+    SnapshotTaken,
 }
 
 /// Reusable interactive GPUI panel that renders any `ViewerData` (3D orbitable/first-person/sliceable
@@ -48,6 +50,13 @@ pub struct ViewerPanelView {
     webgl_blocked: bool,
     /// The 3D view was last laid out filling its panel, with nothing around it to scroll.
     fills_panel: std::cell::Cell<bool>,
+    /// A second viewer beside the main one. In a browser there is one WebGL view for the whole
+    /// editor and the main viewer owns it, so this one shows 3D as pictures taken through it.
+    snapshot_3d: bool,
+    #[cfg(target_arch = "wasm32")]
+    snapshot: Option<(Arc<RenderImage>, u32, u32)>,
+    #[cfg(target_arch = "wasm32")]
+    snapshot_stale: bool,
     // Image state
     image_fit: bool,
     // Grid state
@@ -89,12 +98,54 @@ impl ViewerPanelView {
             #[cfg(target_arch = "wasm32")]
             webgl_blocked: false,
             fills_panel: std::cell::Cell::new(false),
+            snapshot_3d: false,
+            #[cfg(target_arch = "wasm32")]
+            snapshot: None,
+            #[cfg(target_arch = "wasm32")]
+            snapshot_stale: true,
             image_fit: true,
             grid_cmap: GridColormap::Terrain,
             cached_grid_img: None,
             anim_frame: 0,
             hex_page: 0,
             note: None,
+        }
+    }
+
+    /// A viewer that can sit beside the main one (see `snapshot_3d`).
+    pub fn new_snapshot(cx: &mut Context<Self>) -> Self {
+        let mut viewer = Self::new(cx);
+        viewer.snapshot_3d = true;
+        viewer
+    }
+
+    /// Takes the 3D picture again when the camera, the data or the size changed.
+    #[cfg(target_arch = "wasm32")]
+    fn refresh_snapshot(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(ViewerData::Schematic(model)) = &self.data else {
+            return;
+        };
+        let bounds = *self.viewport_bounds.borrow();
+        let scale = window.scale_factor().clamp(1.0, 2.0);
+        let w: f32 = bounds.size.width.into();
+        let h: f32 = bounds.size.height.into();
+        // Before the first layout the size is unknown; the next frame takes it again.
+        let (w, h) = if w > 8.0 && h > 8.0 { (w, h) } else { (560.0, 320.0) };
+        let (pw, ph) = ((w * scale) as u32, (h * scale) as u32);
+        let sized = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|(_, sw, sh)| *sw == pw && *sh == ph);
+        if sized && !self.snapshot_stale {
+            return;
+        }
+        if let Some(image) = model.render_snapshot(&self.cam, pw, ph) {
+            self.snapshot = Some((image, pw, ph));
+        }
+        self.snapshot_stale = false;
+        cx.emit(ViewerPanelEvent::SnapshotTaken);
+        if !sized {
+            cx.notify();
         }
     }
 
@@ -243,11 +294,17 @@ impl ViewerPanelView {
                     self.cached_schem_img = None;
                 }
                 #[cfg(target_arch = "wasm32")]
-                crate::viewers::webgl_viewport::hide();
+                if !self.snapshot_3d {
+                    crate::viewers::webgl_viewport::hide();
+                }
                 self.cached_grid_img = None;
             }
         }
         self.data = data;
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.snapshot_stale = true;
+        }
         cx.notify();
     }
 
@@ -258,7 +315,9 @@ impl ViewerPanelView {
                 self.cached_schem_img = model.render_image(&self.cam);
             }
             #[cfg(target_arch = "wasm32")]
-            {
+            if self.snapshot_3d {
+                self.snapshot_stale = true;
+            } else {
                 if !self.webgl_blocked {
                     let b = *self.viewport_bounds.borrow();
                     let x: f32 = b.origin.x.into();
@@ -309,6 +368,10 @@ impl ViewerPanelView {
             #[cfg(not(target_arch = "wasm32"))]
             cx.notify();
             #[cfg(target_arch = "wasm32")]
+            if self.snapshot_3d {
+                cx.notify();
+            }
+            #[cfg(target_arch = "wasm32")]
             let _ = cx;
         } else if let Some((start, start_yaw, start_pitch)) = self.orbit_drag {
             let dx: f32 = (event.position.x - start.x).into();
@@ -324,12 +387,16 @@ impl ViewerPanelView {
             #[cfg(not(target_arch = "wasm32"))]
             cx.notify();
             #[cfg(target_arch = "wasm32")]
+            if self.snapshot_3d {
+                cx.notify();
+            }
+            #[cfg(target_arch = "wasm32")]
             let _ = cx;
         }
     }
 
     fn handle_orbit_up(&mut self, _event: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
-        if self.orbit_drag.take().is_some() || self.pan_drag.take().is_some() {
+        if self.orbit_drag.take().is_some() | self.pan_drag.take().is_some() {
             cx.notify();
         }
     }
@@ -377,6 +444,10 @@ impl ViewerPanelView {
         #[cfg(not(target_arch = "wasm32"))]
         cx.notify();
         #[cfg(target_arch = "wasm32")]
+        if self.snapshot_3d {
+            cx.notify();
+        }
+        #[cfg(target_arch = "wasm32")]
         let _ = cx;
     }
 
@@ -396,6 +467,10 @@ impl ViewerPanelView {
             self.rerender_schematic();
             #[cfg(not(target_arch = "wasm32"))]
             cx.notify();
+            #[cfg(target_arch = "wasm32")]
+            if self.snapshot_3d {
+                cx.notify();
+            }
         }
     }
 
@@ -516,6 +591,10 @@ impl ViewerPanelView {
                     self.rerender_schematic();
                     #[cfg(not(target_arch = "wasm32"))]
                     cx.notify();
+                    #[cfg(target_arch = "wasm32")]
+                    if self.snapshot_3d {
+                        cx.notify();
+                    }
                 }
             }
             self.ensure_fp_movement_loop(window, cx);
@@ -589,6 +668,8 @@ impl ViewerPanelView {
         #[cfg(target_arch = "wasm32")]
         let cam_for_gl = self.cam;
         #[cfg(target_arch = "wasm32")]
+        let snapshot_3d = self.snapshot_3d;
+        #[cfg(target_arch = "wasm32")]
         let gl_blocked = self.webgl_blocked;
         #[cfg(target_arch = "wasm32")]
         let min_y_clip = if full_height { 36.0 } else { 72.0 };
@@ -632,7 +713,7 @@ impl ViewerPanelView {
                     move |bounds, _, _app| {
                         *bounds_ref.borrow_mut() = bounds;
                         #[cfg(target_arch = "wasm32")]
-                        {
+                        if !snapshot_3d {
                             if gl_blocked || _app.has_active_drag() {
                                 crate::viewers::webgl_viewport::hide();
                             } else {
@@ -651,7 +732,42 @@ impl ViewerPanelView {
                             }
                         }
                     },
-                    |_, _, _, _| {},
+                    {
+                        // An orbit or pan that began here follows the pointer outside the view
+                        // and ends wherever the button comes up.
+                        let dragging = self.orbit_drag.is_some() || self.pan_drag.is_some();
+                        let view = cx.entity().clone();
+                        move |_, _, window: &mut Window, _: &mut App| {
+                            if !dragging {
+                                return;
+                            }
+                            let moved = view.clone();
+                            window.on_mouse_event(
+                                move |event: &MouseMoveEvent, phase, window, cx| {
+                                    if phase == gpui::DispatchPhase::Capture {
+                                        moved.update(cx, |this, cx| {
+                                            if event.pressed_button.is_none() {
+                                                if this.orbit_drag.take().is_some()
+                                                    | this.pan_drag.take().is_some()
+                                                {
+                                                    cx.notify();
+                                                }
+                                            } else {
+                                                this.handle_orbit_move(event, window, cx);
+                                            }
+                                        });
+                                    }
+                                },
+                            );
+                            let released = view.clone();
+                            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                                if phase == gpui::DispatchPhase::Capture {
+                                    released
+                                        .update(cx, |this, cx| this.handle_orbit_up(event, window, cx));
+                                }
+                            });
+                        }
+                    },
                 )
                 .absolute()
                 .size_full(),
@@ -662,6 +778,14 @@ impl ViewerPanelView {
             let _ = model;
             viewport_div = viewport_div
                 .children(self.cached_schem_img.clone().map(|ri| img(ri).w_full().h_full()));
+        }
+        #[cfg(target_arch = "wasm32")]
+        if self.snapshot_3d {
+            viewport_div = viewport_div.children(
+                self.snapshot
+                    .as_ref()
+                    .map(|(image, _, _)| img(image.clone()).w_full().h_full()),
+            );
         }
 
         viewport_div
@@ -1016,6 +1140,10 @@ impl ViewerPanelView {
 
 impl Render for ViewerPanelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_arch = "wasm32")]
+        if self.snapshot_3d {
+            self.refresh_snapshot(window, cx);
+        }
         let Some(data) = self.data.clone() else {
             return div()
                 .flex_1()

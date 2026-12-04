@@ -78,6 +78,8 @@ pub struct FlowStudioView {
     projection: Arc<FlowProjectionMap>,
     canvas: Entity<GraphCanvasView>,
     viewer_panel: Entity<ViewerPanelView>,
+    /// Shows the selected node's output in Inspect while Run & Outputs has the main viewer.
+    inspect_viewer: Entity<ViewerPanelView>,
     // Dockable workspace layout
     dock_area: Entity<DockArea>,
     graph_panel: Entity<GraphDockPanel>,
@@ -222,6 +224,25 @@ impl FlowStudioView {
                 }
                 ViewerPanelEvent::ExitImmersive => {
                     this.exit_fp_immersive(cx);
+                }
+                ViewerPanelEvent::SnapshotTaken => {}
+            },
+        )
+        .detach();
+        let inspect_viewer = cx.new(ViewerPanelView::new_snapshot);
+        cx.subscribe_in(
+            &inspect_viewer,
+            window,
+            |this, _vp, event: &ViewerPanelEvent, window, cx| match event {
+                ViewerPanelEvent::EnterImmersive => {
+                    this.enter_fp_immersive(window, cx);
+                }
+                ViewerPanelEvent::ExitImmersive => {
+                    this.exit_fp_immersive(cx);
+                }
+                // It drew through the shared 3D view: the main viewer draws its own again.
+                ViewerPanelEvent::SnapshotTaken => {
+                    this.viewer_panel.update(cx, |_, cx| cx.notify());
                 }
             },
         )
@@ -674,6 +695,7 @@ impl FlowStudioView {
             projection,
             canvas,
             viewer_panel,
+            inspect_viewer,
             dock_area,
             graph_panel,
             inspect_panel,
@@ -1249,6 +1271,27 @@ impl FlowStudioView {
         }
     }
 
+    /// Gives Inspect's own viewer the selected node's output from the last run, if it has one.
+    fn sync_inspect_viewer(&mut self, cx: &mut Context<Self>) {
+        let selection = &self.canvas.read(cx).graph.selection.nodes;
+        let selected = (selection.len() == 1)
+            .then(|| selection.iter().next().map(|id| id.as_str().to_owned()))
+            .flatten();
+        let shown = selected.and_then(|id| {
+            let viewer = self.last_run.as_ref()?.node_viewers.get(&id)?.clone();
+            let title = self
+                .flow
+                .find_node(&id)
+                .map(|n| n.label())
+                .unwrap_or_else(|| id.clone());
+            Some((title, viewer))
+        });
+        self.inspect_viewer.update(cx, |vp, cx| match shown {
+            Some((title, viewer)) => vp.set_data_with_options(title, Some(viewer), true, cx),
+            None => vp.set_data(String::new(), None, cx),
+        });
+    }
+
     fn sync_inspector_from_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let selected: Vec<NodeId> = self
             .canvas
@@ -1260,6 +1303,7 @@ impl FlowStudioView {
             .cloned()
             .collect();
 
+        self.sync_inspect_viewer(cx);
         self.field_name_error = None;
         self.editing_code_node = None;
         self.editing_port_type = None;
@@ -1307,12 +1351,14 @@ impl FlowStudioView {
             return;
         }
 
-        // Check if this node has a live decoded viewer (output, preview, export, or traced node)
-        if let Some(viewer) = self
-            .last_run
-            .as_ref()
-            .and_then(|r| r.node_viewers.get(&id))
-            .cloned()
+        // With Run & Outputs hidden, Inspect borrows the main viewer for the selected node. While
+        // it is visible it keeps the output chosen there, and Inspect shows the node in its own.
+        if !self.panel_visibility.is_visible(StudioPanelKind::Run)
+            && let Some(viewer) = self
+                .last_run
+                .as_ref()
+                .and_then(|r| r.node_viewers.get(&id))
+                .cloned()
         {
             let title = self
                 .flow
@@ -1973,6 +2019,7 @@ impl FlowStudioView {
             );
         }
         self.last_run = Some(result);
+        self.sync_inspect_viewer(cx);
         self.reproject_canvas(false, cx);
         cx.notify();
     }
@@ -6554,30 +6601,7 @@ impl FlowStudioView {
             if has_viewer && !run_also_visible {
                 panel = panel.child(div().flex_1().child(self.viewer_panel.clone()));
             } else if has_viewer {
-                panel = panel.child(
-                    div()
-                        .p_3()
-                        .rounded(px(6.0))
-                        .bg(rgba(bg_inset()))
-                        .border_1()
-                        .border_color(rgba(border_subtle()))
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(rgba(text_primary()))
-                                .child("Live preview active in Run & Outputs"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgba(text_muted()))
-                                .child("Both Inspect and Run & Outputs are visible — selecting any output node syncs it straight into the Run & Outputs viewer."),
-                        ),
-                );
+                panel = panel.child(div().flex_1().child(self.inspect_viewer.clone()));
             } else {
                 panel = panel.child(
                     div()
@@ -6865,6 +6889,20 @@ impl FlowStudioView {
                     .text_color(rgba(text_secondary()))
                     .overflow_hidden()
                     .child(pretty),
+            );
+        }
+
+        // Any other node that produced something viewable in the last run shows it here too.
+        let is_output_node = matches!(node.node_type.as_str(), "output" | "preview" | "export");
+        let produced = self
+            .last_run
+            .as_ref()
+            .is_some_and(|r| r.node_viewers.contains_key(&sel_id));
+        if !is_output_node && !node.is_field_node() && produced {
+            panel = panel.child(
+                div()
+                    .flex_shrink_0()
+                    .child(self.inspect_viewer.clone()),
             );
         }
 

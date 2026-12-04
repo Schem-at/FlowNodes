@@ -1,5 +1,5 @@
 use gpui::{
-    AnyElement, Bounds, Context, CursorStyle, ElementId, EventEmitter, FocusHandle, Focusable,
+    AnyElement, Bounds, Context, CursorStyle, DispatchPhase, ElementId, EventEmitter, FocusHandle, Focusable,
     Hsla, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, PinchEvent, Pixels, Point, Render,
     ScrollDelta,
@@ -806,6 +806,18 @@ impl GraphCanvasView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The button came up somewhere that never told us (another window, a lost event): end the
+        // gesture here instead of leaving it stuck to the pointer.
+        if event.pressed_button.is_none() && !matches!(self.interaction, Interaction::Idle) {
+            let release = MouseUpEvent {
+                position: event.position,
+                modifiers: event.modifiers,
+                ..Default::default()
+            };
+            self.handle_mouse_up(&release, _window, cx);
+            return;
+        }
+
         let local = self.window_to_local(event.position);
         let world = self.viewport.screen_to_world(local);
 
@@ -2260,12 +2272,32 @@ impl Render for GraphCanvasView {
             _ => CursorStyle::Arrow,
         };
 
+        // A gesture that began on the canvas follows the pointer wherever it goes (over the side
+        // panes, the toolbar, and outside the window while the platform keeps sending events) and
+        // ends wherever the button comes up. The element's own listeners only hear the pointer
+        // while it is over the canvas, so the gesture listens on the window for as long as it lasts.
+        let gesture_active = !matches!(self.interaction, Interaction::Idle);
+        let gesture_view = cx.entity().clone();
         let bg_canvas = canvas(
             move |bounds, _window, _cx| {
                 *bounds_ref.borrow_mut() = bounds;
             },
             move |bounds, _, window, cx| {
                 canvas_view.read(cx).paint_background_layer(bounds, window);
+                if gesture_active {
+                    let view = gesture_view.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture {
+                            view.update(cx, |this, cx| this.handle_mouse_move(event, window, cx));
+                        }
+                    });
+                    let view = gesture_view.clone();
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture {
+                            view.update(cx, |this, cx| this.handle_mouse_up(event, window, cx));
+                        }
+                    });
+                }
             },
         )
         .size_full()

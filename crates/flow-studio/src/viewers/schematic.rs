@@ -685,6 +685,28 @@ impl SchematicModel {
         rgba_to_render_image(w, h, rgba)
     }
 
+    /// A picture of this schematic from `cam`, drawn through the shared WebGL view without
+    /// showing it. For a second viewer that cannot own that view.
+    #[cfg(target_arch = "wasm32")]
+    pub fn render_snapshot(
+        &self,
+        cam: &CameraState,
+        width: u32,
+        height: u32,
+    ) -> Option<Arc<RenderImage>> {
+        let latest_ver = PACK_VERSION.load(Ordering::Relaxed);
+        let mut guard = self.wasm_meshes.lock().ok()?;
+        if guard.0 != latest_ver {
+            *guard = mesh_schematic_wasm(&self.schematic);
+        }
+        let (pack_ver, ref meshes) = *guard;
+        let max_y_rel = self.dims[1].saturating_sub(1).max(0);
+        let rgba = crate::viewers::webgl_viewport::render_thumbnail_rgba(
+            self.id, pack_ver, meshes, cam, self.min_y, max_y_rel, width, height,
+        )?;
+        rgba_to_render_image(width, height, rgba)
+    }
+
     /// Sync and render this schematic directly on the hardware WebGL2 canvas overlaid onto
     /// GPUI's viewport bounds. Automatically re-meshes if `/pack.zip` finished loading!
     #[cfg(target_arch = "wasm32")]
