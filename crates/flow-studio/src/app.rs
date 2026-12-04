@@ -127,6 +127,8 @@ pub struct FlowStudioView {
     auto_run: bool,
     run_generation: u64,
     is_running: bool,
+    /// An edit arrived while a run was under way: run once more, with the newest state, when it ends.
+    run_queued: bool,
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     is_saving: bool,
     dirty: bool,
@@ -715,9 +717,10 @@ impl FlowStudioView {
             selected_output_key: None,
             add_menu: None,
             examples_menu_open: false,
-            auto_run: false,
+            auto_run: true,
             run_generation: 0,
             is_running: false,
+            run_queued: false,
             is_saving: false,
             dirty: false,
             last_run: None,
@@ -800,6 +803,68 @@ impl FlowStudioView {
             self.status = st;
             cx.notify();
         }
+    }
+
+    /// Whether the keyboard is in a text field or the code editor.
+    fn typing(&self, window: &Window, cx: &Context<Self>) -> bool {
+        use gpui::Focusable as _;
+        let fields = [
+            &self.value_input,
+            &self.block_search_input,
+            &self.field_name_input,
+            &self.field_label_input,
+            &self.field_num_min_input,
+            &self.field_num_max_input,
+            &self.field_num_step_input,
+            &self.field_num_default_input,
+            &self.field_options_input,
+            &self.node_label_input,
+            &self.new_port_name_input,
+            &self.section_label_input,
+            &self.add_node_search_input,
+        ];
+        self.code_input.focus_handle(cx).contains_focused(window, cx)
+            || fields
+                .iter()
+                .any(|field| field.focus_handle(cx).contains_focused(window, cx))
+    }
+
+    /// Whether the canvas gets the key itself, through the focus.
+    fn canvas_has_keyboard(&self, window: &Window, cx: &Context<Self>) -> bool {
+        use gpui::Focusable as _;
+        self.canvas.focus_handle(cx).contains_focused(window, cx)
+    }
+
+    /// Graph shortcuts work wherever the keyboard is, as long as it is not in a text field:
+    /// after clicking a panel, a button or the 3D view, Delete and undo still act on the graph.
+    fn offer_key_to_canvas(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.canvas_has_keyboard(window, cx) || self.typing(window, cx) {
+            return;
+        }
+        if self
+            .canvas
+            .update(cx, |canvas, cx| canvas.handle_shortcut(event, cx))
+        {
+            cx.stop_propagation();
+        }
+    }
+
+    fn offer_key_release_to_canvas(
+        &mut self,
+        event: &gpui::KeyUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.canvas_has_keyboard(window, cx) {
+            return;
+        }
+        self.canvas
+            .update(cx, |canvas, cx| canvas.handle_shortcut_release(event, cx));
     }
 
     fn mark_dirty(&mut self) {
@@ -1130,6 +1195,8 @@ impl FlowStudioView {
         });
         self.reproject_canvas(true, cx);
         self.sync_inspector_from_selection(window, cx);
+        // Auto is on by default, so a flow shows its result as soon as it opens.
+        self.schedule_auto_run_if_enabled(cx);
         cx.notify();
     }
 
@@ -1847,11 +1914,21 @@ impl FlowStudioView {
     }
 
     fn apply_run_result(&mut self, result: FlowRunResult, cx: &mut Context<Self>) {
-        // Ignore stale results if a newer auto-run superseded this generation
-        if result.generation != self.run_generation {
-            return;
-        }
+        // One run at a time, so this is the run that was started last. If edits arrived
+        // meanwhile, its result is still shown and one more run follows with the newest state.
         self.is_running = false;
+        if std::mem::take(&mut self.run_queued) {
+            self.run_generation = self.run_generation.wrapping_add(1);
+            let run_gen = self.run_generation;
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |studio, cx| {
+                    if studio.run_generation == run_gen {
+                        studio.run_current_flow_with_gen(run_gen, cx);
+                    }
+                });
+            })
+            .detach();
+        }
         if result.success {
             if let Some(stats) = &result.stats {
                 self.status = format!(
@@ -1905,6 +1982,11 @@ impl FlowStudioView {
         run_gen: u64,
         cx: &mut Context<Self>,
     ) {
+        // A slow run must not pile up behind live edits: wait for it, then run once.
+        if self.is_running {
+            self.run_queued = true;
+            return;
+        }
         sync_graph_to_flow(&self.canvas.read(cx).graph, &self.projection, &mut self.flow);
 
         let flow_snapshot = self.flow.clone();
@@ -8094,6 +8176,8 @@ impl Render for FlowStudioView {
             .font_family(FONT_SANS)
             .bg(rgba(bg_app()))
             .text_color(rgba(text_primary()))
+            .on_key_down(cx.listener(Self::offer_key_to_canvas))
+            .on_key_up(cx.listener(Self::offer_key_release_to_canvas))
             .child(self.render_toolbar(cx))
             .child(
                 div()
@@ -8116,7 +8200,7 @@ impl Render for FlowStudioView {
                     .text_xs()
                     .text_color(rgba(text_muted()))
                     .child(SharedString::from(self.status.clone()))
-                    .child("Right-drag / Space+drag: pan • Right-click: add node • Drag tabs: split/dock • Alt+drag: cut wires • Scroll: zoom"),
+                    .child("Drag: pan • Wheel / pinch: zoom • Shift+drag: select • F: frame • Right-click: add node • Alt+drag: cut wires"),
             )
             .children(add_palette)
             .children(examples_menu)

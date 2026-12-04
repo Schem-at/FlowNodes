@@ -46,6 +46,8 @@ pub struct ViewerPanelView {
     expanded_3d: bool,
     #[cfg(target_arch = "wasm32")]
     webgl_blocked: bool,
+    /// The 3D view was last laid out filling its panel, with nothing around it to scroll.
+    fills_panel: std::cell::Cell<bool>,
     // Image state
     image_fit: bool,
     // Grid state
@@ -86,6 +88,7 @@ impl ViewerPanelView {
             expanded_3d: false,
             #[cfg(target_arch = "wasm32")]
             webgl_blocked: false,
+            fills_panel: std::cell::Cell::new(false),
             image_fit: true,
             grid_cmap: GridColormap::Terrain,
             cached_grid_img: None,
@@ -334,11 +337,21 @@ impl ViewerPanelView {
     fn handle_orbit_scroll(
         &mut self,
         event: &ScrollEvent,
-        _w: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Consume wheel events inside the 3D viewport so outer scrollable panels
-        // (such as Run & Outputs) do not scroll while zooming or tuning fly speed.
+        // The 3D view takes the wheel once it has been clicked, when it fills its panel, or with
+        // Cmd/Ctrl held (which is also how a pinch arrives). Otherwise the scroll belongs to
+        // whatever is around it, so a panel or the canvas does not stop under the pointer.
+        let wanted = self.fills_panel.get()
+            || self.cam.first_person
+            || self.immersive_mode
+            || event.modifiers.platform
+            || event.modifiers.control
+            || self.focus_handle.is_focused(window);
+        if !wanted {
+            return;
+        }
         cx.stop_propagation();
         if self.cam.first_person {
             let dy = match event.delta {
@@ -569,6 +582,7 @@ impl ViewerPanelView {
         is_focused: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        self.fills_panel.set(full_height);
         let bounds_ref = self.viewport_bounds.clone();
         #[cfg(target_arch = "wasm32")]
         let model_for_gl = model.clone();

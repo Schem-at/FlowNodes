@@ -213,6 +213,42 @@ impl Viewport {
         );
     }
 
+    /// Frame a graph for reading when it opens: fit it if that keeps it legible, otherwise show
+    /// its start (left edge, and top if it is too tall) at `min_readable_zoom`.
+    pub fn frame_for_reading(
+        &mut self,
+        world_bounds: Rect,
+        canvas_w: f32,
+        canvas_h: f32,
+        padding: f32,
+        min_readable_zoom: f32,
+    ) {
+        if canvas_w <= padding * 2.0 || canvas_h <= padding * 2.0 {
+            return;
+        }
+        let avail_w = canvas_w - padding * 2.0;
+        let avail_h = canvas_h - padding * 2.0;
+        let bw = world_bounds.w.max(1.0);
+        let bh = world_bounds.h.max(1.0);
+        let fit = (avail_w / bw).min(avail_h / bh);
+        let zoom = fit
+            .clamp(min_readable_zoom, 1.0)
+            .clamp(self.min_zoom, self.max_zoom);
+        self.zoom = zoom;
+        let center = world_bounds.center();
+        let x = if bw * zoom > avail_w {
+            padding - world_bounds.x * zoom
+        } else {
+            canvas_w * 0.5 - center.x * zoom
+        };
+        let y = if bh * zoom > avail_h {
+            padding - world_bounds.y * zoom
+        } else {
+            canvas_h * 0.5 - center.y * zoom
+        };
+        self.pan = Vec2::new(x, y);
+    }
+
     /// Fit a world bounding rectangle cleanly inside `(canvas_w, canvas_h)` with pixel padding.
     pub fn fit_rect(&mut self, world_bounds: Rect, canvas_w: f32, canvas_h: f32, padding: f32) {
         if canvas_w <= padding * 2.0 || canvas_h <= padding * 2.0 {
@@ -224,7 +260,7 @@ impl Viewport {
         let bh = world_bounds.h.max(1.0);
         let zoom = (avail_w / bw)
             .min(avail_h / bh)
-            .clamp(self.min_zoom, 1.15_f32.min(self.max_zoom));
+            .clamp(self.min_zoom, 1.0_f32.min(self.max_zoom));
         self.zoom = zoom;
         let center = world_bounds.center();
         self.pan = Vec2::new(

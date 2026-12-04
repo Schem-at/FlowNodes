@@ -1,7 +1,8 @@
 use gpui::{
     AnyElement, Bounds, Context, CursorStyle, ElementId, EventEmitter, FocusHandle, Focusable,
     Hsla, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, ScrollDelta,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, PinchEvent, Pixels, Point, Render,
+    ScrollDelta,
     ScrollEvent, SharedString, Styled, Window, canvas, div, fill, point, px, quad, rgba, size,
 };
 use std::cell::RefCell;
@@ -12,6 +13,7 @@ use crate::commands::{CommandStack, GraphCommand};
 use crate::geometry::{CubicBezier, Rect, Vec2, Viewport};
 use crate::hooks::{GraphHooks, NodeBodyRenderer, SectionRowRenderer};
 use crate::ids::{EdgeId, FrameId, NodeId};
+use crate::input::{self, WheelDevice};
 use crate::model::{
     FRAME_HEADER_HEIGHT, GraphEdge, GraphNode, GraphState, NODE_HEADER_HEIGHT, NodeKind,
     NodeStatus, PORT_DOT_RADIUS, PORT_ROW_HEIGHT, PortDirection, PortEndpoint, REROUTE_RADIUS,
@@ -39,6 +41,8 @@ enum Interaction {
         start_screen: Vec2,
         start_pan: Vec2,
         from_right_click: bool,
+        /// Started with the left button on empty canvas: a click without a drag clears the selection.
+        from_empty_canvas: bool,
         moved: bool,
     },
     DraggingNodes {
@@ -109,9 +113,16 @@ pub struct GraphCanvasView {
     canvas_bounds: Rc<RefCell<Bounds<Pixels>>>,
     clipboard_fallback: Option<String>,
     needs_initial_fit: bool,
+    /// Canvas size the view was last framed for on its own. Until the user moves the view, a
+    /// change of size (panels settling, a split opening) frames it again.
+    auto_framed_for: Option<(f32, f32)>,
     space_panning: bool,
     pub pan_mode: bool,
 }
+
+/// Smallest zoom at which a graph opens: below this node text is too small to read.
+const MIN_READABLE_ZOOM: f32 = 0.65;
+const FRAME_PADDING: f32 = 56.0;
 
 impl EventEmitter<GraphCanvasEvent> for GraphCanvasView {}
 
@@ -138,6 +149,7 @@ impl GraphCanvasView {
             canvas_bounds: Rc::new(RefCell::new(Bounds::default())),
             clipboard_fallback: None,
             needs_initial_fit: true,
+            auto_framed_for: None,
             space_panning: false,
             pan_mode: false,
         }
@@ -195,7 +207,7 @@ impl GraphCanvasView {
         self.hovered_port = None;
         if fit_view {
             self.needs_initial_fit = true;
-            self.fit_to_content();
+            self.frame_for_reading();
         }
         cx.emit(GraphCanvasEvent::SelectionChanged);
         cx.notify();
@@ -234,31 +246,84 @@ impl GraphCanvasView {
         cx.notify();
     }
 
-    pub fn fit_to_content(&mut self) {
+    fn canvas_size(&self) -> Option<(f32, f32)> {
         let bounds = *self.canvas_bounds.borrow();
         let w: f32 = bounds.size.width.into();
         let h: f32 = bounds.size.height.into();
-        if w > 32.0
-            && h > 32.0
+        (w > 32.0 && h > 32.0).then_some((w, h))
+    }
+
+    /// The user took over the view: nothing frames it again until they ask.
+    fn view_moved_by_user(&mut self) {
+        self.auto_framed_for = None;
+        self.needs_initial_fit = false;
+    }
+
+    /// Frame a graph that was just opened: everything if it stays legible, otherwise its start.
+    fn frame_for_reading(&mut self) {
+        if let Some((w, h)) = self.canvas_size()
             && let Some(content) = self.graph.content_bounds()
         {
-            self.viewport.fit_rect(content, w, h, 72.0);
+            self.viewport
+                .frame_for_reading(content, w, h, FRAME_PADDING, MIN_READABLE_ZOOM);
             self.needs_initial_fit = false;
+            self.auto_framed_for = Some((w, h));
         }
     }
 
+    /// Frame the whole graph, however small that makes it.
+    pub fn fit_to_content(&mut self) {
+        if let Some((w, h)) = self.canvas_size()
+            && let Some(content) = self.graph.content_bounds()
+        {
+            self.viewport.fit_rect(content, w, h, FRAME_PADDING);
+            self.view_moved_by_user();
+        }
+    }
+
+    /// Frame the selected nodes and frames. Returns `false` when nothing is selected.
+    pub fn fit_to_selection(&mut self) -> bool {
+        let selection = &self.graph.selection;
+        let mut acc: Option<Rect> = None;
+        let rects = selection
+            .nodes
+            .iter()
+            .filter_map(|id| self.graph.nodes.get(id).map(|n| n.bounds()))
+            .chain(
+                selection
+                    .frames
+                    .iter()
+                    .filter_map(|id| self.graph.frames.get(id).map(|f| f.rect)),
+            );
+        for rect in rects {
+            acc = Some(match acc {
+                Some(prev) => prev.union(rect),
+                None => rect,
+            });
+        }
+        let (Some(rect), Some((w, h))) = (acc, self.canvas_size()) else {
+            return false;
+        };
+        self.viewport.fit_rect(rect, w, h, FRAME_PADDING * 2.0);
+        self.view_moved_by_user();
+        true
+    }
+
+    fn canvas_center(&self) -> Vec2 {
+        let (w, h) = self.canvas_size().unwrap_or((2.0, 2.0));
+        Vec2::new(w * 0.5, h * 0.5)
+    }
+
     pub fn zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
-        let bounds = *self.canvas_bounds.borrow();
-        let w: f32 = bounds.size.width.into();
-        let h: f32 = bounds.size.height.into();
-        let center = Vec2::new((w * 0.5).max(1.0), (h * 0.5).max(1.0));
-        self.viewport.zoom_at(center, factor);
+        self.viewport.zoom_at(self.canvas_center(), factor);
+        self.view_moved_by_user();
         cx.notify();
     }
 
+    /// Back to 100%, keeping the middle of the view where it is.
     pub fn reset_zoom(&mut self, cx: &mut Context<Self>) {
-        self.viewport.zoom = 1.0;
-        cx.notify();
+        let factor = 1.0 / self.viewport.zoom.max(0.01);
+        self.zoom_by(factor, cx);
     }
 
     pub fn delete_selection(&mut self, cx: &mut Context<Self>) {
@@ -505,7 +570,8 @@ impl GraphCanvasView {
         let world = self.viewport.screen_to_world(local);
 
         // Middle button, Space+Left, Hand mode+Left, or Right button starts pan (Shift+Right starts wire cut;
-        // quick right-click without dragging emits ContextMenu on mouse-up).
+        // quick right-click without dragging emits ContextMenu on mouse-up). Left on empty canvas
+        // pans too, further down, once nothing else claimed the press.
         if event.button == MouseButton::Middle
             || (event.button == MouseButton::Left && (self.space_panning || self.pan_mode))
             || (event.button == MouseButton::Right && !event.modifiers.shift)
@@ -514,6 +580,7 @@ impl GraphCanvasView {
                 start_screen: local,
                 start_pan: self.viewport.pan,
                 from_right_click: event.button == MouseButton::Right,
+                from_empty_canvas: false,
                 moved: false,
             };
             cx.notify();
@@ -713,16 +780,23 @@ impl GraphCanvasView {
             return;
         }
 
-        // 6. Empty canvas: start marquee box selection
-        if !event.modifiers.shift {
-            self.graph.selection.clear();
-            cx.emit(GraphCanvasEvent::SelectionChanged);
+        // 6. Empty canvas: Shift+drag box-selects (adding to the selection), a plain drag pans, and
+        // a plain click clears the selection on mouse-up without moving the view.
+        if event.modifiers.shift {
+            self.interaction = Interaction::Marquee {
+                start_world: world,
+                current_world: world,
+                additive: true,
+            };
+        } else {
+            self.interaction = Interaction::Panning {
+                start_screen: local,
+                start_pan: self.viewport.pan,
+                from_right_click: false,
+                from_empty_canvas: true,
+                moved: false,
+            };
         }
-        self.interaction = Interaction::Marquee {
-            start_world: world,
-            current_world: world,
-            additive: event.modifiers.shift,
-        };
         cx.notify();
     }
 
@@ -765,6 +839,8 @@ impl GraphCanvasView {
                 }
                 if *moved {
                     self.viewport.pan = *start_pan + delta;
+                    self.auto_framed_for = None;
+                    self.needs_initial_fit = false;
                     cx.notify();
                 }
             }
@@ -984,6 +1060,16 @@ impl GraphCanvasView {
                     });
                 }
             }
+            Interaction::Panning {
+                from_empty_canvas: true,
+                moved: false,
+                ..
+            } => {
+                if !self.graph.selection.is_empty() {
+                    self.graph.selection.clear();
+                    cx.emit(GraphCanvasEvent::SelectionChanged);
+                }
+            }
             Interaction::ResizingNode {
                 node_id,
                 origin_width,
@@ -1121,28 +1207,43 @@ impl GraphCanvasView {
         cx: &mut Context<Self>,
     ) {
         let local = self.window_to_local(event.position);
-        let world = self.viewport.screen_to_world(local);
-        // Let interactive node bodies (e.g., 3D orbit zoom or scrollable viewers) consume scroll events.
-        if self.hit_test_interactive_body(world).is_some() {
-            return;
-        }
-        match event.delta {
-            ScrollDelta::Pixels(delta) => {
-                let dx: f32 = delta.x.into();
-                let dy: f32 = delta.y.into();
-                if event.modifiers.platform || event.modifiers.control {
-                    let factor = (1.0 + dy * 0.004).clamp(0.75, 1.35);
-                    self.viewport.zoom_at(local, factor);
-                } else {
-                    self.viewport.pan.x += dx;
-                    self.viewport.pan.y += dy;
-                }
+        let (dx, dy, notch): (f32, f32, f32) = match event.delta {
+            ScrollDelta::Pixels(delta) => (delta.x.into(), delta.y.into(), 100.0),
+            ScrollDelta::Lines(delta) => (delta.x * 40.0, delta.y * 40.0, 120.0),
+        };
+        let modifier = event.modifiers.platform || event.modifiers.control;
+        match input::wheel_device(&event.delta) {
+            // Shift+wheel is the usual sideways scroll.
+            WheelDevice::Wheel if event.modifiers.shift && !modifier => {
+                self.viewport.pan.x += if dx != 0.0 { dx } else { dy };
             }
-            ScrollDelta::Lines(delta) => {
-                let factor = (1.0 + delta.y * 0.12).clamp(0.75, 1.35);
+            // A wheel zooms about the cursor: about 15% for a full notch, less for the small
+            // steps a free-spinning or accelerated wheel sends.
+            WheelDevice::Wheel => {
+                let step = (dy.abs() / notch).clamp(0.25, 1.0) * 0.14 * dy.signum();
+                self.viewport.zoom_at(local, step.exp());
+            }
+            // A pinch arrives as a scroll with Ctrl held; Cmd/Ctrl + two fingers zooms as well.
+            WheelDevice::Trackpad if modifier => {
+                let factor = (dy * 0.01).clamp(-0.3, 0.3).exp();
                 self.viewport.zoom_at(local, factor);
             }
+            WheelDevice::Trackpad => {
+                self.viewport.pan.x += dx;
+                self.viewport.pan.y += dy;
+            }
         }
+        self.view_moved_by_user();
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn handle_pinch(&mut self, event: &PinchEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let local = self.window_to_local(event.position);
+        self.viewport
+            .zoom_at(local, (1.0 + event.delta).clamp(0.7, 1.45));
+        self.view_moved_by_user();
+        cx.stop_propagation();
         cx.notify();
     }
 
@@ -1152,15 +1253,36 @@ impl GraphCanvasView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.handle_shortcut(event, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// The canvas's keyboard shortcuts. Returns whether the key was one of them, so a host can
+    /// offer keys to the canvas while something that does not take text has the focus.
+    pub fn handle_shortcut(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
-        let cmd = mods.platform || mods.control;
+        let cmd = input::primary(&mods);
+        // A chord with a modifier the shortcut does not name belongs to someone else.
+        let other = if cmd {
+            mods.alt
+        } else {
+            mods.alt || mods.platform || mods.control
+        };
+        if other {
+            return false;
+        }
 
         match key {
             "z" if cmd && mods.shift => self.redo(cx),
             "z" if cmd => self.undo(cx),
             "y" if cmd => self.redo(cx),
             "c" if cmd => self.copy_selection(cx),
+            "x" if cmd => {
+                self.copy_selection(cx);
+                self.delete_selection(cx);
+            }
             "v" if cmd => self.paste_selection(cx),
             "a" if cmd => {
                 self.graph.selection.clear();
@@ -1170,38 +1292,57 @@ impl GraphCanvasView {
                 cx.emit(GraphCanvasEvent::SelectionChanged);
                 cx.notify();
             }
-            "backspace" | "delete" => self.delete_selection(cx),
-            "f" if !cmd => {
+            "backspace" | "delete" if !cmd => self.delete_selection(cx),
+            // F frames the selection, or everything when nothing is selected.
+            "f" if !cmd && !mods.shift => {
+                if !self.fit_to_selection() {
+                    self.fit_to_content();
+                }
+                cx.notify();
+            }
+            // Shift+1 frames everything and Shift+2 the selection; some platforms report the
+            // shifted character instead of the digit.
+            "home" | "!" if !cmd => {
                 self.fit_to_content();
                 cx.notify();
             }
-            "g" if !cmd => self.toggle_snap_to_grid(cx),
+            "1" if !cmd && mods.shift => {
+                self.fit_to_content();
+                cx.notify();
+            }
+            "@" if !cmd => {
+                self.fit_to_selection();
+                cx.notify();
+            }
+            "2" if !cmd && mods.shift => {
+                self.fit_to_selection();
+                cx.notify();
+            }
+            "g" if !cmd && !mods.shift => self.toggle_snap_to_grid(cx),
             "=" | "+" if cmd => self.zoom_by(1.15, cx),
             "-" if cmd => self.zoom_by(1.0 / 1.15, cx),
             "0" if cmd => self.reset_zoom(cx),
             "escape" => {
+                let idle = matches!(self.interaction, Interaction::Idle);
+                if idle && self.graph.selection.is_empty() {
+                    return false;
+                }
                 self.interaction = Interaction::Idle;
-                self.graph.selection.clear();
-                cx.emit(GraphCanvasEvent::SelectionChanged);
+                if !self.graph.selection.is_empty() {
+                    self.graph.selection.clear();
+                    cx.emit(GraphCanvasEvent::SelectionChanged);
+                }
                 cx.notify();
             }
-            "h" if !cmd => {
-                cx.stop_propagation();
-                self.set_pan_mode(true, cx);
-            }
-            "v" if !cmd => {
-                cx.stop_propagation();
-                self.set_pan_mode(false, cx);
-            }
-            "space" => {
-                cx.stop_propagation();
+            "space" if !cmd => {
                 if !self.space_panning {
                     self.space_panning = true;
                     cx.notify();
                 }
             }
-            _ => {}
+            _ => return false,
         }
+        true
     }
 
     fn handle_key_up(
@@ -1210,6 +1351,11 @@ impl GraphCanvasView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.handle_shortcut_release(event, cx);
+    }
+
+    /// The other half of [`Self::handle_shortcut`]: ends what a held key started.
+    pub fn handle_shortcut_release(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) {
         if event.keystroke.key.as_str() == "space" && self.space_panning {
             self.space_panning = false;
             cx.notify();
@@ -2006,9 +2152,15 @@ impl Render for GraphCanvasView {
         let canvas_w: f32 = stored_bounds.size.width.into();
         let canvas_h: f32 = stored_bounds.size.height.into();
 
-        // Trigger one-shot initial fit once layout bounds are known.
-        if self.needs_initial_fit && canvas_w > 32.0 && canvas_h > 32.0 {
-            self.fit_to_content();
+        // Frame the graph once layout bounds are known, and again while the layout is still
+        // settling, until the user moves the view.
+        if canvas_w > 32.0 && canvas_h > 32.0 {
+            let resized = self
+                .auto_framed_for
+                .is_some_and(|(w, h)| (w - canvas_w).abs() > 0.5 || (h - canvas_h).abs() > 0.5);
+            if self.needs_initial_fit || resized {
+                self.frame_for_reading();
+            }
         }
 
         let visible_world = if canvas_w > 1.0 && canvas_h > 1.0 {
@@ -2138,6 +2290,7 @@ impl Render for GraphCanvasView {
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::handle_mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_mouse_up))
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
+            .on_pinch(cx.listener(Self::handle_pinch))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_key_up(cx.listener(Self::handle_key_up))
             .child(bg_canvas)

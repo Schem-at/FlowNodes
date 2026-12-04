@@ -3,6 +3,7 @@ pub mod commands;
 pub mod geometry;
 pub mod hooks;
 pub mod ids;
+pub mod input;
 pub mod model;
 pub mod theme;
 

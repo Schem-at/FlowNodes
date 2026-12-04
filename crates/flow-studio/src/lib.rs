@@ -166,6 +166,59 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Tells the graph canvas two things a browser build cannot see through GPUI's events: whether
+/// shortcuts use Cmd or Ctrl on this machine, and whether each `wheel` event came from a mouse
+/// wheel or a trackpad. GPUI reports both as pixel scrolls; the canvas zooms on one and pans on
+/// the other.
+#[cfg(target_arch = "wasm32")]
+fn describe_input_devices() {
+    use gpui_graph::input::{self, WheelDevice};
+    use wasm_bindgen::{JsCast as _, JsValue, closure::Closure};
+
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let read = |object: &JsValue, key: &str| {
+        js_sys::Reflect::get(object, &JsValue::from_str(key)).unwrap_or(JsValue::UNDEFINED)
+    };
+
+    let navigator = read(&window, "navigator");
+    let machine = format!(
+        "{} {}",
+        read(&navigator, "platform").as_string().unwrap_or_default(),
+        read(&navigator, "userAgent").as_string().unwrap_or_default()
+    );
+    let apple = ["Mac", "iPhone", "iPad"].iter().any(|name| machine.contains(name));
+    input::set_primary_modifier_is_platform(apple);
+
+    // Runs in the capture phase on the window, so it is ahead of GPUI's own listener.
+    let classify = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
+        let number = |key: &str| read(&event, key).as_f64();
+        let delta_y = number("deltaY").unwrap_or(0.0);
+        // The legacy field counts wheel notches in 120s. A trackpad on macOS reports exactly
+        // -3 x deltaY there; a wheel reports whole notches that do not follow deltaY.
+        let notches = number("wheelDeltaY").filter(|v| *v != 0.0);
+        let device = if number("deltaMode").unwrap_or(0.0) != 0.0 {
+            WheelDevice::Wheel
+        } else if number("deltaX").unwrap_or(0.0) != 0.0 {
+            WheelDevice::Trackpad
+        } else {
+            match notches {
+                Some(n) if (n + 3.0 * delta_y).abs() < 0.01 => WheelDevice::Trackpad,
+                Some(n) if n % 120.0 == 0.0 => WheelDevice::Wheel,
+                _ => WheelDevice::Trackpad,
+            }
+        };
+        input::note_wheel_device(Some(device));
+    });
+    let _ = window.add_event_listener_with_callback_and_bool(
+        "wheel",
+        classify.as_ref().unchecked_ref(),
+        true,
+    );
+    classify.forget();
+}
+
 /// Official `gpui_web` WASM entrypoint for Flow Web SPA (`/studio/index.html`).
 ///
 /// Uses `gpui_platform::single_threaded_web()` (WebGPU preferred, automatic WebGL2 fallback,
@@ -177,6 +230,7 @@ pub fn start_flow_studio() -> Result<(), wasm_bindgen::JsValue> {
     console_error_panic_hook::set_once();
     let _ = console_log::init_with_level(log::Level::Info);
     gpui_platform::web_init();
+    describe_input_devices();
 
     let handle = gpui_platform::single_threaded_web()
         .with_assets(crate::icons::StudioAssets)
