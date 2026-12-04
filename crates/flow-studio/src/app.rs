@@ -6902,6 +6902,10 @@ impl FlowStudioView {
             panel = panel.child(
                 div()
                     .flex_shrink_0()
+                    .h(px(260.0))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
                     .child(self.inspect_viewer.clone()),
             );
         }
@@ -8177,9 +8181,20 @@ impl Render for FlowStudioView {
 
         #[cfg(target_arch = "wasm32")]
         {
-            let run_visible = self.panel_visibility.is_visible(StudioPanelKind::Run);
-            let inspect_visible = self.panel_visibility.is_visible(StudioPanelKind::Inspect);
-            let inspector_shows_viewer = inspect_visible && !run_visible && {
+            // A maximised panel covers the others, and the 3D view would stay drawn on top of it.
+            let covered = |kind: StudioPanelKind| {
+                let area = self.dock_area.read(cx);
+                area.is_zoomed()
+                    && area
+                        .layout(DockPlacement::Center)
+                        .and_then(|t| t.find_panel_node(self.panel_id_for(kind)))
+                        != area.zoomed_group()
+            };
+            let run_shown = self.panel_visibility.is_visible(StudioPanelKind::Run);
+            let run_visible = run_shown && !covered(StudioPanelKind::Run);
+            let inspect_visible = self.panel_visibility.is_visible(StudioPanelKind::Inspect)
+                && !covered(StudioPanelKind::Inspect);
+            let inspector_shows_viewer = inspect_visible && !run_shown && {
                 let sel = &self.canvas.read(cx).graph.selection.nodes;
                 sel.len() == 1
                     && sel.iter().next().is_some_and(|id| {
