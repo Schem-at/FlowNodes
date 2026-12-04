@@ -403,3 +403,41 @@ pub fn segments_intersect(a1: Vec2, a2: Vec2, b1: Vec2, b2: Vec2) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wide_graph_opens_at_its_start_and_stays_readable() {
+        let mut viewport = Viewport::default();
+        // 2200 wide in an 800 wide canvas would fit at about 31%.
+        viewport.frame_for_reading(Rect::new(12.0, 12.0, 2200.0, 500.0), 800.0, 600.0, 56.0, 0.65);
+
+        assert_eq!(viewport.zoom, 0.65);
+        // Its left edge sits at the padding; it is centred vertically.
+        assert!((viewport.world_to_screen(Vec2::new(12.0, 0.0)).x - 56.0).abs() < 0.01);
+        assert!((viewport.world_to_screen(Vec2::new(0.0, 262.0)).y - 300.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_small_graph_opens_centred_at_full_size() {
+        let mut viewport = Viewport::default();
+        viewport.frame_for_reading(Rect::new(0.0, 0.0, 300.0, 200.0), 800.0, 600.0, 56.0, 0.65);
+
+        assert_eq!(viewport.zoom, 1.0);
+        let centre = viewport.world_to_screen(Vec2::new(150.0, 100.0));
+        assert!((centre.x - 400.0).abs() < 0.01 && (centre.y - 300.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn zooming_keeps_the_point_under_the_cursor() {
+        let mut viewport = Viewport::default();
+        let cursor = Vec2::new(250.0, 120.0);
+        let before = viewport.screen_to_world(cursor);
+        viewport.zoom_at(cursor, 1.15);
+        let after = viewport.screen_to_world(cursor);
+
+        assert!((before.x - after.x).abs() < 0.01 && (before.y - after.y).abs() < 0.01);
+    }
+}
