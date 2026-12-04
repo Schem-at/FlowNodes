@@ -808,3 +808,53 @@ fn block_cap_still_stops_a_large_sdf_build_under_a_raised_sampling_limit() {
         "block cap: {err}"
     );
 }
+
+#[test]
+fn build_from_bytes_accepts_a_large_sdf_build_produced_under_the_same_limits() {
+    // 12.8M stone smooth union has a 22.4M bounding-box volume (> 13M max_blocks_per_build,
+    // <= 128M max_sdf_sample_volume). A run with those caps must be able to read back
+    // any .schem it is allowed to produce.
+    let produce_doc = FlowDocument::from_json_str(
+        r#"{
+          "format": 3,
+          "nodes": [
+            { "id": "a", "type": "code", "data": { "code": "const r = 121; const f = Field.sphere(r).smoothUnion(Field.box(r * 0.8, r * 0.8, r * 0.8, 1).translate(r, 0, 0), 4); return { s: f.voxelize(Material.solid('minecraft:stone'), { name: 'big' }) };" } },
+            { "id": "e", "type": "export", "data": { "format": "schem", "label": "out" } }
+          ],
+          "edges": [{ "source": "a", "sourceHandle": "s", "target": "e" }]
+        }"#,
+    )
+    .unwrap();
+
+    let opts = EngineOptions {
+        max_sdf_sample_volume: 128_000_000,
+        max_blocks_per_build: 13_000_000,
+        use_cache: false,
+        ..Default::default()
+    };
+    let mut engine = FlowEngine::with_options(opts.clone()).unwrap();
+    let res = engine.run(&produce_doc, &Map::new()).expect("produce 12.8M .schem");
+    let schem_bytes = match res.outputs.values().next() {
+        Some(FlowValue::Artifact(a)) => a.data.clone(),
+        other => panic!("expected artifact output, got {other:?}"),
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&schem_bytes);
+
+    let read_doc = FlowDocument::from_json_str(
+        &json!({
+            "format": 3,
+            "nodes": [
+                { "id": "src", "type": "asset", "data": { "assetType": "binary", "base64": b64 } },
+                { "id": "r", "type": "code", "data": { "code": "const b = Build.fromBytes(inputs.raw, 'schem'); return { blocks: b.blockCount() };" } }
+            ],
+            "edges": [{ "source": "src", "target": "r", "targetHandle": "raw" }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut engine2 = FlowEngine::with_options(opts).unwrap();
+    let read_res = engine2
+        .run(&read_doc, &Map::new())
+        .expect("Build.fromBytes must read back a 12.8M build under the same limits");
+    assert_eq!(read_res.outputs["blocks"].as_f64(), Some(12765180.0));
+}

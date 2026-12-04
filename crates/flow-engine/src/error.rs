@@ -424,13 +424,29 @@ impl RunGuard {
     }
 
     /// Construct Nucleation `DecodeLimits` derived from this guard's configured caps.
+    ///
+    /// Follows the same per-run volume rules as building (`check_sdf_volume`): when the
+    /// host raises `max_sdf_sample_volume`, a schematic's bounding-box volume may be up to
+    /// that cap while `check_blocks` still enforces `max_blocks_per_build` on non-air blocks.
     pub fn decode_limits(&self) -> DecodeLimits {
         let mut limits = DecodeLimits::default();
+        let max_vol = if self.max_sdf_sample_volume > nucleation::sdf::MAX_SDF_SAMPLE_VOLUME {
+            (self.max_sdf_sample_volume as usize)
+                .max(self.max_blocks_per_build)
+                .max(1)
+        } else {
+            self.max_blocks_per_build.max(1)
+        };
         limits.max_input_bytes = limits.max_input_bytes.min(self.max_asset_bytes);
-        limits.max_decompressed_bytes = limits
-            .max_decompressed_bytes
-            .min(self.max_total_host_bytes);
-        limits.max_volume = limits.max_volume.min(self.max_blocks_per_build.max(1));
+        limits.max_volume = max_vol;
+        limits.max_nbt_collection_items = limits.max_nbt_collection_items.max(max_vol);
+        // Sponge BlockData streams straight into 16³ chunks without buffering the
+        // decompressed byte stream, so allow ~2× max_vol for varint overhead.
+        limits.max_decompressed_bytes = self
+            .max_total_host_bytes
+            .max(max_vol.saturating_mul(2))
+            .min(1_200_000_000)
+            .max(1);
         limits
     }
 
