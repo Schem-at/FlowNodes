@@ -1182,7 +1182,7 @@ impl Render for ViewerPanelView {
                                     "Click viewport to fly (WASD) • Drag: look • Esc: orbit"
                                 }
                             } else {
-                                "Drag: orbit • Shift/Right-Drag: pan • Scroll: zoom"
+                                "Drag: orbit • Shift/Right-Drag: pan • Click, then scroll: zoom"
                             })
                             .child(
                                 div()
