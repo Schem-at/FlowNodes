@@ -22,8 +22,8 @@ ffi = []
 parallel = ["dep:rayon"]
 
 [dependencies]
-nucleation = { git = "https://github.com/Schem-at/Nucleation.git", tag = "v0.14.1", default-features = false, features = ["voxelize", "mc-tick", "legacy-upgrade"] }
-mc-tick = { git = "https://github.com/Schem-at/Nucleation.git", tag = "v0.14.1" }
+nucleation = { path = "../../../Nucleation", default-features = false, features = ["voxelize", "mc-tick", "legacy-upgrade"] }
+mc-tick = { path = "../../../Nucleation/crates/mc-tick" }
 quartz_nbt = { version = "0.2.9", features = ["preserve_order"] }
 
 # Pure-Rust TypeScript parser + type-stripper + codegen (matches flow-studio version)

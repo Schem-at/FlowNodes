@@ -26,11 +26,11 @@ oxc_span = "0.160"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false, features = ["font-kit", "wayland", "runtime_shaders"] }
-nucleation = { git = "https://github.com/Schem-at/Nucleation.git", tag = "v0.14.1", default-features = false, features = ["rendering"] }
+nucleation = { path = "../../../Nucleation", default-features = false, features = ["rendering"] }
 pollster = "0.4"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-nucleation = { git = "https://github.com/Schem-at/Nucleation.git", tag = "v0.14.1", default-features = false, features = ["meshing"] }
+nucleation = { path = "../../../Nucleation", default-features = false, features = ["meshing"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
