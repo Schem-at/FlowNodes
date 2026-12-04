@@ -427,7 +427,7 @@ pub struct SchematicModel {
     #[cfg(target_arch = "wasm32")]
     schematic: Option<UniversalSchematic>,
     #[cfg(target_arch = "wasm32")]
-    raw_bytes: Option<(Arc<[u8]>, String)>,
+    raw_bytes: Option<(Arc<[u8]>, String, bool)>,
     pub dims: [i32; 3],
     pub min_y: i32,
     #[allow(dead_code)]
@@ -444,13 +444,42 @@ pub struct SchematicModel {
     pub thumbnail: Option<Arc<RenderImage>>,
 }
 
-fn decode_schematic_bytes(bytes: &[u8], ext: &str) -> Result<UniversalSchematic> {
+/// Defensible decode limits for untrusted / user-picked files opened in the editor.
+/// Prevents hostile compressed files from allocating toward the 4 GiB WASM ceiling.
+pub fn untrusted_decode_limits() -> DecodeLimits {
     let mut limits = DecodeLimits::default();
-    // Allow large procedural builds up to 2B bounding-box volume (streaming
-    // chunked storage only allocates surface chunks, not interior volume).
-    limits.max_volume = 2_000_000_000;
-    limits.max_decompressed_bytes = 2_000_000_000;
-    limits.max_nbt_collection_items = 2_000_000_000;
+    limits.max_input_bytes = 64 * 1024 * 1024;
+    limits.max_volume = 256_000_000;
+    limits.max_decompressed_bytes = 384 * 1024 * 1024;
+    limits.max_nbt_collection_items = 256_000_000;
+    limits.max_nbt_nodes = 8_000_000;
+    limits.max_palette_entries = 65_536;
+    limits.max_block_entities = 250_000;
+    limits.max_entities = 100_000;
+    limits
+}
+
+/// Decode limits for artifacts returned by the editor's own `flow-engine` run.
+/// Large `.schem` BlockData streams straight into narrow 16³ chunks without buffering.
+pub fn run_output_decode_limits() -> DecodeLimits {
+    let mut limits = DecodeLimits::default();
+    limits.max_input_bytes = 128 * 1024 * 1024;
+    limits.max_volume = 1_000_000_000;
+    limits.max_decompressed_bytes = 1_200_000_000;
+    limits.max_nbt_collection_items = 1_000_000_000;
+    limits.max_nbt_nodes = 16_000_000;
+    limits.max_palette_entries = 65_536;
+    limits.max_block_entities = 250_000;
+    limits.max_entities = 100_000;
+    limits
+}
+
+fn decode_schematic_bytes(bytes: &[u8], ext: &str, from_run_output: bool) -> Result<UniversalSchematic> {
+    let limits = if from_run_output {
+        run_output_decode_limits()
+    } else {
+        untrusted_decode_limits()
+    };
 
     if ext.eq_ignore_ascii_case("schem") {
         nucleation::formats::schematic::from_schematic_bounded(bytes, &limits)
@@ -468,18 +497,22 @@ fn decode_schematic_bytes(bytes: &[u8], ext: &str) -> Result<UniversalSchematic>
 
 impl SchematicModel {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        Self::from_bytes_with_hint(bytes, "")
+        Self::from_bytes_for(bytes, "", false)
     }
 
     pub fn from_bytes_with_hint(bytes: &[u8], ext: &str) -> Result<Self> {
-        let schematic = decode_schematic_bytes(bytes, ext)?;
+        Self::from_bytes_for(bytes, ext, false)
+    }
+
+    pub fn from_bytes_for(bytes: &[u8], ext: &str, from_run_output: bool) -> Result<Self> {
+        let schematic = decode_schematic_bytes(bytes, ext, from_run_output)?;
         #[cfg(target_arch = "wasm32")]
         {
             let mut model = Self::from_schematic(schematic);
             // Drop the decoded UniversalSchematic now that GPU buffers + thumbnail are uploaded,
             // retaining only the compact compressed bytes (~0.3–2 MiB) for export / late pack reload.
             model.schematic = None;
-            model.raw_bytes = Some((Arc::from(bytes), ext.to_owned()));
+            model.raw_bytes = Some((Arc::from(bytes), ext.to_owned(), from_run_output));
             Ok(model)
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -668,11 +701,12 @@ impl SchematicModel {
     pub fn export_schem_bytes(&self) -> Result<Vec<u8>> {
         #[cfg(target_arch = "wasm32")]
         {
-            if let Some((bytes, ext)) = &self.raw_bytes {
-                if ext.eq_ignore_ascii_case("schem") {
-                    return Ok(bytes.to_vec());
-                }
-                let schematic = decode_schematic_bytes(bytes, ext)?;
+            if let Some((bytes, ext, from_run_output)) = &self.raw_bytes {
+                // Re-encode through Nucleation's streaming reader/writer so saved
+                // `.schem` files preserve the exact normalized metadata (Offset [0,0,0]
+                // and Metadata.mc_version) that WorldEdit and the native build expect,
+                // without materializing a dense volume buffer.
+                let schematic = decode_schematic_bytes(bytes, ext, *from_run_output)?;
                 let mgr = get_manager();
                 let guard = mgr
                     .lock()
@@ -776,8 +810,8 @@ impl SchematicModel {
         let decoded_tmp;
         let schematic = if let Some(s) = self.schematic.as_ref() {
             s
-        } else if let Some((bytes, ext)) = &self.raw_bytes {
-            decoded_tmp = decode_schematic_bytes(bytes, ext).ok()?;
+        } else if let Some((bytes, ext, from_run_output)) = &self.raw_bytes {
+            decoded_tmp = decode_schematic_bytes(bytes, ext, *from_run_output).ok()?;
             &decoded_tmp
         } else {
             return None;
@@ -798,9 +832,24 @@ impl SchematicModel {
     }
 
     /// Sync and render this schematic directly on the hardware WebGL2 canvas overlaid onto
-    /// GPUI's viewport bounds. Automatically re-streams if `/pack.zip` finished loading!
+    /// GPUI's viewport bounds. Automatically re-streams if `/pack.zip` finished loading or
+    /// after a WebGL context loss/restore!
     #[cfg(target_arch = "wasm32")]
-    pub fn render_webgl_viewport(&self, cam: &CameraState, rect: (f32, f32, f32, f32)) {
+    pub fn render_webgl_viewport(self: &Arc<Self>, cam: &CameraState, rect: (f32, f32, f32, f32)) {
+        // Register a lightweight Weak rehydrate callback so `webglcontextrestored`
+        // immediately re-streams and redraws the active picture without waiting for a new run.
+        let weak = Arc::downgrade(self);
+        let cam_copy = *cam;
+        crate::viewers::webgl_viewport::set_rehydrate_callback(Some(Box::new(move || {
+            if let Some(model) = weak.upgrade() {
+                model.render_webgl_viewport_inner(&cam_copy, rect);
+            }
+        })));
+        self.render_webgl_viewport_inner(cam, rect);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn render_webgl_viewport_inner(&self, cam: &CameraState, rect: (f32, f32, f32, f32)) {
         let (pack_ver, pack) = current_resource_pack();
         let max_y_rel = self.dims[1].saturating_sub(1).max(0);
         if crate::viewers::webgl_viewport::sync_and_render_uploaded(
@@ -816,8 +865,8 @@ impl SchematicModel {
         let decoded_tmp;
         let schematic = if let Some(s) = self.schematic.as_ref() {
             s
-        } else if let Some((bytes, ext)) = &self.raw_bytes {
-            let Ok(s) = decode_schematic_bytes(bytes, ext) else {
+        } else if let Some((bytes, ext, from_run_output)) = &self.raw_bytes {
+            let Ok(s) = decode_schematic_bytes(bytes, ext, *from_run_output) else {
                 return;
             };
             decoded_tmp = s;
@@ -869,6 +918,30 @@ mod tests {
         let bytes = model.export_schem_bytes().unwrap();
         let decoded = SchematicModel::from_bytes(&bytes).unwrap();
         assert_eq!(decoded.voxel_count, 64);
+
+        // Exporting a decoded .schem built at a negative offset must be byte-for-byte
+        // identical to Nucleation's decode -> write_with_settings path (normalizing
+        // Offset to [0, 0, 0] and including Metadata.mc_version).
+        let mut neg = UniversalSchematic::new("NegOffset".to_owned());
+        let _ = neg.set_block_from_string(-12, -12, -12, "minecraft:stone");
+        let _ = neg.set_block_from_string(-10, -10, -10, "minecraft:stone");
+        let raw_engine_schem = nucleation::formats::schematic::to_schematic(&neg).unwrap();
+        let loaded = SchematicModel::from_bytes_for(&raw_engine_schem, "schem", true).unwrap();
+        let saved = loaded.export_schem_bytes().unwrap();
+
+        let ref_decoded = nucleation::formats::schematic::from_schematic(&raw_engine_schem).unwrap();
+        let ref_saved = {
+            let mgr = get_manager();
+            let guard = mgr.lock().unwrap();
+            guard
+                .write_with_settings("schematic", &ref_decoded, None, None)
+                .unwrap()
+        };
+        assert_eq!(saved, ref_saved, "saved .schem must match normalized decode->write bytes");
+        assert_ne!(
+            saved, raw_engine_schem,
+            "saved .schem should normalize negative engine Offset and Metadata.mc_version"
+        );
 
         let cam = CameraState::perspective(3);
         let (w, h, rgba) = decoded.render_rgba(&cam).expect("GPU render must succeed");

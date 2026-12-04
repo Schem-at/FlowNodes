@@ -2095,9 +2095,11 @@ impl FlowStudioView {
                     run_gen,
                 )
                 .await;
-                let _ = this.update(cx, |studio, cx| {
-                    studio.release_previous_run_memory(cx);
-                });
+                if raw.should_release_previous() {
+                    let _ = this.update(cx, |studio, cx| {
+                        studio.release_previous_run_memory(cx);
+                    });
+                }
                 let result = crate::host::web_decode_run_result(&flow_snapshot, raw, run_gen);
                 let _ = this.update(cx, |studio, cx| {
                     studio.apply_run_result(result, cx);

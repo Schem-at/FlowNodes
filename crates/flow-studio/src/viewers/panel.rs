@@ -230,6 +230,9 @@ impl ViewerPanelView {
         {
             self.snapshot = None;
             self.snapshot_stale = true;
+            if !self.snapshot_3d {
+                crate::viewers::webgl_viewport::hide();
+            }
         }
         self.cached_grid_img = None;
     }
@@ -1183,6 +1186,10 @@ impl Render for ViewerPanelView {
             self.refresh_snapshot(window, cx);
         }
         let Some(data) = self.data.clone() else {
+            #[cfg(target_arch = "wasm32")]
+            if !self.snapshot_3d {
+                crate::viewers::webgl_viewport::hide();
+            }
             return div()
                 .flex_1()
                 .p_3()
@@ -2008,6 +2015,7 @@ impl Render for ViewerPanelView {
                 format,
                 byte_len,
                 raw_bytes,
+                decode_note,
             } => {
                 const PAGE_BYTES: usize = 256;
                 const ROW_BYTES: usize = 16;
@@ -2088,6 +2096,18 @@ impl Render for ViewerPanelView {
                     .flex_col()
                     .gap_2()
                     .pt_2()
+                    .children(decode_note.as_ref().map(|msg| {
+                        div()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(6.0))
+                            .bg(rgba(0x4220_06E0))
+                            .border_1()
+                            .border_color(rgba(0xB453_09CC))
+                            .text_xs()
+                            .text_color(rgba(0xFDE6_8AFF))
+                            .child(msg.clone())
+                    }))
                     .child(
                         div()
                             .px_2p5()

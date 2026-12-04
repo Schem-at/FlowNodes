@@ -307,7 +307,7 @@ pub fn save_native_export(flow: &FlowDocument, as_bundle: bool) -> Result<String
 mod web_bridge {
     use super::*;
     use crate::runner::{FlowRunResult, NodeTraceEntry, RunStats, map_viewers_to_nodes};
-    use crate::viewers::{data::viewer_from_json, decode_artifact_bytes};
+    use crate::viewers::{data::viewer_from_json, decode_artifact_bytes_for};
     use indexmap::IndexMap;
     use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
     use std::collections::HashMap;
@@ -497,6 +497,17 @@ mod web_bridge {
         EarlyFailure(FlowRunResult),
     }
 
+    impl RawWebRun {
+        /// True only when the run succeeded and should replace the previous run's
+        /// viewers. Failed runs keep the last good 3D viewer intact on screen.
+        pub fn should_release_previous(&self) -> bool {
+            match self {
+                RawWebRun::Ready(v) => prop_bool(v, "success").unwrap_or(false),
+                RawWebRun::EarlyFailure(_) => false,
+            }
+        }
+    }
+
     pub async fn run_flow_raw(
         flow: &FlowDocument,
         inputs_json: &str,
@@ -620,22 +631,28 @@ mod web_bridge {
                 let Some(bytes) = prop_bytes(&item, "bytes") else {
                     continue;
                 };
-                match decode_artifact_bytes(&bytes, &filename, &format) {
+                match decode_artifact_bytes_for(&bytes, &filename, &format, true) {
                     Ok(viewer) => {
                         output_viewers.insert(key, viewer);
                     }
                     Err(e) => {
-                        let msg = format!("Could not display {filename}: {e}");
+                        let msg = format!("Could not preview {filename}: {e}");
                         logs.push(format!("[viewer-warn] {msg}"));
                         output_viewers.insert(
                             key,
-                            crate::viewers::ViewerData::Text {
-                                content: msg,
-                                format: "error".to_owned(),
-                                line_count: 1,
-                                raw_bytes: std::sync::Arc::new(Vec::new()),
+                            crate::viewers::ViewerData::File {
+                                filename: filename.clone(),
+                                format: if format.is_empty() {
+                                    "bin".to_owned()
+                                } else {
+                                    format.clone()
+                                },
+                                byte_len: bytes.len(),
+                                raw_bytes: std::sync::Arc::new(bytes),
+                                decode_note: Some(msg),
                             },
                         );
+                        continue;
                     }
                 }
                 drop(bytes);

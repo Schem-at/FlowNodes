@@ -16,7 +16,9 @@
 use nucleation::UniversalSchematic;
 use nucleation::meshing::{CompactBatch, CompactChunkMesh, MeshConfig, ResourcePackSource};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
 use web_sys::{
     HtmlCanvasElement, WebGl2RenderingContext as GL, WebGlBuffer, WebGlProgram, WebGlShader,
     WebGlTexture, WebGlUniformLocation, WebGlVertexArrayObject,
@@ -25,10 +27,26 @@ use web_sys::{
 use crate::theme::{viewport_3d_bg_srgb, viewport_3d_grid_srgb};
 use crate::viewers::schematic::CameraState;
 
-/// Maximum GPU vertices uploaded for a single model (~138 MiB VRAM with u16 indices).
-/// Exceeding this budget triggers graceful fallback to a coarser LOD step instead of OOM.
+/// Maximum total GPU vertices resident across cached scenes (~138 MiB VRAM with u16 indices).
+/// Exceeding this budget evicts older cached scenes first, then steps down LOD instead of OOM.
 const MAX_GPU_VERTICES: usize = 6_000_000;
+const MAX_CACHED_SCENES: usize = 4;
 const TILE_TEX_WIDTH: usize = 256;
+
+fn next_coarser_lod(lod: u32) -> u32 {
+    match lod {
+        1 => 2,
+        2 => 4,
+        4 => 8,
+        _ => 0, // 0 = bounding-box shell fallback
+    }
+}
+
+fn perf_now_ms() -> f64 {
+    web_sys::window()
+        .and_then(|w| w.performance())
+        .map_or(0.0, |p| p.now())
+}
 
 const MESH_VERT_SRC: &str = r#"#version 300 es
 precision highp float;
@@ -217,6 +235,40 @@ impl GpuGrid {
     }
 }
 
+struct GpuScene {
+    key: (u64, u64), // (model_id, pack_version)
+    atlas: Option<WebGlTexture>,
+    atlas_inv_size: [f32; 2],
+    tile_rects_tex: Option<WebGlTexture>,
+    chunks: Vec<GpuChunk>,
+    grid: Option<GpuGrid>,
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+    total_vertices: usize,
+    summary: UploadSummary,
+    last_used: u64,
+}
+
+impl GpuScene {
+    fn dispose(self, gl: &GL, context_lost: bool) {
+        if context_lost {
+            return;
+        }
+        for chunk in self.chunks {
+            chunk.dispose(gl);
+        }
+        if let Some(atlas) = self.atlas {
+            gl.delete_texture(Some(&atlas));
+        }
+        if let Some(tex) = self.tile_rects_tex {
+            gl.delete_texture(Some(&tex));
+        }
+        if let Some(grid) = self.grid {
+            grid.dispose(gl);
+        }
+    }
+}
+
 struct WebGlViewport {
     canvas: HtmlCanvasElement,
     gl: GL,
@@ -231,14 +283,16 @@ struct WebGlViewport {
     u_mesh_y_cutoff: Option<WebGlUniformLocation>,
     line_prog: WebGlProgram,
     u_line_vp: Option<WebGlUniformLocation>,
-    uploaded_key: Option<(u64, u64)>, // (model_id, pack_version)
-    atlas: Option<WebGlTexture>,
-    atlas_inv_size: [f32; 2],
-    tile_rects_tex: Option<WebGlTexture>,
-    chunks: Vec<GpuChunk>,
-    grid: Option<GpuGrid>,
-    bounds_min: [f32; 3],
-    bounds_max: [f32; 3],
+    /// LRU cache of uploaded GPU scenes so tab switches & Run+Inspect dual-viewer
+    /// orbits stay instant within the shared `MAX_GPU_VERTICES` VRAM budget.
+    scenes: Vec<GpuScene>,
+    use_clock: u64,
+    context_lost: bool,
+    /// Per-model minimum LOD stepped down when GPU OOM or WebGL context loss occurs.
+    min_lod_for_model: HashMap<u64, u32>,
+    /// Most recent upload `(model_id, lod_step, perf_now_ms)` so an asynchronous
+    /// GPU OOM arriving as `webglcontextlost` right after upload steps down LOD.
+    last_upload: Option<(u64, u32, f64)>,
     last_rect: Option<(f32, f32, f32, f32)>,
     last_clip_quantized: Option<[i32; 4]>,
     visible: bool,
@@ -251,6 +305,10 @@ thread_local! {
     /// The area the view may show in (left, top, right, bottom).
     static CLIP: RefCell<Option<[f32; 4]>> = const { RefCell::new(None) };
     static VIEWPORT: RefCell<Option<WebGlViewport>> = const { RefCell::new(None) };
+    static LISTENERS_ATTACHED: RefCell<bool> = const { RefCell::new(false) };
+    /// Callback invoked after `webglcontextrestored` to immediately re-stream & redraw
+    /// the active 3D model without waiting for the next user run.
+    static REHYDRATE_CB: RefCell<Option<Box<dyn Fn()>>> = RefCell::new(None);
 }
 
 fn compile_shader(gl: &GL, ty: u32, src: &str) -> Result<WebGlShader, String> {
@@ -345,7 +403,12 @@ fn upload_compact_batch(
     let vao = gl.create_vertex_array()?;
     gl.bind_vertex_array(Some(&vao));
 
-    let vbo = upload_vbo(gl, GL::ARRAY_BUFFER, stage_verts)?;
+    let Some(vbo) = upload_vbo(gl, GL::ARRAY_BUFFER, stage_verts) else {
+        gl.bind_vertex_array(None);
+        gl.bind_buffer(GL::ARRAY_BUFFER, None);
+        gl.delete_vertex_array(Some(&vao));
+        return None;
+    };
     let stride = 20;
     // location 0: ivec3 a_pos (3 × i16, offset 0)
     gl.enable_vertex_attrib_array(0);
@@ -363,7 +426,14 @@ fn upload_compact_batch(
     gl.enable_vertex_attrib_array(4);
     gl.vertex_attrib_i_pointer_with_i32(4, 2, GL::UNSIGNED_SHORT, stride, 16);
 
-    let ibo = upload_vbo(gl, GL::ELEMENT_ARRAY_BUFFER, stage_indices)?;
+    let Some(ibo) = upload_vbo(gl, GL::ELEMENT_ARRAY_BUFFER, stage_indices) else {
+        gl.bind_vertex_array(None);
+        gl.bind_buffer(GL::ARRAY_BUFFER, None);
+        gl.bind_buffer(GL::ELEMENT_ARRAY_BUFFER, None);
+        gl.delete_buffer(Some(&vbo));
+        gl.delete_vertex_array(Some(&vao));
+        return None;
+    };
 
     gl.bind_vertex_array(None);
     gl.bind_buffer(GL::ARRAY_BUFFER, None);
@@ -560,7 +630,12 @@ fn build_grid_gpu(gl: &GL, bmin: [f32; 3], bmax: [f32; 3]) -> Option<GpuGrid> {
     for &f in &data {
         bytes.extend_from_slice(&f.to_le_bytes());
     }
-    let vbo = upload_vbo(gl, GL::ARRAY_BUFFER, &bytes)?;
+    let Some(vbo) = upload_vbo(gl, GL::ARRAY_BUFFER, &bytes) else {
+        gl.bind_vertex_array(None);
+        gl.bind_buffer(GL::ARRAY_BUFFER, None);
+        gl.delete_vertex_array(Some(&vao));
+        return None;
+    };
     let stride = 7 * 4;
     gl.enable_vertex_attrib_array(0);
     gl.vertex_attrib_pointer_with_i32(0, 3, GL::FLOAT, false, stride, 0);
@@ -677,6 +752,65 @@ impl WebGlViewport {
         let line_prog = link_program(&gl, LINE_VERT_SRC, LINE_FRAG_SRC).ok()?;
         let u_line_vp = gl.get_uniform_location(&line_prog, "u_view_proj");
 
+        LISTENERS_ATTACHED.with(|flag| {
+            if !*flag.borrow() {
+                *flag.borrow_mut() = true;
+                let on_lost = Closure::<dyn FnMut(web_sys::Event)>::new(|ev: web_sys::Event| {
+                    ev.prevent_default();
+                    let now = perf_now_ms();
+                    VIEWPORT.with(|cell| {
+                        if let Some(vp) = cell.borrow_mut().as_mut() {
+                            vp.context_lost = true;
+                            for scene in vp.scenes.drain(..) {
+                                scene.dispose(&vp.gl, true);
+                            }
+                            // If a context loss arrives during or right after an upload,
+                            // treat it as GPU OOM and step down LOD on recovery.
+                            if let Some((mid, lod, ts)) = vp.last_upload
+                                && (now - ts) < 5_000.0
+                            {
+                                let next = next_coarser_lod(lod);
+                                vp.min_lod_for_model.insert(mid, next);
+                                log::warn!(
+                                    "flow-studio: WebGL context lost after LOD {lod}x upload -> stepping down to LOD {next}x"
+                                );
+                            }
+                        }
+                    });
+                });
+                let _ = canvas
+                    .add_event_listener_with_callback("webglcontextlost", on_lost.as_ref().unchecked_ref());
+                on_lost.forget();
+
+                let on_restored = Closure::<dyn FnMut(web_sys::Event)>::new(|_ev: web_sys::Event| {
+                    let restored_ok = VIEWPORT.with(|cell| {
+                        if let Some(vp) = cell.borrow_mut().as_mut() {
+                            vp.reinit_after_context_restore()
+                        } else {
+                            false
+                        }
+                    });
+                    if restored_ok {
+                        REHYDRATE_CB.with(|cb| {
+                            if let Some(f) = cb.borrow().as_ref() {
+                                f();
+                            }
+                        });
+                        if let Some(win) = web_sys::window()
+                            && let Ok(ev) = web_sys::Event::new("resize")
+                        {
+                            let _ = win.dispatch_event(&ev);
+                        }
+                    }
+                });
+                let _ = canvas.add_event_listener_with_callback(
+                    "webglcontextrestored",
+                    on_restored.as_ref().unchecked_ref(),
+                );
+                on_restored.forget();
+            }
+        });
+
         Some(Self {
             canvas,
             gl,
@@ -691,14 +825,11 @@ impl WebGlViewport {
             u_mesh_y_cutoff,
             line_prog,
             u_line_vp,
-            uploaded_key: None,
-            atlas: None,
-            atlas_inv_size: [1.0, 1.0],
-            tile_rects_tex: None,
-            chunks: Vec::new(),
-            grid: None,
-            bounds_min: [0.0; 3],
-            bounds_max: [1.0; 3],
+            scenes: Vec::new(),
+            use_clock: 0,
+            context_lost: false,
+            min_lod_for_model: HashMap::new(),
+            last_upload: None,
             last_rect: None,
             last_clip_quantized: None,
             visible: false,
@@ -707,22 +838,86 @@ impl WebGlViewport {
         })
     }
 
-    fn release_scene(&mut self) {
-        for chunk in self.chunks.drain(..) {
-            chunk.dispose(&self.gl);
+    fn reinit_after_context_restore(&mut self) -> bool {
+        self.context_lost = false;
+        for scene in self.scenes.drain(..) {
+            scene.dispose(&self.gl, true);
         }
-        if let Some(atlas) = self.atlas.take() {
-            self.gl.delete_texture(Some(&atlas));
+        self.last_rect = None;
+        self.last_clip_quantized = None;
+        let Ok(mesh_prog) = link_program(&self.gl, MESH_VERT_SRC, MESH_FRAG_SRC) else {
+            log::warn!("flow-studio: failed to relink mesh shader after context restore");
+            return false;
+        };
+        let Ok(line_prog) = link_program(&self.gl, LINE_VERT_SRC, LINE_FRAG_SRC) else {
+            log::warn!("flow-studio: failed to relink line shader after context restore");
+            return false;
+        };
+        self.u_mesh_vp = self.gl.get_uniform_location(&mesh_prog, "u_view_proj");
+        self.u_chunk_origin = self.gl.get_uniform_location(&mesh_prog, "u_chunk_origin");
+        self.u_pos_scale = self.gl.get_uniform_location(&mesh_prog, "u_pos_scale");
+        self.u_mesh_atlas = self.gl.get_uniform_location(&mesh_prog, "u_atlas");
+        self.u_tile_rects = self.gl.get_uniform_location(&mesh_prog, "u_tile_rects");
+        self.u_atlas_inv_size = self.gl.get_uniform_location(&mesh_prog, "u_atlas_inv_size");
+        self.u_mesh_alpha_cutoff = self.gl.get_uniform_location(&mesh_prog, "u_alpha_cutoff");
+        self.u_mesh_y_cutoff = self.gl.get_uniform_location(&mesh_prog, "u_y_cutoff");
+        self.u_line_vp = self.gl.get_uniform_location(&line_prog, "u_view_proj");
+        self.mesh_prog = mesh_prog;
+        self.line_prog = line_prog;
+        log::info!("flow-studio: WebGL2 context restored and shaders relinked");
+        true
+    }
+
+    fn release_all_scenes(&mut self) {
+        let lost = self.context_lost || self.gl.is_context_lost();
+        for scene in self.scenes.drain(..) {
+            scene.dispose(&self.gl, lost);
         }
-        if let Some(tex) = self.tile_rects_tex.take() {
-            self.gl.delete_texture(Some(&tex));
-        }
-        if let Some(grid) = self.grid.take() {
-            grid.dispose(&self.gl);
-        }
-        self.uploaded_key = None;
+        self.min_lod_for_model.clear();
+        self.last_upload = None;
         self.stage_verts = Vec::new();
         self.stage_indices = Vec::new();
+    }
+
+    fn touch_scene(&mut self, key: (u64, u64)) -> Option<usize> {
+        let idx = self.scenes.iter().position(|s| s.key == key)?;
+        self.use_clock = self.use_clock.wrapping_add(1);
+        self.scenes[idx].last_used = self.use_clock;
+        Some(idx)
+    }
+
+    fn total_cached_vertices(&self) -> usize {
+        self.scenes.iter().map(|s| s.total_vertices).sum()
+    }
+
+    /// Evict oldest cached scenes until total resident vertices + `needed_verts` fits
+    /// within `MAX_GPU_VERTICES` and scene count < `MAX_CACHED_SCENES`.
+    fn evict_for_budget(&mut self, needed_verts: usize) {
+        let lost = self.context_lost || self.gl.is_context_lost();
+        while !self.scenes.is_empty()
+            && (self.scenes.len() >= MAX_CACHED_SCENES
+                || self.total_cached_vertices().saturating_add(needed_verts) > MAX_GPU_VERTICES)
+        {
+            if let Some((oldest_idx, _)) = self
+                .scenes
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.last_used)
+            {
+                let evicted = self.scenes.swap_remove(oldest_idx);
+                evicted.dispose(&self.gl, lost);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn remove_scene(&mut self, key: (u64, u64)) {
+        let lost = self.context_lost || self.gl.is_context_lost();
+        if let Some(idx) = self.scenes.iter().position(|s| s.key == key) {
+            let old = self.scenes.swap_remove(idx);
+            old.dispose(&self.gl, lost);
+        }
     }
 
     fn upload_chunk_mesh(&mut self, mesh: &CompactChunkMesh) -> Option<GpuChunk> {
@@ -766,7 +961,8 @@ impl WebGlViewport {
 
     /// Stream `schematic` directly into WebGL2 chunk by chunk, dropping CPU mesh
     /// buffers after each chunk upload. Automatically steps down to coarser LOD
-    /// (`2× -> 4× -> 8× -> bounding shell`) if vertex budget or GPU memory is exceeded.
+    /// (`2× -> 4× -> 8× -> bounding shell`) if vertex budget, GPU OOM, or WebGL
+    /// context loss is encountered.
     fn upload_streaming(
         &mut self,
         model_id: u64,
@@ -776,21 +972,39 @@ impl WebGlViewport {
         fallback_dims: [i32; 3],
         fallback_min_y: i32,
     ) -> UploadSummary {
-        if self.uploaded_key == Some((model_id, pack_version)) {
+        let key = (model_id, pack_version);
+        if let Some(idx) = self.touch_scene(key) {
+            return self.scenes[idx].summary.clone();
+        }
+        if self.context_lost || self.gl.is_context_lost() {
+            self.context_lost = true;
             return UploadSummary {
-                lod_step: 1,
-                chunk_count: self.chunks.len(),
-                ..Default::default()
+                lod_step: 0,
+                chunk_count: 0,
+                total_vertices: 0,
+                total_triangles: 0,
+                note: Some("WebGL context lost — waiting for browser to restore GPU...".to_owned()),
             };
         }
 
         let cfg = MeshConfig::default();
+        let min_lod = self.min_lod_for_model.get(&model_id).copied().unwrap_or(1);
 
         // Clear any stale WebGL error before measuring OOM during upload.
         while self.gl.get_error() != GL::NO_ERROR {}
 
-        for &lod in &[1u32, 2, 4, 8] {
-            self.release_scene();
+        // If a previous OOM/context-loss stepped all the way past 8×, go straight to shell.
+        let lod_candidates: &[u32] = match min_lod {
+            0 => &[],
+            1 => &[1, 2, 4, 8],
+            2 => &[2, 4, 8],
+            4 => &[4, 8],
+            _ => &[8],
+        };
+
+        for &lod in lod_candidates {
+            self.remove_scene(key);
+            self.last_upload = Some((model_id, lod, perf_now_ms()));
 
             let mut stream = match schematic.stream_compact_chunks(pack, &cfg, lod) {
                 Ok(s) => s,
@@ -800,23 +1014,26 @@ impl WebGlViewport {
                 }
             };
 
-            // Upload shared atlas ONCE and immediately drop its CPU pixels!
+            let mut atlas_tex = None;
+            let mut atlas_inv = [1.0f32, 1.0f32];
             if let Some(atlas) = stream.take_atlas() {
                 if let Some((tex, inv)) =
                     upload_atlas_tex(&self.gl, atlas.width, atlas.height, &atlas.pixels)
                 {
-                    self.atlas = Some(tex);
-                    self.atlas_inv_size = inv;
+                    atlas_tex = Some(tex);
+                    atlas_inv = inv;
                 }
                 drop(atlas);
             }
-            self.tile_rects_tex = upload_tile_rects_tex(&self.gl, stream.tile_rects());
+            let tile_rects_tex = upload_tile_rects_tex(&self.gl, stream.tile_rects());
 
+            let mut chunks: Vec<GpuChunk> = Vec::new();
             let mut bmin = [f32::MAX; 3];
             let mut bmax = [f32::MIN; 3];
             let mut total_verts = 0usize;
             let mut total_tris = 0usize;
             let mut exceeded_budget = false;
+            let mut lost_mid_upload = false;
 
             for chunk_res in &mut stream {
                 let chunk = match chunk_res {
@@ -833,34 +1050,77 @@ impl WebGlViewport {
                     exceeded_budget = true;
                     break;
                 }
+                // Evict older cached scenes before this upload would exceed total VRAM budget.
+                if self.total_cached_vertices().saturating_add(total_verts + cv) > MAX_GPU_VERTICES {
+                    self.evict_for_budget(total_verts + cv);
+                }
                 for i in 0..3 {
                     bmin[i] = bmin[i].min(chunk.bounds_min[i]);
                     bmax[i] = bmax[i].max(chunk.bounds_max[i]);
                 }
                 if let Some(gpu_chunk) = self.upload_chunk_mesh(&chunk) {
-                    self.chunks.push(gpu_chunk);
+                    chunks.push(gpu_chunk);
                     total_verts += cv;
                     total_tris += ct;
                 }
                 drop(chunk);
 
-                // Check for GPU OOM periodically (every 32 chunks) to avoid stalling WebGL.
-                if self.chunks.len() % 32 == 0 && self.gl.get_error() == GL::OUT_OF_MEMORY {
-                    log::warn!("flow-studio: WebGL OUT_OF_MEMORY at LOD {lod}x ({total_verts} verts)");
-                    exceeded_budget = true;
-                    break;
+                // Check for GPU OOM or context loss periodically without stalling WebGL.
+                if chunks.len() % 32 == 0 {
+                    if self.gl.is_context_lost() {
+                        lost_mid_upload = true;
+                        break;
+                    }
+                    if self.gl.get_error() == GL::OUT_OF_MEMORY {
+                        log::warn!("flow-studio: WebGL OUT_OF_MEMORY at LOD {lod}x ({total_verts} verts)");
+                        exceeded_budget = true;
+                        break;
+                    }
                 }
             }
 
-            if !exceeded_budget && self.gl.get_error() == GL::OUT_OF_MEMORY {
+            if !lost_mid_upload && self.gl.is_context_lost() {
+                lost_mid_upload = true;
+            }
+            if !lost_mid_upload && !exceeded_budget && self.gl.get_error() == GL::OUT_OF_MEMORY {
                 exceeded_budget = true;
             }
 
-            // Free transient staging buffers immediately.
             self.stage_verts = Vec::new();
             self.stage_indices = Vec::new();
 
+            if lost_mid_upload {
+                self.context_lost = true;
+                let next = next_coarser_lod(lod);
+                self.min_lod_for_model.insert(model_id, next);
+                log::warn!(
+                    "flow-studio: WebGL context lost during LOD {lod}x upload -> stepping down to LOD {next}x"
+                );
+                return UploadSummary {
+                    lod_step: lod,
+                    chunk_count: 0,
+                    total_vertices: 0,
+                    total_triangles: 0,
+                    note: Some("WebGL context lost — recovering at coarser detail...".to_owned()),
+                };
+            }
+
             if exceeded_budget {
+                let partial = GpuScene {
+                    key,
+                    atlas: atlas_tex,
+                    atlas_inv_size: atlas_inv,
+                    tile_rects_tex,
+                    chunks,
+                    grid: None,
+                    bounds_min: [0.0; 3],
+                    bounds_max: [1.0; 3],
+                    total_vertices: total_verts,
+                    summary: UploadSummary::default(),
+                    last_used: 0,
+                };
+                partial.dispose(&self.gl, false);
+                self.min_lod_for_model.insert(model_id, next_coarser_lod(lod));
                 continue;
             }
 
@@ -868,11 +1128,7 @@ impl WebGlViewport {
                 bmin = [0.0; 3];
                 bmax = [1.0; 3];
             }
-            self.bounds_min = bmin;
-            self.bounds_max = bmax;
-            self.grid = build_grid_gpu(&self.gl, bmin, bmax);
-            self.uploaded_key = Some((model_id, pack_version));
-
+            let grid = build_grid_gpu(&self.gl, bmin, bmax);
             let note = if lod > 1 {
                 Some(format!(
                     "{lod}× LOD preview ({} tris) — full build kept for export",
@@ -881,53 +1137,83 @@ impl WebGlViewport {
             } else {
                 None
             };
-            log::info!(
-                "flow-studio: streamed {} chunks ({} verts, {} tris, LOD {}x)",
-                self.chunks.len(),
-                total_verts,
-                total_tris,
-                lod
-            );
-            return UploadSummary {
+            let summary = UploadSummary {
                 lod_step: lod,
-                chunk_count: self.chunks.len(),
+                chunk_count: chunks.len(),
                 total_vertices: total_verts,
                 total_triangles: total_tris,
                 note,
             };
+            self.evict_for_budget(total_verts);
+            self.use_clock = self.use_clock.wrapping_add(1);
+            self.scenes.push(GpuScene {
+                key,
+                atlas: atlas_tex,
+                atlas_inv_size: atlas_inv,
+                tile_rects_tex,
+                chunks,
+                grid,
+                bounds_min: bmin,
+                bounds_max: bmax,
+                total_vertices: total_verts,
+                summary: summary.clone(),
+                last_used: self.use_clock,
+            });
+            self.last_upload = Some((model_id, lod, perf_now_ms()));
+            log::info!(
+                "flow-studio: streamed {} chunks ({} verts, {} tris, LOD {}x, cached_scenes={})",
+                summary.chunk_count,
+                total_verts,
+                total_tris,
+                lod,
+                self.scenes.len()
+            );
+            return summary;
         }
 
         // Last-resort safety valve: bounding-box shell so the editor never crashes.
-        self.release_scene();
-        let bmin = [0.0, fallback_min_y as f32, 0.0];
+        self.remove_scene(key);
+        let bmin = [-0.5, fallback_min_y as f32 - 0.5, -0.5];
         let bmax = [
-            fallback_dims[0].max(1) as f32,
-            (fallback_min_y + fallback_dims[1].max(1)) as f32,
-            fallback_dims[2].max(1) as f32,
+            fallback_dims[0].max(1) as f32 - 0.5,
+            (fallback_min_y + fallback_dims[1].max(1)) as f32 - 0.5,
+            fallback_dims[2].max(1) as f32 - 0.5,
         ];
-        if let Some((tex, inv)) = upload_atlas_tex(&self.gl, 1, 1, &[255, 255, 255, 255]) {
-            self.atlas = Some(tex);
-            self.atlas_inv_size = inv;
-        }
-        self.tile_rects_tex = upload_tile_rects_tex(&self.gl, &[]);
+        let (atlas_tex, atlas_inv) = upload_atlas_tex(&self.gl, 1, 1, &[255, 255, 255, 255])
+            .map(|(t, inv)| (Some(t), inv))
+            .unwrap_or((None, [1.0, 1.0]));
+        let tile_rects_tex = upload_tile_rects_tex(&self.gl, &[]);
         let shell = build_bounding_shell_chunk(bmin, bmax);
+        let mut chunks = Vec::new();
         if let Some(gc) = self.upload_chunk_mesh(&shell) {
-            self.chunks.push(gc);
+            chunks.push(gc);
         }
         self.stage_verts = Vec::new();
         self.stage_indices = Vec::new();
-        self.bounds_min = bmin;
-        self.bounds_max = bmax;
-        self.grid = build_grid_gpu(&self.gl, bmin, bmax);
-        self.uploaded_key = Some((model_id, pack_version));
-
-        UploadSummary {
+        let grid = build_grid_gpu(&self.gl, bmin, bmax);
+        let summary = UploadSummary {
             lod_step: 0,
-            chunk_count: self.chunks.len(),
+            chunk_count: chunks.len(),
             total_vertices: 24,
             total_triangles: 12,
             note: Some("Bounding-shell preview (build exceeds GPU budget; full build kept for export)".to_owned()),
-        }
+        };
+        self.evict_for_budget(24);
+        self.use_clock = self.use_clock.wrapping_add(1);
+        self.scenes.push(GpuScene {
+            key,
+            atlas: atlas_tex,
+            atlas_inv_size: atlas_inv,
+            tile_rects_tex,
+            chunks,
+            grid,
+            bounds_min: bmin,
+            bounds_max: bmax,
+            total_vertices: 24,
+            summary: summary.clone(),
+            last_used: self.use_clock,
+        });
+        summary
     }
 
     fn set_visible(&mut self, visible: bool) {
@@ -967,7 +1253,21 @@ impl WebGlViewport {
         (pw, ph)
     }
 
-    fn draw_scene(&self, cam: &CameraState, min_y: i32, max_y_rel: i32, pw: u32, ph: u32) {
+    fn draw_scene(
+        &self,
+        scene_idx: usize,
+        cam: &CameraState,
+        min_y: i32,
+        max_y_rel: i32,
+        pw: u32,
+        ph: u32,
+    ) {
+        if self.context_lost || self.gl.is_context_lost() {
+            return;
+        }
+        let Some(scene) = self.scenes.get(scene_idx) else {
+            return;
+        };
         let gl = &self.gl;
         gl.viewport(0, 0, pw as i32, ph as i32);
 
@@ -984,12 +1284,12 @@ impl WebGlViewport {
         gl.depth_func(GL::LESS);
 
         let aspect = pw.max(1) as f32 / ph.max(1) as f32;
-        let vp = compute_gl_view_proj(self.bounds_min, self.bounds_max, cam, aspect);
+        let vp = compute_gl_view_proj(scene.bounds_min, scene.bounds_max, cam, aspect);
         let frustum = extract_frustum_planes(&vp);
 
         // 1. Optional ground grid
         if cam.show_grid
-            && let Some(grid) = &self.grid
+            && let Some(grid) = &scene.grid
         {
             gl.use_program(Some(&self.line_prog));
             gl.uniform_matrix4fv_with_f32_array(self.u_line_vp.as_ref(), false, &vp);
@@ -1003,15 +1303,15 @@ impl WebGlViewport {
             gl.disable(GL::BLEND);
         }
 
-        if self.chunks.is_empty() {
+        if scene.chunks.is_empty() {
             return;
         }
 
-        // Y-layer cutoff in world coordinates (unclipped when at max_y_rel)
+        // Y-layer cutoff in block-centered world coordinates: block `y` spans `[y-0.5, y+0.5]`.
         let y_cutoff = if cam.y_slice >= max_y_rel {
             1.0e9_f32
         } else {
-            (min_y + cam.y_slice + 1) as f32 + 0.002
+            (min_y + cam.y_slice) as f32 + 0.502
         };
 
         gl.use_program(Some(&self.mesh_prog));
@@ -1020,16 +1320,16 @@ impl WebGlViewport {
         gl.uniform1i(self.u_tile_rects.as_ref(), 1);
         gl.uniform2f(
             self.u_atlas_inv_size.as_ref(),
-            self.atlas_inv_size[0],
-            self.atlas_inv_size[1],
+            scene.atlas_inv_size[0],
+            scene.atlas_inv_size[1],
         );
         gl.uniform1f(self.u_mesh_y_cutoff.as_ref(), y_cutoff);
 
         // Bind shared atlas + tile rect lookup texture ONCE for all chunks!
         gl.active_texture(GL::TEXTURE0);
-        gl.bind_texture(GL::TEXTURE_2D, self.atlas.as_ref());
+        gl.bind_texture(GL::TEXTURE_2D, scene.atlas.as_ref());
         gl.active_texture(GL::TEXTURE1);
-        gl.bind_texture(GL::TEXTURE_2D, self.tile_rects_tex.as_ref());
+        gl.bind_texture(GL::TEXTURE_2D, scene.tile_rects_tex.as_ref());
 
         // 2. Opaque pass (depth write on, back-face culling on)
         gl.disable(GL::BLEND);
@@ -1037,7 +1337,7 @@ impl WebGlViewport {
         gl.enable(GL::CULL_FACE);
         gl.cull_face(GL::BACK);
         gl.uniform1f(self.u_mesh_alpha_cutoff.as_ref(), 0.0);
-        for chunk in &self.chunks {
+        for chunk in &scene.chunks {
             if chunk.opaque.is_empty()
                 || chunk.bounds_min[1] > y_cutoff
                 || !aabb_in_frustum(&frustum, chunk.bounds_min, chunk.bounds_max)
@@ -1059,7 +1359,7 @@ impl WebGlViewport {
 
         // 3. Cutout pass (foliage/grass/flowers/torches: alpha discard, double-sided)
         let mut cutout_bound = false;
-        for chunk in &self.chunks {
+        for chunk in &scene.chunks {
             if chunk.cutout.is_empty()
                 || chunk.bounds_min[1] > y_cutoff
                 || !aabb_in_frustum(&frustum, chunk.bounds_min, chunk.bounds_max)
@@ -1086,7 +1386,7 @@ impl WebGlViewport {
 
         // 4. Transparent pass (water/glass/ice: alpha blend, depth write off)
         let mut trans_bound = false;
-        for chunk in &self.chunks {
+        for chunk in &scene.chunks {
             if chunk.transparent.is_empty()
                 || chunk.bounds_min[1] > y_cutoff
                 || !aabb_in_frustum(&frustum, chunk.bounds_min, chunk.bounds_max)
@@ -1119,28 +1419,23 @@ impl WebGlViewport {
         gl.disable(GL::BLEND);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn capture_thumbnail(
+    fn readback_scene(
         &mut self,
-        model_id: u64,
-        pack_version: u64,
-        schematic: &UniversalSchematic,
-        pack: &ResourcePackSource,
-        fallback_dims: [i32; 3],
+        scene_idx: usize,
         cam: &CameraState,
         min_y: i32,
         max_y_rel: i32,
         width: u32,
         height: u32,
     ) -> Option<Vec<u8>> {
-        if self.uploaded_key != Some((model_id, pack_version)) {
-            self.upload_streaming(model_id, pack_version, schematic, pack, fallback_dims, min_y);
+        if self.context_lost || self.gl.is_context_lost() {
+            return None;
         }
         let prev_w = self.canvas.width();
         let prev_h = self.canvas.height();
         self.canvas.set_width(width);
         self.canvas.set_height(height);
-        self.draw_scene(cam, min_y, max_y_rel, width, height);
+        self.draw_scene(scene_idx, cam, min_y, max_y_rel, width, height);
 
         let mut flipped = vec![0u8; (width * height * 4) as usize];
         self.gl
@@ -1169,6 +1464,37 @@ impl WebGlViewport {
         }
         Some(rgba)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_thumbnail(
+        &mut self,
+        model_id: u64,
+        pack_version: u64,
+        schematic: &UniversalSchematic,
+        pack: &ResourcePackSource,
+        fallback_dims: [i32; 3],
+        cam: &CameraState,
+        min_y: i32,
+        max_y_rel: i32,
+        width: u32,
+        height: u32,
+    ) -> Option<Vec<u8>> {
+        let key = (model_id, pack_version);
+        let scene_idx = match self.touch_scene(key) {
+            Some(i) => i,
+            None => {
+                self.upload_streaming(model_id, pack_version, schematic, pack, fallback_dims, min_y);
+                self.touch_scene(key)?
+            }
+        };
+        self.readback_scene(scene_idx, cam, min_y, max_y_rel, width, height)
+    }
+}
+
+/// Register a callback invoked after `webglcontextrestored` so the active 3D
+/// model re-streams and paints itself immediately without waiting for a new run.
+pub fn set_rehydrate_callback(cb: Option<Box<dyn Fn()>>) {
+    REHYDRATE_CB.with(|slot| *slot.borrow_mut() = cb);
 }
 
 /// Stream a schematic directly into the WebGL2 viewport, returning upload stats & any LOD note.
@@ -1192,19 +1518,21 @@ pub fn upload_schematic_streaming(
 
 /// Free all GPU buffers/textures held by the WebGL2 viewport (called before decoding a new run).
 pub fn release_gpu_resources() {
+    REHYDRATE_CB.with(|slot| *slot.borrow_mut() = None);
     VIEWPORT.with(|cell| {
         if let Some(vp) = cell.borrow_mut().as_mut() {
-            vp.release_scene();
+            vp.release_all_scenes();
         }
     });
 }
 
-/// Returns true if `(model_id, pack_version)` is already uploaded on the GPU.
+/// Returns true if `(model_id, pack_version)` is already cached on the GPU.
+#[allow(dead_code)]
 pub fn is_uploaded(model_id: u64, pack_version: u64) -> bool {
     VIEWPORT.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .is_some_and(|vp| vp.uploaded_key == Some((model_id, pack_version)))
+        cell.borrow().as_ref().is_some_and(|vp| {
+            !vp.context_lost && vp.scenes.iter().any(|s| s.key == (model_id, pack_version))
+        })
     })
 }
 
@@ -1229,12 +1557,16 @@ pub fn sync_and_render_uploaded(
         let Some(vp) = slot.as_mut() else {
             return false;
         };
-        if vp.uploaded_key != Some((model_id, pack_version)) {
-            return false;
+        if vp.context_lost || vp.gl.is_context_lost() {
+            vp.context_lost = true;
+            return true;
         }
+        let Some(scene_idx) = vp.touch_scene((model_id, pack_version)) else {
+            return false;
+        };
         vp.set_visible(true);
         let (pw, ph) = vp.sync_rect(x, y, w, h);
-        vp.draw_scene(cam, min_y, max_y_rel, pw, ph);
+        vp.draw_scene(scene_idx, cam, min_y, max_y_rel, pw, ph);
         CLIP.with(|clip| {
             let quant = match *clip.borrow() {
                 Some([left, top, right, bottom]) => Some([
@@ -1271,8 +1603,8 @@ pub fn sync_and_render_uploaded(
     })
 }
 
-/// Capture a thumbnail/snapshot directly from the already-uploaded GPU scene without
-/// touching CPU schematic storage. Returns `None` if not currently uploaded.
+/// Capture a thumbnail/snapshot directly from an already-cached GPU scene without
+/// touching CPU schematic storage. Returns `None` if not currently cached.
 pub fn capture_uploaded_thumbnail(
     model_id: u64,
     pack_version: u64,
@@ -1285,41 +1617,11 @@ pub fn capture_uploaded_thumbnail(
     VIEWPORT.with(|cell| {
         let mut slot = cell.borrow_mut();
         let vp = slot.as_mut()?;
-        if vp.uploaded_key != Some((model_id, pack_version)) {
+        if vp.context_lost || vp.gl.is_context_lost() {
             return None;
         }
-        let prev_w = vp.canvas.width();
-        let prev_h = vp.canvas.height();
-        vp.canvas.set_width(width);
-        vp.canvas.set_height(height);
-        vp.draw_scene(cam, min_y, max_y_rel, width, height);
-
-        let mut flipped = vec![0u8; (width * height * 4) as usize];
-        vp.gl
-            .read_pixels_with_opt_u8_array(
-                0,
-                0,
-                width as i32,
-                height as i32,
-                GL::RGBA,
-                GL::UNSIGNED_BYTE,
-                Some(&mut flipped),
-            )
-            .ok()?;
-
-        if prev_w > 0 && prev_h > 0 {
-            vp.canvas.set_width(prev_w);
-            vp.canvas.set_height(prev_h);
-        }
-
-        let row_bytes = (width * 4) as usize;
-        let mut rgba = vec![0u8; flipped.len()];
-        for y in 0..height as usize {
-            let src_y = height as usize - 1 - y;
-            rgba[y * row_bytes..(y + 1) * row_bytes]
-                .copy_from_slice(&flipped[src_y * row_bytes..(src_y + 1) * row_bytes]);
-        }
-        Some(rgba)
+        let scene_idx = vp.touch_scene((model_id, pack_version))?;
+        vp.readback_scene(scene_idx, cam, min_y, max_y_rel, width, height)
     })
 }
 
@@ -1347,14 +1649,25 @@ pub fn sync_and_render(
             *slot = WebGlViewport::create();
         }
         let vp = slot.as_mut()?;
-        let uploaded = if vp.uploaded_key != Some((model_id, pack_version)) {
-            Some(vp.upload_streaming(model_id, pack_version, schematic, pack, dims, min_y))
-        } else {
-            None
+        if vp.context_lost || vp.gl.is_context_lost() {
+            vp.context_lost = true;
+            return None;
+        }
+        let key = (model_id, pack_version);
+        let (scene_idx, uploaded) = match vp.touch_scene(key) {
+            Some(i) => (i, None),
+            None => {
+                let summary =
+                    vp.upload_streaming(model_id, pack_version, schematic, pack, dims, min_y);
+                let Some(i) = vp.touch_scene(key) else {
+                    return Some(summary);
+                };
+                (i, Some(summary))
+            }
         };
         vp.set_visible(true);
         let (pw, ph) = vp.sync_rect(x, y, w, h);
-        vp.draw_scene(cam, min_y, max_y_rel, pw, ph);
+        vp.draw_scene(scene_idx, cam, min_y, max_y_rel, pw, ph);
         CLIP.with(|clip| {
             let quant = match *clip.borrow() {
                 Some([left, top, right, bottom]) => Some([

@@ -62,6 +62,7 @@ pub enum ViewerData {
         format: String,
         byte_len: usize,
         raw_bytes: Arc<Vec<u8>>,
+        decode_note: Option<String>,
     },
 }
 
@@ -149,11 +150,23 @@ pub fn decode_artifact_file(path: &Path, format_hint: Option<&str>) -> Result<Vi
         })
         .unwrap_or_default();
 
-    decode_artifact_bytes(&bytes, &filename, &ext)
+    decode_artifact_bytes_for(&bytes, &filename, &ext, true)
 }
 
 /// Decode raw artifact bytes into `ViewerData` based on magic bytes and format/extension.
+/// Uses tighter decode limits suitable for untrusted / user-picked files.
 pub fn decode_artifact_bytes(bytes: &[u8], filename: &str, ext: &str) -> Result<ViewerData> {
+    decode_artifact_bytes_for(bytes, filename, ext, false)
+}
+
+/// Decode raw artifact bytes into `ViewerData`, selecting tighter limits for user-picked
+/// files (`from_run_output = false`) and larger streaming limits for engine run outputs.
+pub fn decode_artifact_bytes_for(
+    bytes: &[u8],
+    filename: &str,
+    ext: &str,
+    from_run_output: bool,
+) -> Result<ViewerData> {
     // 1. NGRD binary Grid2D
     if ((bytes.len() >= 12 && &bytes[0..4] == b"NGRD") || ext == "ngrd")
         && let Ok(grid) = DecodedGrid::from_bytes(bytes)
@@ -161,12 +174,34 @@ pub fn decode_artifact_bytes(bytes: &[u8], filename: &str, ext: &str) -> Result<
         return Ok(ViewerData::Grid2D(Arc::new(grid)));
     }
 
-    // 2. Minecraft Schematic formats via native `nucleation::formats`
+    // 2. Minecraft Schematic formats via native `nucleation::formats`.
+    // Dedicated schematic extensions fall back to `ViewerData::File` with a note
+    // (keeping the raw bytes viewable and downloadable); generic `.nbt`/`.snbt`
+    // fall through silently when they are plain data rather than structures.
     if matches!(
         ext,
-        "schem" | "litematic" | "mcstructure" | "nbt" | "schematic" | "snapshot" | "snbt"
+        "schem" | "litematic" | "mcstructure" | "schematic" | "snapshot"
     ) {
-        let model = SchematicModel::from_bytes_with_hint(bytes, ext)?;
+        match SchematicModel::from_bytes_for(bytes, ext, from_run_output) {
+            Ok(model) => return Ok(ViewerData::Schematic(Arc::new(model))),
+            Err(err) => {
+                #[cfg(target_arch = "wasm32")]
+                log::warn!("flow-studio: could not preview {filename} as 3D schematic: {err}");
+                return Ok(ViewerData::File {
+                    filename: filename.to_owned(),
+                    format: ext.to_owned(),
+                    byte_len: bytes.len(),
+                    raw_bytes: Arc::new(bytes.to_vec()),
+                    decode_note: Some(format!(
+                        "Could not preview as 3D schematic ({err}); file is intact for inspection and download."
+                    )),
+                });
+            }
+        }
+    }
+    if matches!(ext, "nbt" | "snbt")
+        && let Ok(model) = SchematicModel::from_bytes_for(bytes, ext, from_run_output)
+    {
         return Ok(ViewerData::Schematic(Arc::new(model)));
     }
 
@@ -201,7 +236,7 @@ pub fn decode_artifact_bytes(bytes: &[u8], filename: &str, ext: &str) -> Result<
     if let Ok(img) = DecodedImage::from_bytes(bytes, ext) {
         return Ok(ViewerData::Image(Arc::new(img)));
     }
-    if let Ok(model) = SchematicModel::from_bytes(bytes) {
+    if let Ok(model) = SchematicModel::from_bytes_for(bytes, "", from_run_output) {
         return Ok(ViewerData::Schematic(Arc::new(model)));
     }
 
@@ -214,5 +249,72 @@ pub fn decode_artifact_bytes(bytes: &[u8], filename: &str, ext: &str) -> Result<
         },
         byte_len: bytes.len(),
         raw_bytes: Arc::new(bytes.to_vec()),
+        decode_note: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_structure_nbt_and_snbt_stay_viewable_and_downloadable_without_error() {
+        let snbt = b"{id:\"minecraft:chest\",Items:[]}";
+        let viewer = decode_artifact_bytes(snbt, "loot.snbt", "snbt").unwrap();
+        match viewer {
+            ViewerData::File {
+                filename,
+                format,
+                byte_len,
+                raw_bytes,
+                decode_note,
+            } => {
+                assert_eq!(filename, "loot.snbt");
+                assert_eq!(format, "snbt");
+                assert_eq!(byte_len, snbt.len());
+                assert_eq!(raw_bytes.as_slice(), snbt);
+                assert!(decode_note.is_none(), "plain .snbt must not show an error note");
+            }
+            other => panic!("expected File viewer for plain .snbt, got {other:?}"),
+        }
+
+        let nbt = b"\x0a\x00\x00\x00";
+        let viewer = decode_artifact_bytes(nbt, "data.nbt", "nbt").unwrap();
+        match viewer {
+            ViewerData::File {
+                raw_bytes,
+                decode_note,
+                ..
+            } => {
+                assert_eq!(raw_bytes.as_slice(), nbt);
+                assert!(decode_note.is_none(), "plain .nbt must not show an error note");
+            }
+            other => panic!("expected File viewer for plain .nbt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn undecodable_schem_falls_back_to_downloadable_file_with_note() {
+        let junk = b"not a valid gzip schematic";
+        let viewer = decode_artifact_bytes_for(junk, "broken.schem", "schem", true).unwrap();
+        match viewer {
+            ViewerData::File {
+                filename,
+                format,
+                byte_len,
+                raw_bytes,
+                decode_note,
+            } => {
+                assert_eq!(filename, "broken.schem");
+                assert_eq!(format, "schem");
+                assert_eq!(byte_len, junk.len());
+                assert_eq!(raw_bytes.as_slice(), junk);
+                assert!(
+                    decode_note.as_deref().is_some_and(|s| s.contains("Could not preview")),
+                    "expected informative note on undecodable .schem, got {decode_note:?}"
+                );
+            }
+            other => panic!("expected downloadable File fallback, got {other:?}"),
+        }
+    }
 }
