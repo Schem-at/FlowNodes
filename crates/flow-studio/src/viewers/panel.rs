@@ -68,6 +68,9 @@ pub struct ViewerPanelView {
     hex_page: usize,
     // Status feedback
     note: Option<String>,
+    /// Remembers the previous schematic's title and max Y across `clear_data_preserving_view`
+    /// so releasing old WASM memory before decoding the next run still keeps the orbit camera.
+    last_schematic_key: Option<(String, i32)>,
 }
 
 impl EventEmitter<ViewerPanelEvent> for ViewerPanelView {}
@@ -109,6 +112,7 @@ impl ViewerPanelView {
             anim_frame: 0,
             hex_page: 0,
             note: None,
+            last_schematic_key: None,
         }
     }
 
@@ -210,6 +214,26 @@ impl ViewerPanelView {
         }
     }
 
+    /// Drop the currently held `ViewerData` (freeing WASM memory before decoding a new run)
+    /// while remembering the schematic's title and max Y so `set_data_with_options(..., true)`
+    /// preserves the user's orbit camera, zoom, projection, and Y-slice.
+    pub fn clear_data_preserving_view(&mut self) {
+        if let Some(ViewerData::Schematic(m)) = &self.data {
+            self.last_schematic_key = Some((self.title.clone(), m.dims[1].saturating_sub(1).max(0)));
+        }
+        self.data = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.cached_schem_img = None;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.snapshot = None;
+            self.snapshot_stale = true;
+        }
+        self.cached_grid_img = None;
+    }
+
     pub fn set_data(&mut self, title: String, data: Option<ViewerData>, cx: &mut Context<Self>) {
         self.set_data_with_options(title, data, false, cx);
     }
@@ -224,14 +248,21 @@ impl ViewerPanelView {
         preserve_view: bool,
         cx: &mut Context<Self>,
     ) {
-        let same_schematic = preserve_view
-            && self.title == title
-            && matches!(self.data, Some(ViewerData::Schematic(_)))
-            && matches!(data, Some(ViewerData::Schematic(_)));
-        let prev_max_y = match &self.data {
-            Some(ViewerData::Schematic(m)) => m.dims[1].saturating_sub(1).max(0),
-            _ => 0,
+        let prev_schematic = match &self.data {
+            Some(ViewerData::Schematic(m)) => {
+                Some((self.title.as_str(), m.dims[1].saturating_sub(1).max(0)))
+            }
+            None => self
+                .last_schematic_key
+                .as_ref()
+                .map(|(t, my)| (t.as_str(), *my)),
+            _ => None,
         };
+        let same_schematic = preserve_view
+            && matches!(data, Some(ViewerData::Schematic(_)))
+            && prev_schematic.is_some_and(|(t, _)| t == title);
+        let prev_max_y = prev_schematic.map_or(0, |(_, my)| my);
+        self.last_schematic_key = None;
 
         self.title = title;
         self.note = None;
@@ -1523,6 +1554,18 @@ impl Render for ViewerPanelView {
                                     .children(y_segs),
                             ),
                     )
+                    .children(model.preview_note().map(|msg| {
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(4.0))
+                            .bg(rgba(bg_surface()))
+                            .border_1()
+                            .border_color(rgba(border_control()))
+                            .text_xs()
+                            .text_color(rgba(text_secondary()))
+                            .child(msg)
+                    }))
                     .child(
                         // Stats + Top-N Block Palette Breakdown
                         div()

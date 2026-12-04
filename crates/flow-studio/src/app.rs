@@ -1959,6 +1959,21 @@ impl FlowStudioView {
         self.run_current_flow_with_gen(run_gen, cx);
     }
 
+    /// Drop the previous run's decoded schematics and GPU buffers before
+    /// decoding the next run's artifacts, so old and new builds never coexist
+    /// in WASM linear memory (which cannot shrink).
+    #[cfg(target_arch = "wasm32")]
+    fn release_previous_run_memory(&mut self, cx: &mut Context<Self>) {
+        self.last_run = None;
+        self.viewer_panel.update(cx, |vp, _| {
+            vp.clear_data_preserving_view();
+        });
+        self.inspect_viewer.update(cx, |vp, _| {
+            vp.clear_data_preserving_view();
+        });
+        crate::viewers::webgl_viewport::release_gpu_resources();
+    }
+
     fn apply_run_result(&mut self, result: FlowRunResult, cx: &mut Context<Self>) {
         // One run at a time, so this is the run that was started last. If edits arrived
         // meanwhile, its result is still shown and one more run follows with the newest state.
@@ -2073,9 +2088,17 @@ impl FlowStudioView {
                 }
             }
             cx.spawn(async move |this, cx| {
-                let result =
-                    crate::host::web_run_flow(&flow_snapshot, &inputs_json, &file_inputs, run_gen)
-                        .await;
+                let raw = crate::host::web_run_flow_raw(
+                    &flow_snapshot,
+                    &inputs_json,
+                    &file_inputs,
+                    run_gen,
+                )
+                .await;
+                let _ = this.update(cx, |studio, cx| {
+                    studio.release_previous_run_memory(cx);
+                });
+                let result = crate::host::web_decode_run_result(&flow_snapshot, raw, run_gen);
                 let _ = this.update(cx, |studio, cx| {
                     studio.apply_run_result(result, cx);
                 });

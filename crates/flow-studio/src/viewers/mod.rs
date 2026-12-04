@@ -165,8 +165,8 @@ pub fn decode_artifact_bytes(bytes: &[u8], filename: &str, ext: &str) -> Result<
     if matches!(
         ext,
         "schem" | "litematic" | "mcstructure" | "nbt" | "schematic" | "snapshot" | "snbt"
-    ) && let Ok(model) = SchematicModel::from_bytes(bytes)
-    {
+    ) {
+        let model = SchematicModel::from_bytes_with_hint(bytes, ext)?;
         return Ok(ViewerData::Schematic(Arc::new(model)));
     }
 

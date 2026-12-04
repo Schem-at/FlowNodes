@@ -490,32 +490,39 @@ mod web_bridge {
         out
     }
 
-    pub async fn run_flow(
+    /// Raw JS answer returned by `bridge.runFlow`, held briefly until the studio
+    /// drops the previous run's WASM/GPU memory and calls [`decode_run_result`].
+    pub enum RawWebRun {
+        Ready(JsValue),
+        EarlyFailure(FlowRunResult),
+    }
+
+    pub async fn run_flow_raw(
         flow: &FlowDocument,
         inputs_json: &str,
         file_inputs: &[FileInputPayload],
         generation: u64,
-    ) -> FlowRunResult {
+    ) -> RawWebRun {
         let Some(bridge) = get_bridge() else {
-            return FlowRunResult {
+            return RawWebRun::EarlyFailure(FlowRunResult {
                 generation,
                 success: false,
                 runner_label: "web-bridge".to_owned(),
                 error: Some("Flow bridge is not attached (running standalone).".to_owned()),
                 ..Default::default()
-            };
+            });
         };
 
         let flow_json = match flow.to_json_pretty() {
             Ok(s) => s,
             Err(e) => {
-                return FlowRunResult {
+                return RawWebRun::EarlyFailure(FlowRunResult {
                     generation,
                     success: false,
                     runner_label: "serialize".to_owned(),
                     error: Some(format!("Failed to serialize flow: {e}")),
                     ..Default::default()
-                };
+                });
             }
         };
 
@@ -537,7 +544,7 @@ mod web_bridge {
             js_files.push(&entry);
         }
 
-        let res_val = match call_async(
+        match call_async(
             &bridge,
             "runFlow",
             &[
@@ -548,16 +555,25 @@ mod web_bridge {
         )
         .await
         {
-            Ok(v) => v,
-            Err(err) => {
-                return FlowRunResult {
-                    generation,
-                    success: false,
-                    runner_label: "@flow/core (browser)".to_owned(),
-                    error: Some(err),
-                    ..Default::default()
-                };
-            }
+            Ok(v) => RawWebRun::Ready(v),
+            Err(err) => RawWebRun::EarlyFailure(FlowRunResult {
+                generation,
+                success: false,
+                runner_label: "@flow/core (browser)".to_owned(),
+                error: Some(err),
+                ..Default::default()
+            }),
+        }
+    }
+
+    pub fn decode_run_result(
+        flow: &FlowDocument,
+        raw: RawWebRun,
+        generation: u64,
+    ) -> FlowRunResult {
+        let res_val = match raw {
+            RawWebRun::Ready(v) => v,
+            RawWebRun::EarlyFailure(res) => return res,
         };
 
         let success = prop_bool(&res_val, "success").unwrap_or(false);
@@ -609,9 +625,20 @@ mod web_bridge {
                         output_viewers.insert(key, viewer);
                     }
                     Err(e) => {
-                        logs.push(format!("[viewer-warn] failed to decode {filename}: {e}"));
+                        let msg = format!("Could not display {filename}: {e}");
+                        logs.push(format!("[viewer-warn] {msg}"));
+                        output_viewers.insert(
+                            key,
+                            crate::viewers::ViewerData::Text {
+                                content: msg,
+                                format: "error".to_owned(),
+                                line_count: 1,
+                                raw_bytes: std::sync::Arc::new(Vec::new()),
+                            },
+                        );
                     }
                 }
+                drop(bytes);
             }
         }
 
@@ -723,7 +750,8 @@ mod web_bridge {
 
 #[cfg(target_arch = "wasm32")]
 pub use web_bridge::{
-    download_file, get_initial_context as web_get_initial_context, has_bridge,
+    decode_run_result as web_decode_run_result, download_file,
+    get_initial_context as web_get_initial_context, has_bridge,
     load_sample as web_load_sample, navigate, notify_flow_meta_changed, open_docs,
-    pick_file as web_pick_file, run_flow as web_run_flow, save_flow as web_save_flow,
+    pick_file as web_pick_file, run_flow_raw as web_run_flow_raw, save_flow as web_save_flow,
 };

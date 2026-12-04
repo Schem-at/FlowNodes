@@ -1,17 +1,17 @@
 use anyhow::{Result, anyhow};
 use gpui::RenderImage;
 use nucleation::UniversalSchematic;
+use nucleation::formats::limits::DecodeLimits;
 use nucleation::formats::manager::get_manager;
-use nucleation::meshing::{MeshConfig, ResourcePackSource};
+#[cfg(not(target_arch = "wasm32"))]
+use nucleation::meshing::MeshConfig;
+use nucleation::meshing::ResourcePackSource;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 #[cfg(not(target_arch = "wasm32"))]
 use nucleation::rendering::{CameraConfig, GpuRenderer, GridConfig, Projection};
-
-#[cfg(target_arch = "wasm32")]
-use nucleation::meshing::MeshOutput;
 
 use crate::catalog::{BlockCatalog, canonical_block_id, catalog};
 #[cfg(not(target_arch = "wasm32"))]
@@ -412,27 +412,22 @@ fn build_gpu_renderer(
     Some(renderer)
 }
 
-#[cfg(target_arch = "wasm32")]
-fn mesh_schematic_wasm(schematic: &UniversalSchematic) -> (u64, Vec<MeshOutput>) {
-    let (ver, pack) = current_resource_pack();
-    let cfg = MeshConfig::default();
-    // 128-wide chunks halve single-threaded WASM meshing time and reduce WebGL2 draw calls
-    // and GPU texture atlases by 4x on large terrains (~334x334+) compared to 64-wide chunks.
-    let meshes: Vec<MeshOutput> = schematic
-        .mesh_chunks(&pack, &cfg, 128)
-        .filter_map(|res| res.ok())
-        .collect();
-    (ver, meshes)
-}
-
 /// Decoded Minecraft schematic powered by `nucleation::meshing` + vanilla `/pack.zip` textures:
 /// - Native: renders via Nucleation's hardware Metal/WGPU `GpuRenderer`.
-/// - WASM: meshes via `nucleation::meshing` and renders via hardware WebGL2 directly inside
-///   GPUI's viewport rect (zero CPU readback during orbit/pan/zoom/Y-slice).
+/// - WASM: streams compact 20-byte vertices directly into WebGL2 (zero retained CPU mesh)
+///   with automatic LOD degradation if a huge build exceeds the GPU vertex budget.
 pub struct SchematicModel {
     #[allow(dead_code)]
     pub id: u64,
+    #[cfg(not(target_arch = "wasm32"))]
     pub schematic: UniversalSchematic,
+    /// On WASM, if created from encoded bytes (e.g. `.schem`), we drop the decoded
+    /// `UniversalSchematic` right after streaming to WebGL2 and retain only the compact
+    /// compressed bytes for instant Save `.schem` and rare late `/pack.zip` re-streaming.
+    #[cfg(target_arch = "wasm32")]
+    schematic: Option<UniversalSchematic>,
+    #[cfg(target_arch = "wasm32")]
+    raw_bytes: Option<(Arc<[u8]>, String)>,
     pub dims: [i32; 3],
     pub min_y: i32,
     #[allow(dead_code)]
@@ -445,28 +440,59 @@ pub struct SchematicModel {
     #[cfg(not(target_arch = "wasm32"))]
     gpu_sliced: Mutex<Option<(i32, GpuRenderer)>>,
     #[cfg(target_arch = "wasm32")]
-    wasm_meshes: Mutex<(u64, Vec<MeshOutput>)>,
+    preview_note: Mutex<Option<String>>,
     pub thumbnail: Option<Arc<RenderImage>>,
 }
 
-impl SchematicModel {
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+fn decode_schematic_bytes(bytes: &[u8], ext: &str) -> Result<UniversalSchematic> {
+    let mut limits = DecodeLimits::default();
+    // Allow large procedural builds up to 2B bounding-box volume (streaming
+    // chunked storage only allocates surface chunks, not interior volume).
+    limits.max_volume = 2_000_000_000;
+    limits.max_decompressed_bytes = 2_000_000_000;
+    limits.max_nbt_collection_items = 2_000_000_000;
+
+    if ext.eq_ignore_ascii_case("schem") {
+        nucleation::formats::schematic::from_schematic_bounded(bytes, &limits)
+            .map_err(|e| anyhow!("Failed to decode .schem: {e}"))
+    } else {
         let mgr = get_manager();
         let guard = mgr
             .lock()
             .map_err(|_| anyhow!("FormatManager mutex poisoned"))?;
-        let schematic = guard
-            .read(bytes)
-            .map_err(|e| anyhow!("Failed to decode schematic: {e}"))?;
-        drop(guard);
-        Ok(Self::from_schematic(schematic))
+        guard
+            .read_bounded(bytes, &limits)
+            .map_err(|e| anyhow!("Failed to decode schematic: {e}"))
+    }
+}
+
+impl SchematicModel {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::from_bytes_with_hint(bytes, "")
+    }
+
+    pub fn from_bytes_with_hint(bytes: &[u8], ext: &str) -> Result<Self> {
+        let schematic = decode_schematic_bytes(bytes, ext)?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut model = Self::from_schematic(schematic);
+            // Drop the decoded UniversalSchematic now that GPU buffers + thumbnail are uploaded,
+            // retaining only the compact compressed bytes (~0.3–2 MiB) for export / late pack reload.
+            model.schematic = None;
+            model.raw_bytes = Some((Arc::from(bytes), ext.to_owned()));
+            Ok(model)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Ok(Self::from_schematic(schematic))
+        }
     }
 
     pub fn from_schematic(schematic: UniversalSchematic) -> Self {
         let id = MODEL_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
         let cat = catalog();
-        // Count by integer palette index per region (L1-cache array increment, zero hashing/allocs
-        // in the inner loop) instead of hashing block name strings millions of times.
+        // Count per palette index using chunk-aware `Region::palette_counts()`
+        // so uniform 16³ chunks are counted in O(1) instead of visiting millions of cells.
         let mut counts: HashMap<String, usize> = HashMap::new();
         let mut min_x = i32::MAX;
         let mut min_y = i32::MAX;
@@ -476,31 +502,24 @@ impl SchematicModel {
         let mut max_z = i32::MIN;
         let mut voxel_count = 0usize;
 
-        for (region_name, region) in schematic.get_all_regions() {
-            let palette = schematic
-                .get_palette_from_region(&region_name)
-                .unwrap_or_default();
-            let is_air_pal: Vec<bool> = palette
-                .iter()
-                .map(|st| BlockCatalog::is_air(st.name.as_str()))
-                .collect();
-            let mut idx_counts = vec![0usize; palette.len()];
-            for ((x, y, z), idx) in region.content_cells() {
-                let i = idx as usize;
-                if i < is_air_pal.len() && !is_air_pal[i] {
-                    min_x = min_x.min(x);
-                    min_y = min_y.min(y);
-                    min_z = min_z.min(z);
-                    max_x = max_x.max(x);
-                    max_y = max_y.max(y);
-                    max_z = max_z.max(z);
-                    idx_counts[i] += 1;
-                    voxel_count += 1;
-                }
+        for (_, region) in schematic.get_all_regions() {
+            let palette = region.palette_slice();
+            let (idx_counts, tight_bbox) = region.palette_counts();
+            if let Some(tb) = tight_bbox {
+                min_x = min_x.min(tb.min.0);
+                min_y = min_y.min(tb.min.1);
+                min_z = min_z.min(tb.min.2);
+                max_x = max_x.max(tb.max.0);
+                max_y = max_y.max(tb.max.1);
+                max_z = max_z.max(tb.max.2);
             }
             for (i, count) in idx_counts.into_iter().enumerate() {
-                if count > 0 {
-                    let cid = canonical_block_id(palette[i].name.as_str());
+                if count > 0
+                    && let Some(st) = palette.get(i)
+                    && !BlockCatalog::is_air(st.name.as_str())
+                {
+                    voxel_count += count;
+                    let cid = canonical_block_id(st.name.as_str());
                     *counts.entry(cid).or_insert(0) += count;
                 }
             }
@@ -582,12 +601,24 @@ impl SchematicModel {
 
         #[cfg(target_arch = "wasm32")]
         {
-            let (pack_ver, meshes) = mesh_schematic_wasm(&schematic);
-            let thumbnail = if !meshes.is_empty() {
+            let (pack_ver, pack) = current_resource_pack();
+            let summary = crate::viewers::webgl_viewport::upload_schematic_streaming(
+                id,
+                pack_ver,
+                &schematic,
+                &pack,
+                dims,
+                origin_y,
+            );
+            let preview_note = summary.as_ref().and_then(|s| s.note.clone());
+            let has_chunks = summary.as_ref().is_some_and(|s| s.chunk_count > 0);
+            let thumbnail = if has_chunks {
                 crate::viewers::webgl_viewport::render_thumbnail_rgba(
                     id,
                     pack_ver,
-                    &meshes,
+                    &schematic,
+                    &pack,
+                    dims,
                     &init_cam,
                     origin_y,
                     max_y_rel,
@@ -601,16 +632,28 @@ impl SchematicModel {
 
             Self {
                 id,
-                schematic,
+                schematic: Some(schematic),
+                raw_bytes: None,
                 dims,
                 min_y: origin_y,
                 center,
                 voxel_count,
                 unique_blocks,
                 palette_top,
-                wasm_meshes: Mutex::new((pack_ver, meshes)),
+                preview_note: Mutex::new(preview_note),
                 thumbnail,
             }
+        }
+    }
+
+    pub fn preview_note(&self) -> Option<String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.preview_note.lock().ok().and_then(|g| g.clone())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            None
         }
     }
 
@@ -623,13 +666,42 @@ impl SchematicModel {
     }
 
     pub fn export_schem_bytes(&self) -> Result<Vec<u8>> {
-        let mgr = get_manager();
-        let guard = mgr
-            .lock()
-            .map_err(|_| anyhow!("FormatManager mutex poisoned"))?;
-        guard
-            .write_with_settings("schematic", &self.schematic, None, None)
-            .map_err(|e| anyhow!("Failed to export .schem: {e}"))
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some((bytes, ext)) = &self.raw_bytes {
+                if ext.eq_ignore_ascii_case("schem") {
+                    return Ok(bytes.to_vec());
+                }
+                let schematic = decode_schematic_bytes(bytes, ext)?;
+                let mgr = get_manager();
+                let guard = mgr
+                    .lock()
+                    .map_err(|_| anyhow!("FormatManager mutex poisoned"))?;
+                return guard
+                    .write_with_settings("schematic", &schematic, None, None)
+                    .map_err(|e| anyhow!("Failed to export .schem: {e}"));
+            }
+            let Some(schematic) = self.schematic.as_ref() else {
+                return Err(anyhow!("Schematic data unavailable for export"));
+            };
+            let mgr = get_manager();
+            let guard = mgr
+                .lock()
+                .map_err(|_| anyhow!("FormatManager mutex poisoned"))?;
+            guard
+                .write_with_settings("schematic", schematic, None, None)
+                .map_err(|e| anyhow!("Failed to export .schem: {e}"))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mgr = get_manager();
+            let guard = mgr
+                .lock()
+                .map_err(|_| anyhow!("FormatManager mutex poisoned"))?;
+            guard
+                .write_with_settings("schematic", &self.schematic, None, None)
+                .map_err(|e| anyhow!("Failed to export .schem: {e}"))
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -694,41 +766,79 @@ impl SchematicModel {
         width: u32,
         height: u32,
     ) -> Option<Arc<RenderImage>> {
-        let latest_ver = PACK_VERSION.load(Ordering::Relaxed);
-        let mut guard = self.wasm_meshes.lock().ok()?;
-        if guard.0 != latest_ver {
-            *guard = mesh_schematic_wasm(&self.schematic);
-        }
-        let (pack_ver, ref meshes) = *guard;
+        let (pack_ver, pack) = current_resource_pack();
         let max_y_rel = self.dims[1].saturating_sub(1).max(0);
+        if let Some(rgba) = crate::viewers::webgl_viewport::capture_uploaded_thumbnail(
+            self.id, pack_ver, cam, self.min_y, max_y_rel, width, height,
+        ) {
+            return rgba_to_render_image(width, height, rgba);
+        }
+        let decoded_tmp;
+        let schematic = if let Some(s) = self.schematic.as_ref() {
+            s
+        } else if let Some((bytes, ext)) = &self.raw_bytes {
+            decoded_tmp = decode_schematic_bytes(bytes, ext).ok()?;
+            &decoded_tmp
+        } else {
+            return None;
+        };
         let rgba = crate::viewers::webgl_viewport::render_thumbnail_rgba(
-            self.id, pack_ver, meshes, cam, self.min_y, max_y_rel, width, height,
+            self.id,
+            pack_ver,
+            schematic,
+            &pack,
+            self.dims,
+            cam,
+            self.min_y,
+            max_y_rel,
+            width,
+            height,
         )?;
         rgba_to_render_image(width, height, rgba)
     }
 
     /// Sync and render this schematic directly on the hardware WebGL2 canvas overlaid onto
-    /// GPUI's viewport bounds. Automatically re-meshes if `/pack.zip` finished loading!
+    /// GPUI's viewport bounds. Automatically re-streams if `/pack.zip` finished loading!
     #[cfg(target_arch = "wasm32")]
     pub fn render_webgl_viewport(&self, cam: &CameraState, rect: (f32, f32, f32, f32)) {
-        let latest_ver = PACK_VERSION.load(Ordering::Relaxed);
-        let Ok(mut guard) = self.wasm_meshes.lock() else {
-            return;
-        };
-        if guard.0 != latest_ver {
-            *guard = mesh_schematic_wasm(&self.schematic);
-        }
-        let (pack_ver, ref meshes) = *guard;
+        let (pack_ver, pack) = current_resource_pack();
         let max_y_rel = self.dims[1].saturating_sub(1).max(0);
-        crate::viewers::webgl_viewport::sync_and_render(
+        if crate::viewers::webgl_viewport::sync_and_render_uploaded(
             self.id,
             pack_ver,
-            meshes,
             cam,
             self.min_y,
             max_y_rel,
             rect,
-        );
+        ) {
+            return;
+        }
+        let decoded_tmp;
+        let schematic = if let Some(s) = self.schematic.as_ref() {
+            s
+        } else if let Some((bytes, ext)) = &self.raw_bytes {
+            let Ok(s) = decode_schematic_bytes(bytes, ext) else {
+                return;
+            };
+            decoded_tmp = s;
+            &decoded_tmp
+        } else {
+            return;
+        };
+        if let Some(summary) = crate::viewers::webgl_viewport::sync_and_render(
+            self.id,
+            pack_ver,
+            schematic,
+            &pack,
+            self.dims,
+            cam,
+            self.min_y,
+            max_y_rel,
+            rect,
+        ) && let Ok(mut guard) = self.preview_note.lock()
+        {
+            *guard = summary.note;
+        }
     }
 }
 
