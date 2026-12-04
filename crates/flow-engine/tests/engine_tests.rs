@@ -751,3 +751,60 @@ f 1 2 3 4\nf 5 8 7 6\nf 1 5 6 2\nf 2 6 7 3\nf 3 7 8 4\nf 5 1 4 8\n";
         failures.join("\n")
     );
 }
+
+/// The sphere-and-box smooth union at radius 121: its bounding box is past Nucleation's default
+/// sampling limit, and it fills 12.8 million blocks.
+fn large_sdf_union() -> FlowDocument {
+    FlowDocument::from_json_str(
+        r#"{
+          "format": 3,
+          "nodes": [
+            { "id": "a", "type": "code", "data": { "code": "const r = 121; const f = Field.sphere(r).smoothUnion(Field.box(r * 0.8, r * 0.8, r * 0.8, 1).translate(r, 0, 0), 4); const s = f.voxelize(Material.solid('minecraft:stone'), { name: 'big' }); return { blocks: s.blockCount() };" } }
+          ],
+          "edges": []
+        }"#,
+    )
+    .unwrap()
+}
+
+#[test]
+fn sdf_sampling_limit_defaults_to_nucleations_and_can_be_raised() {
+    let mut engine = FlowEngine::with_options(EngineOptions {
+        use_cache: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let err = engine.run(&large_sdf_union(), &Map::new()).unwrap_err();
+    assert!(
+        err.to_string().contains("SDF sampling volume 22403150 exceeds limit 16777216"),
+        "default limit: {err}"
+    );
+
+    let mut engine = FlowEngine::with_options(EngineOptions {
+        max_sdf_sample_volume: 128_000_000,
+        max_blocks_per_build: 20_000_000,
+        use_cache: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let run = engine.run(&large_sdf_union(), &Map::new()).expect("raised limit runs it");
+    let blocks = format!("{:?}", run.outputs);
+    assert!(blocks.contains("12765180"), "12.8 million blocks: {blocks}");
+}
+
+#[test]
+fn block_cap_still_stops_a_large_sdf_build_under_a_raised_sampling_limit() {
+    let mut engine = FlowEngine::with_options(EngineOptions {
+        max_sdf_sample_volume: 128_000_000,
+        max_blocks_per_build: 1_000_000,
+        use_cache: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let err = engine.run(&large_sdf_union(), &Map::new()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::MemoryLimit, "block cap: {err}");
+    assert!(
+        err.to_string().contains("exceeds max_blocks_per_build (1000000)"),
+        "block cap: {err}"
+    );
+}

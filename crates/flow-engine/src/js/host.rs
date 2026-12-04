@@ -19,7 +19,7 @@ use nucleation::geo::{extrude_footprints, parse_footprints_json};
 use nucleation::grid::{BiomeRule, Grid2D, GridColormap};
 use nucleation::nbt::NbtMap;
 use nucleation::sdf::{
-    auto_bounds, face_mask, Aabb, Channel, Condition, DistanceKind, ExprProgram, Field, Material,
+    auto_bounds_with_limits, face_mask, Aabb, Channel, Condition, DistanceKind, ExprProgram, Field, Material,
     MaterialLayer, SampleBounds, VoxelPipeline,
 };
 use nucleation::voxelize::{MeshModel, VoxelizeOptions};
@@ -1658,10 +1658,11 @@ fn install_field_material_bindings<'js>(
                     arr[4].as_f64().unwrap_or(0.0) as i32,
                     arr[5].as_f64().unwrap_or(0.0) as i32,
                 ];
-                run_guard
-                    .check_box_volume((min[0], min[1], min[2]), (max[0], max[1], max[2]))
-                    .map_err(|e| js_err(&ctx, e))?;
-                Some(SampleBounds::new(min, max).map_err(|e| js_err(&ctx, e))?)
+                run_guard.check_sdf_volume(min, max).map_err(|e| js_err(&ctx, e))?;
+                Some(
+                    SampleBounds::new_with_limits(min, max, run_guard.sdf_limits())
+                        .map_err(|e| js_err(&ctx, e))?,
+                )
             } else {
                 None
             }
@@ -1670,15 +1671,15 @@ fn install_field_material_bindings<'js>(
         };
         let field = st.borrow().get_field(&fid).map_err(|e| js_err(&ctx, e))?;
         if bounds.is_none()
-            && let Ok(ab) = auto_bounds(&field)
+            && let Ok(ab) = auto_bounds_with_limits(&field, run_guard.sdf_limits())
         {
-            run_guard
-                .check_box_volume((ab.min[0], ab.min[1], ab.min[2]), (ab.max[0], ab.max[1], ab.max[2]))
-                .map_err(|e| js_err(&ctx, e))?;
+            run_guard.check_sdf_volume(ab.min, ab.max).map_err(|e| js_err(&ctx, e))?;
         }
         let mat = st.borrow().get_material(&mid).map_err(|e| js_err(&ctx, e))?;
         let pipe = VoxelPipeline::new(field.as_ref().clone(), mat.as_ref().clone());
-        let schem = pipe.to_schematic(bounds, name).map_err(|e| js_err(&ctx, e))?;
+        let schem = pipe
+            .to_schematic_with_limits(bounds, name, run_guard.sdf_limits())
+            .map_err(|e| js_err(&ctx, e))?;
         run_guard
             .check_blocks(schem.total_blocks().max(0) as usize)
             .map_err(|e| js_err(&ctx, e))?;

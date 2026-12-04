@@ -32,6 +32,10 @@ pub struct EngineOptions {
     pub max_stack_bytes: usize,
     /// Maximum blocks permitted in a single `UniversalSchematic` build (default: 2,000,000).
     pub max_blocks_per_build: usize,
+    /// Maximum sampling volume (the bounding box, in blocks) of one SDF voxelisation
+    /// (default: 16,777,216, Nucleation's own default). Raising it also lets a voxelisation's
+    /// bounding box exceed `max_blocks_per_build`; the blocks it produces are still counted.
+    pub max_sdf_sample_volume: u64,
     /// Maximum cells permitted in a single `Grid2D` (`width * height`, default: 4096 * 4096).
     pub max_grid_cells: usize,
     /// Maximum size of any single exported artifact in bytes (default: 16 MiB).
@@ -65,6 +69,7 @@ impl Default for EngineOptions {
             max_memory_bytes: limits.max_memory_bytes,
             max_stack_bytes: limits.max_stack_bytes,
             max_blocks_per_build: 2_000_000,
+            max_sdf_sample_volume: nucleation::sdf::MAX_SDF_SAMPLE_VOLUME,
             max_grid_cells: 4096 * 4096,
             max_artifact_bytes: 16 * 1024 * 1024,
             max_total_host_bytes: 128 * 1024 * 1024,
@@ -261,7 +266,8 @@ impl FlowEngine {
             self.options.max_total_host_bytes,
             self.options.max_asset_bytes,
             self.options.max_node_executions,
-        ))
+        )
+        .with_sdf_sample_volume(self.options.max_sdf_sample_volume))
     }
 
     /// Execute a Format 3 `FlowDocument` with JSON inputs.

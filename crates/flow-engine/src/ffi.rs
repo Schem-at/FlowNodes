@@ -25,6 +25,8 @@ struct FfiOptions {
     #[serde(default)]
     max_blocks_per_build: Option<usize>,
     #[serde(default)]
+    max_sdf_sample_volume: Option<u64>,
+    #[serde(default)]
     max_grid_cells: Option<usize>,
     #[serde(default)]
     max_artifact_bytes: Option<usize>,
@@ -64,6 +66,9 @@ impl FfiOptions {
         }
         if let Some(v) = self.max_blocks_per_build {
             opts.max_blocks_per_build = v;
+        }
+        if let Some(v) = self.max_sdf_sample_volume {
+            opts.max_sdf_sample_volume = v;
         }
         if let Some(v) = self.max_grid_cells {
             opts.max_grid_cells = v;

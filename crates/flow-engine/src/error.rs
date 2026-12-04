@@ -171,6 +171,7 @@ pub struct RunGuard {
     deadline: Option<Instant>,
     cancel: Option<Arc<AtomicBool>>,
     pub max_blocks_per_build: usize,
+    pub max_sdf_sample_volume: u64,
     pub max_grid_cells: usize,
     pub max_artifact_bytes: usize,
     pub max_total_host_bytes: usize,
@@ -202,6 +203,7 @@ impl RunGuard {
             deadline,
             cancel,
             max_blocks_per_build,
+            max_sdf_sample_volume: nucleation::sdf::MAX_SDF_SAMPLE_VOLUME,
             max_grid_cells,
             max_artifact_bytes,
             max_total_host_bytes,
@@ -318,6 +320,32 @@ impl RunGuard {
             ))));
         }
         Ok(())
+    }
+
+    /// Sets the SDF sampling limit (see `EngineOptions::max_sdf_sample_volume`).
+    pub fn with_sdf_sample_volume(mut self, max_sdf_sample_volume: u64) -> Self {
+        self.max_sdf_sample_volume = max_sdf_sample_volume;
+        self
+    }
+
+    /// The limits to hand to every Nucleation SDF call that takes them.
+    pub fn sdf_limits(&self) -> nucleation::sdf::SdfLimits {
+        nucleation::sdf::SdfLimits::new(self.max_sdf_sample_volume)
+    }
+
+    /// Checks the bounding box an SDF voxelisation will sample.
+    ///
+    /// At the default sampling limit this is `check_box_volume`, as it always was: the box may
+    /// not exceed `max_blocks_per_build`, and is charged to the host memory budget. A host that
+    /// raises the sampling limit gets large, mostly empty or mostly uniform boxes: Nucleation
+    /// checks the box against the limit itself and its memory follows the surface, not the box,
+    /// so only the blocks that come out are counted, by `check_blocks`.
+    pub fn check_sdf_volume(&self, min: [i32; 3], max: [i32; 3]) -> Result<(), FlowError> {
+        if self.max_sdf_sample_volume <= nucleation::sdf::MAX_SDF_SAMPLE_VOLUME {
+            self.check_box_volume((min[0], min[1], min[2]), (max[0], max[1], max[2]))?;
+            return Ok(());
+        }
+        self.check()
     }
 
     /// Enforce `max_blocks_per_build` before or after creating/mutating a `UniversalSchematic`.

@@ -16,7 +16,7 @@ use indexmap::IndexMap;
 use nucleation::blockpedia::ExtendedColorData;
 use nucleation::building::{GradientStop, InterpolationSpace};
 use nucleation::grid::{BiomeRule, Grid2D, GridColormap};
-use nucleation::sdf::{auto_bounds, Channel, Field, Material, VoxelPipeline};
+use nucleation::sdf::{auto_bounds_with_limits, Channel, Field, Material, VoxelPipeline};
 use nucleation::{BlockState, UniversalSchematic};
 use std::sync::Arc;
 
@@ -271,11 +271,8 @@ fn exec_field_voxelize(
         .get("field")
         .and_then(FlowValue::as_field)
         .ok_or_else(|| FlowError::script("field-voxelize requires a Field input"))?;
-    if let Ok(bounds) = auto_bounds(field) {
-        guard.check_box_volume(
-            (bounds.min[0], bounds.min[1], bounds.min[2]),
-            (bounds.max[0], bounds.max[1], bounds.max[2]),
-        )?;
+    if let Ok(bounds) = auto_bounds_with_limits(field, guard.sdf_limits()) {
+        guard.check_sdf_volume(bounds.min, bounds.max)?;
     }
     let mat = if let Some(m) = inputs.get("material").and_then(FlowValue::as_material) {
         m.as_ref().clone()
@@ -284,7 +281,9 @@ fn exec_field_voxelize(
         Material::solid(block)
     };
     let pipe = VoxelPipeline::new(field.as_ref().clone(), mat);
-    let schem = pipe.to_schematic(None, "Shape").map_err(FlowError::script)?;
+    let schem = pipe
+        .to_schematic_with_limits(None, "Shape", guard.sdf_limits())
+        .map_err(FlowError::script)?;
     let blocks = schem.total_blocks().max(0) as usize;
     guard.check_blocks(blocks)?;
     let mut out = IndexMap::with_capacity(2);
