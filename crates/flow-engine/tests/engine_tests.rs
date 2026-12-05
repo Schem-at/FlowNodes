@@ -1091,3 +1091,51 @@ fn export_mcstructure_encodes_bedrock_structure_bytes() {
     assert_eq!(decoded.total_blocks(), 36);
     assert_eq!(decoded.get_tight_dimensions(), (3, 4, 3));
 }
+
+#[test]
+fn field_smooth_union_zero_performs_hard_union_and_rejects_negative() {
+    let doc = FlowDocument::from_json_str(
+        &json!({
+            "format": 3,
+            "nodes": [
+                {
+                    "id": "a",
+                    "type": "code",
+                    "data": {
+                        "code": "const s = Field.sphere(5); const b = Field.box(4, 4, 4, 0).translate(5, 0, 0); const mat = Material.solid('minecraft:stone'); return { hard: s.union(b).voxelize(mat).blockCount(), zero: s.smoothUnion(b, 0).voxelize(mat).blockCount(), smooth: s.smoothUnion(b, 3).voxelize(mat).blockCount() };"
+                    }
+                }
+            ],
+            "edges": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut engine = FlowEngine::new().unwrap();
+    let res = engine.run(&doc, &Map::new()).unwrap();
+    let hard = res.outputs["hard"].as_f64().unwrap();
+    let zero = res.outputs["zero"].as_f64().unwrap();
+    let smooth = res.outputs["smooth"].as_f64().unwrap();
+    assert_eq!(zero, hard, "smoothUnion(b, 0) must match hard union(b)");
+    assert!(smooth > hard, "smoothUnion(b, 3) should blend extra fillet voxels");
+
+    let bad = FlowDocument::from_json_str(
+        &json!({
+            "format": 3,
+            "nodes": [
+                {
+                    "id": "a",
+                    "type": "code",
+                    "data": { "code": "return Field.sphere(4).smoothUnion(Field.sphere(4), -1);" }
+                }
+            ],
+            "edges": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err = engine.run(&bad, &Map::new()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ScriptError);
+    assert!(err.to_string().contains("blend k must be finite and >= 0"), "{err}");
+}
