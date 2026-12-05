@@ -204,7 +204,7 @@ impl RunGuard {
             cancel,
             max_blocks_per_build,
             max_sdf_sample_volume: nucleation::sdf::MAX_SDF_SAMPLE_VOLUME,
-            max_grid_cells,
+            max_grid_cells: max_grid_cells.min(nucleation::grid::MAX_GRID_CELLS),
             max_artifact_bytes,
             max_total_host_bytes,
             max_asset_bytes,

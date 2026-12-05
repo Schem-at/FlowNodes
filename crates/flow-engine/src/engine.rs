@@ -36,7 +36,8 @@ pub struct EngineOptions {
     /// (default: 16,777,216, Nucleation's own default). Raising it also lets a voxelisation's
     /// bounding box exceed `max_blocks_per_build`; the blocks it produces are still counted.
     pub max_sdf_sample_volume: u64,
-    /// Maximum cells permitted in a single `Grid2D` (`width * height`, default: 4096 * 4096).
+    /// Maximum cells permitted in a single `Grid2D` (`width * height`, default: `2048 * 2048`,
+    /// matching `nucleation::grid::MAX_GRID_CELLS`; higher values are clamped to Nucleation's cap).
     pub max_grid_cells: usize,
     /// Maximum size of any single exported artifact in bytes (default: 16 MiB).
     pub max_artifact_bytes: usize,
@@ -70,7 +71,7 @@ impl Default for EngineOptions {
             max_stack_bytes: limits.max_stack_bytes,
             max_blocks_per_build: 2_000_000,
             max_sdf_sample_volume: nucleation::sdf::MAX_SDF_SAMPLE_VOLUME,
-            max_grid_cells: 4096 * 4096,
+            max_grid_cells: nucleation::grid::MAX_GRID_CELLS,
             max_artifact_bytes: 16 * 1024 * 1024,
             max_total_host_bytes: 128 * 1024 * 1024,
             max_asset_bytes: 16 * 1024 * 1024,

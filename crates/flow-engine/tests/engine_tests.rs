@@ -1139,3 +1139,47 @@ fn field_smooth_union_zero_performs_hard_union_and_rejects_negative() {
     assert_eq!(err.code, ErrorCode::ScriptError);
     assert!(err.to_string().contains("blend k must be finite and >= 0"), "{err}");
 }
+
+#[test]
+fn max_grid_cells_defaults_to_and_caps_at_nucleation_limit() {
+    assert_eq!(
+        EngineOptions::default().max_grid_cells,
+        nucleation::grid::MAX_GRID_CELLS
+    );
+
+    let oversize_grid = FlowDocument::from_json_str(
+        &json!({
+            "format": 3,
+            "nodes": [
+                {
+                    "id": "g",
+                    "type": "code",
+                    "data": { "code": "return { g: Grid.create(2049, 2049, 0) };" }
+                }
+            ],
+            "edges": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Default options reject 2049x2049 cleanly with MemoryLimit
+    let mut default_engine = FlowEngine::new().unwrap();
+    let err1 = default_engine.run(&oversize_grid, &Map::new()).unwrap_err();
+    assert_eq!(err1.code, ErrorCode::MemoryLimit, "{err1}");
+    assert!(
+        err1.to_string()
+            .contains(&format!("max_grid_cells ({})", nucleation::grid::MAX_GRID_CELLS)),
+        "{err1}"
+    );
+
+    // Explicitly raising max_grid_cells above Nucleation's hard cap still returns MemoryLimit
+    let mut raised_engine = FlowEngine::with_options(EngineOptions {
+        max_grid_cells: 4096 * 4096,
+        use_cache: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let err2 = raised_engine.run(&oversize_grid, &Map::new()).unwrap_err();
+    assert_eq!(err2.code, ErrorCode::MemoryLimit, "{err2}");
+}
