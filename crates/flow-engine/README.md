@@ -26,7 +26,7 @@ Portable, fast, sandboxed Rust execution engine for **Format 3 Flow** graphs —
 | `max_memory_bytes` | `256 MiB` (QuickJS JS heap) | `memory_limit` |
 | `max_stack_bytes` | `8 MiB` (QuickJS stack) | `script_error` / `memory_limit` |
 | `max_blocks_per_build` | `2_000_000` blocks | `memory_limit` |
-| `max_grid_cells` | `16_777_216` (`4096 × 4096`) | `memory_limit` |
+| `max_grid_cells` | `4_194_304` (`2048 × 2048`) | `memory_limit` |
 | `max_artifact_bytes` | `16 MiB` per output / artifact | `output_too_large` |
 | `max_total_host_bytes` | `128 MiB` cumulative Rust host allocations | `memory_limit` |
 | `max_asset_bytes` | `16 MiB` per embedded asset (`read_bounded`) | `asset_error` |

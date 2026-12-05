@@ -5,7 +5,7 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, BindingPattern, CallExpression, Declaration, Expression, FunctionBody,
     ObjectPropertyKind, PropertyKey, Statement, TSInterfaceDeclaration, TSType, TSTypeAliasDeclaration,
-    TSTypeLiteral, TSTypeName, TSSignature,
+    TSTypeLiteral, TSTypeName, TSSignature, UnaryOperator,
 };
 use oxc_parser::Parser;
 use oxc_span::SourceType;
@@ -385,6 +385,25 @@ pub enum FlowType {
 }
 
 impl FlowType {
+    /// Explicit default configured on this type, without synthesizing a fallback zero/false/stone.
+    pub fn explicit_default_json_value(&self) -> Option<Value> {
+        match self {
+            FlowType::Number { default, .. } => default.map(|n| serde_json::json!(n)),
+            FlowType::String { default, .. } => default.clone().map(Value::String),
+            FlowType::Boolean { default } => default.map(Value::Bool),
+            FlowType::Enum { default, .. } => default.clone(),
+            FlowType::Set { default, .. } => default.clone().map(|v| serde_json::json!(v)),
+            FlowType::Block { default, .. } => default.clone().map(Value::String),
+            FlowType::Palette { default, .. } => default.clone(),
+            FlowType::File { default, .. } => default.clone(),
+            FlowType::Username { default } => default.clone().map(Value::String),
+            FlowType::Vec3 { default } => default.map(|v| serde_json::json!([v[0], v[1], v[2]])),
+            FlowType::List { default, .. } => default.clone().map(Value::Array),
+            FlowType::Object { default, .. } => default.clone(),
+            _ => None,
+        }
+    }
+
     /// Default fallback value for an unconnected input port of this type.
     pub fn default_json_value(&self) -> Value {
         match self {
@@ -755,6 +774,11 @@ fn scan_input_calls(stmts: &[Statement<'_>], out: &mut IndexMap<String, FlowType
                 }
             }
             Statement::ExpressionStatement(e) => scan_expr_for_input(&e.expression, out),
+            Statement::ReturnStatement(r) => {
+                if let Some(arg) = &r.argument {
+                    scan_expr_for_input(arg, out);
+                }
+            }
             Statement::BlockStatement(b) => scan_input_calls(&b.body, out),
             Statement::IfStatement(i) => {
                 scan_expr_for_input(&i.test, out);
@@ -792,6 +816,19 @@ fn scan_expr_for_input(expr: &Expression<'_>, out: &mut IndexMap<String, FlowTyp
     } else if let Expression::BinaryExpression(b) = expr {
         scan_expr_for_input(&b.left, out);
         scan_expr_for_input(&b.right, out);
+    } else if let Expression::LogicalExpression(l) = expr {
+        scan_expr_for_input(&l.left, out);
+        scan_expr_for_input(&l.right, out);
+    } else if let Expression::ConditionalExpression(c) = expr {
+        scan_expr_for_input(&c.test, out);
+        scan_expr_for_input(&c.consequent, out);
+        scan_expr_for_input(&c.alternate, out);
+    } else if let Expression::ArrayExpression(a) = expr {
+        for elem in &a.elements {
+            if let Some(e) = elem.as_expression() {
+                scan_expr_for_input(e, out);
+            }
+        }
     } else if let Expression::ObjectExpression(o) = expr {
         for prop in &o.properties {
             if let ObjectPropertyKind::ObjectProperty(p) = prop {
@@ -799,6 +836,83 @@ fn scan_expr_for_input(expr: &Expression<'_>, out: &mut IndexMap<String, FlowTyp
             }
         }
     }
+}
+
+fn expr_to_json(expr: &Expression<'_>) -> Option<Value> {
+    match expr {
+        Expression::NumericLiteral(n) => Some(serde_json::json!(n.value)),
+        Expression::UnaryExpression(u) => match (&u.operator, &u.argument) {
+            (UnaryOperator::UnaryNegation, Expression::NumericLiteral(n)) => {
+                Some(serde_json::json!(-n.value))
+            }
+            (UnaryOperator::UnaryPlus, Expression::NumericLiteral(n)) => {
+                Some(serde_json::json!(n.value))
+            }
+            _ => None,
+        },
+        Expression::StringLiteral(s) => Some(Value::String(s.value.display().to_string())),
+        Expression::TemplateLiteral(t) if t.expressions.is_empty() => {
+            let mut s = String::new();
+            for q in &t.quasis {
+                if let Some(cooked) = &q.value.cooked {
+                    s.push_str(&cooked.display().to_string());
+                } else {
+                    s.push_str(q.value.raw.as_str());
+                }
+            }
+            Some(Value::String(s))
+        }
+        Expression::BooleanLiteral(b) => Some(Value::Bool(b.value)),
+        Expression::NullLiteral(_) => Some(Value::Null),
+        Expression::ParenthesizedExpression(p) => expr_to_json(&p.expression),
+        Expression::ArrayExpression(a) => {
+            let mut items = Vec::with_capacity(a.elements.len());
+            for elem in &a.elements {
+                let e = elem.as_expression()?;
+                items.push(expr_to_json(e)?);
+            }
+            Some(Value::Array(items))
+        }
+        Expression::ObjectExpression(o) => {
+            let mut map = Map::new();
+            for prop in &o.properties {
+                if let ObjectPropertyKind::ObjectProperty(p) = prop
+                    && let Some(key) = prop_key_name(&p.key)
+                    && let Some(val) = expr_to_json(&p.value)
+                {
+                    map.insert(key, val);
+                }
+            }
+            Some(Value::Object(map))
+        }
+        _ => None,
+    }
+}
+
+fn arg_to_json(arg: Option<&Argument<'_>>) -> Option<Value> {
+    arg?.as_expression().and_then(expr_to_json)
+}
+
+fn arg_opt_prop(arg: Option<&Argument<'_>>, key: &str) -> Option<Value> {
+    let Expression::ObjectExpression(o) = arg?.as_expression()? else {
+        return None;
+    };
+    for prop in &o.properties {
+        if let ObjectPropertyKind::ObjectProperty(p) = prop
+            && prop_key_name(&p.key).as_deref() == Some(key)
+        {
+            return expr_to_json(&p.value);
+        }
+    }
+    None
+}
+
+fn json_to_vec3(v: &Value) -> Option<[f64; 3]> {
+    let arr = v.as_array()?;
+    if arr.len() != 3 {
+        return None;
+    }
+    Some([arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?])
 }
 
 fn try_record_input_call(call: &CallExpression<'_>, out: &mut IndexMap<String, FlowType>) {
@@ -821,51 +935,141 @@ fn try_record_input_call(call: &CallExpression<'_>, out: &mut IndexMap<String, F
     if out.contains_key(&name) {
         return;
     }
+    let second = call.arguments.get(1);
+    let third = call.arguments.get(2);
     let method = mem.property.name.as_str();
     let ft = match method {
-        "slider" => FlowType::Number {
-            min: None,
-            max: None,
-            step: None,
-            integer: None,
-            default: None,
-            widget: Some("slider".to_owned()),
-        },
-        "number" | "int" | "float" => FlowType::Number {
-            min: None,
-            max: None,
-            step: None,
-            integer: Some(method == "int"),
-            default: None,
-            widget: None,
-        },
-        "text" | "string" => FlowType::String {
-            default: None,
-            multiline: None,
-            required: None,
-        },
-        "toggle" | "bool" | "boolean" => FlowType::Boolean { default: None },
-        "choice" | "select" | "enum" => FlowType::Enum {
-            options: Vec::new(),
-            labels: None,
-            default: None,
-        },
-        "block" => FlowType::Block {
-            default: None,
-            tag: None,
-            block_kind: None,
-        },
-        "palette" => FlowType::Palette {
-            default: None,
-            presets: None,
-        },
-        "file" => FlowType::File {
-            accept: None,
-            max_bytes: None,
-            default: None,
-        },
-        "username" => FlowType::Username { default: None },
-        "vec3" => FlowType::Vec3 { default: None },
+        "slider" => {
+            let min = arg_opt_prop(second, "min").and_then(|v| v.as_f64());
+            let max = arg_opt_prop(second, "max").and_then(|v| v.as_f64());
+            let step = arg_opt_prop(second, "step").and_then(|v| v.as_f64());
+            let integer = arg_opt_prop(second, "integer").and_then(|v| v.as_bool());
+            let default = arg_opt_prop(second, "default")
+                .and_then(|v| v.as_f64())
+                .or_else(|| arg_to_json(second).and_then(|v| v.as_f64()));
+            FlowType::Number {
+                min,
+                max,
+                step,
+                integer,
+                default,
+                widget: Some("slider".to_owned()),
+            }
+        }
+        "number" | "int" | "float" => {
+            let min = arg_opt_prop(second, "min").and_then(|v| v.as_f64());
+            let max = arg_opt_prop(second, "max").and_then(|v| v.as_f64());
+            let step = arg_opt_prop(second, "step").and_then(|v| v.as_f64());
+            let integer = if method == "int" {
+                Some(true)
+            } else {
+                arg_opt_prop(second, "integer").and_then(|v| v.as_bool())
+            };
+            let default = arg_opt_prop(second, "default")
+                .and_then(|v| v.as_f64())
+                .or_else(|| arg_to_json(second).and_then(|v| v.as_f64()));
+            FlowType::Number {
+                min,
+                max,
+                step,
+                integer,
+                default,
+                widget: None,
+            }
+        }
+        "text" | "string" => {
+            let default = arg_opt_prop(second, "default")
+                .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                .or_else(|| arg_to_json(second).and_then(|v| v.as_str().map(ToOwned::to_owned)));
+            let multiline = arg_opt_prop(second, "multiline").and_then(|v| v.as_bool());
+            let required = arg_opt_prop(second, "required").and_then(|v| v.as_bool());
+            FlowType::String {
+                default,
+                multiline,
+                required,
+            }
+        }
+        "toggle" | "bool" | "boolean" => {
+            let default = arg_opt_prop(second, "default")
+                .and_then(|v| v.as_bool())
+                .or_else(|| arg_to_json(second).and_then(|v| v.as_bool()));
+            FlowType::Boolean { default }
+        }
+        "choice" | "select" | "enum" => {
+            let options = arg_to_json(second)
+                .and_then(|v| v.as_array().cloned())
+                .or_else(|| arg_opt_prop(second, "options").and_then(|v| v.as_array().cloned()))
+                .unwrap_or_default();
+            let default = arg_to_json(third)
+                .or_else(|| arg_opt_prop(second, "default"))
+                .filter(|v| !v.is_null());
+            FlowType::Enum {
+                options,
+                labels: None,
+                default,
+            }
+        }
+        "block" => {
+            let default = arg_opt_prop(second, "default")
+                .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                .or_else(|| arg_to_json(second).and_then(|v| v.as_str().map(ToOwned::to_owned)));
+            let tag = arg_opt_prop(second, "tag").and_then(|v| v.as_str().map(ToOwned::to_owned));
+            let block_kind = arg_opt_prop(second, "blockKind")
+                .or_else(|| arg_opt_prop(second, "block_kind"))
+                .and_then(|v| v.as_str().map(ToOwned::to_owned));
+            FlowType::Block {
+                default,
+                tag,
+                block_kind,
+            }
+        }
+        "palette" => {
+            let default = arg_opt_prop(second, "default").or_else(|| {
+                arg_opt_prop(second, "preset")
+                    .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                    .map(|preset| {
+                        serde_json::json!({
+                            "preset": preset,
+                            "include": [],
+                            "exclude": [],
+                            "replace": {}
+                        })
+                    })
+            });
+            FlowType::Palette {
+                default,
+                presets: None,
+            }
+        }
+        "file" => {
+            let accept = arg_opt_prop(second, "accept").and_then(|v| {
+                v.as_array().map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+            });
+            let max_bytes = arg_opt_prop(second, "maxBytes")
+                .or_else(|| arg_opt_prop(second, "max_bytes"))
+                .and_then(|v| v.as_u64());
+            FlowType::File {
+                accept,
+                max_bytes,
+                default: None,
+            }
+        }
+        "username" => {
+            let default = arg_opt_prop(second, "default")
+                .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                .or_else(|| arg_to_json(second).and_then(|v| v.as_str().map(ToOwned::to_owned)));
+            FlowType::Username { default }
+        }
+        "vec3" => {
+            let default = arg_opt_prop(second, "default")
+                .and_then(|v| json_to_vec3(&v))
+                .or_else(|| arg_to_json(second).and_then(|v| json_to_vec3(&v)));
+            FlowType::Vec3 { default }
+        }
         "build" | "schematic" => FlowType::Schematic,
         "grid" => FlowType::Native {
             class_name: Some("Grid2D".to_owned()),

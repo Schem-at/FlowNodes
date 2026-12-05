@@ -858,3 +858,328 @@ fn build_from_bytes_accepts_a_large_sdf_build_produced_under_the_same_limits() {
         .expect("Build.fromBytes must read back a 12.8M build under the same limits");
     assert_eq!(read_res.outputs["blocks"].as_f64(), Some(12765180.0));
 }
+
+#[test]
+fn unwired_simple_script_respects_input_helper_defaults() {
+    let script = r#"
+const base = 7;
+return {
+  size: input.slider('size', { min: 2, max: 20, step: 1, default: 6 }),
+  shorthand: input.slider('shorthand', 12),
+  bare: input.slider('bare'),
+  dynamic: input.slider('dynamic', { default: base * 3 }),
+  offset: input.number('offset', { default: -2.5 }),
+  count: input.int('count', 4),
+  label: input.text('label', { default: 'tower' }),
+  hollow: input.toggle('hollow', { default: true }),
+  shape: input.choice('shape', ['cube', 'arch'], 'arch'),
+  mode: input.choice('mode', { options: ['a', 'b'], default: 'b' }),
+  wall: input.block('wall', 'oak_planks'),
+  roof: input.block('roof', { default: 'deepslate_tiles' }),
+  pos: input.vec3('pos', [1, 2, 3]),
+  player: input.username('player', 'Alex'),
+  palPreset: input.palette('pal', { preset: 'wool' }).preset,
+};
+"#;
+
+    let unwired = FlowDocument::from_json_str(
+        &json!({
+            "format": 3,
+            "nodes": [
+                { "id": "a", "type": "code", "data": { "code": script } }
+            ],
+            "edges": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Static contract extraction keeps literal defaults & metadata
+    let contract = unwired.nodes[0].code_contract();
+    assert_eq!(
+        contract.inputs["size"].explicit_default_json_value(),
+        Some(json!(6.0))
+    );
+    assert_eq!(
+        contract.inputs["offset"].explicit_default_json_value(),
+        Some(json!(-2.5))
+    );
+    assert_eq!(
+        contract.inputs["hollow"].explicit_default_json_value(),
+        Some(json!(true))
+    );
+    assert_eq!(
+        contract.inputs["shape"].explicit_default_json_value(),
+        Some(json!("arch"))
+    );
+    assert_eq!(
+        contract.inputs["wall"].explicit_default_json_value(),
+        Some(json!("oak_planks"))
+    );
+    assert_eq!(
+        contract.inputs["dynamic"].explicit_default_json_value(),
+        None
+    );
+
+    let mut engine = FlowEngine::new().unwrap();
+    let res = engine.run(&unwired, &Map::new()).unwrap();
+    assert_eq!(res.outputs["size"].as_f64(), Some(6.0));
+    assert_eq!(res.outputs["shorthand"].as_f64(), Some(12.0));
+    assert_eq!(res.outputs["bare"].as_f64(), Some(10.0));
+    assert_eq!(res.outputs["dynamic"].as_f64(), Some(21.0));
+    assert_eq!(res.outputs["offset"].as_f64(), Some(-2.5));
+    assert_eq!(res.outputs["count"].as_f64(), Some(4.0));
+    assert_eq!(res.outputs["label"].as_str(), Some("tower"));
+    assert_eq!(res.outputs["hollow"].as_bool(), Some(true));
+    assert_eq!(res.outputs["shape"].as_str(), Some("arch"));
+    assert_eq!(res.outputs["mode"].as_str(), Some("b"));
+    assert_eq!(res.outputs["wall"].as_str(), Some("minecraft:oak_planks"));
+    assert_eq!(
+        res.outputs["roof"].as_str(),
+        Some("minecraft:deepslate_tiles")
+    );
+    assert_eq!(res.outputs["pos"].to_json_summary(), json!([1.0, 2.0, 3.0]));
+    assert_eq!(res.outputs["player"].as_str(), Some("Alex"));
+    assert_eq!(res.outputs["palPreset"].as_str(), Some("wool"));
+
+    // Wired input node still overrides the script default
+    let wired = FlowDocument::from_json_str(
+        &json!({
+            "format": 3,
+            "nodes": [
+                { "id": "in_sz", "type": "input", "data": { "field": { "name": "size", "type": { "kind": "number", "default": 9 } } } },
+                { "id": "a", "type": "code", "data": { "code": script } }
+            ],
+            "edges": [
+                { "source": "in_sz", "target": "a", "targetHandle": "size" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let wired_res = engine.run(&wired, &Map::new()).unwrap();
+    assert_eq!(wired_res.outputs["size"].as_f64(), Some(9.0));
+    assert_eq!(wired_res.outputs["hollow"].as_bool(), Some(true));
+}
+
+#[test]
+fn field_transform_preset_rotates_by_degrees_in_native_and_js() {
+    let xform_code = "type Inputs = { field: Field; x: number; y: number; z: number; rot_x: number; rot_y: number; scale: number };\ntype Outputs = { field: Field };\nfunction generate(inputs: Inputs): Outputs {\n  let f = inputs.field;\n  if (inputs.scale !== 1 && inputs.scale > 0) f = f.scale(inputs.scale);\n  if (inputs.rot_x !== 0 || inputs.rot_y !== 0) f = f.rotate(inputs.rot_x, inputs.rot_y, 0);\n  if (inputs.x !== 0 || inputs.y !== 0 || inputs.z !== 0) f = f.translate(inputs.x, inputs.y, inputs.z);\n  return { field: f };\n}";
+    let vox_code = "type Inputs = { field: Field; material: Material; block: string };\ntype Outputs = { schematic: Build; blocks: number };\nfunction generate(inputs: Inputs): Outputs {\n  const mat = inputs.material || Material.solid(inputs.block || 'minecraft:stone_bricks');\n  const schematic = inputs.field.voxelize(mat, { name: 'Shape' });\n  return { schematic, blocks: schematic.blockCount() };\n}";
+
+    let doc = FlowDocument::from_json_str(
+        &json!({
+            "format": 3,
+            "nodes": [
+                {
+                    "id": "cyl",
+                    "type": "code",
+                    "data": { "code": "return { field: Field.cylinder(3, 12) };" }
+                },
+                {
+                    "id": "xf",
+                    "type": "code",
+                    "data": {
+                        "presetId": "field-transform",
+                        "code": xform_code,
+                        "defaults": { "rot_x": 90, "rot_y": 0, "scale": 1, "x": 0, "y": 0, "z": 0 }
+                    }
+                },
+                {
+                    "id": "vox",
+                    "type": "code",
+                    "data": { "presetId": "field-voxelize", "code": vox_code }
+                },
+                { "id": "out", "type": "output", "data": { "label": "schematic" } }
+            ],
+            "edges": [
+                { "source": "cyl", "sourceHandle": "field", "target": "xf", "targetHandle": "field" },
+                { "source": "xf", "sourceHandle": "field", "target": "vox", "targetHandle": "field" },
+                { "source": "vox", "sourceHandle": "schematic", "target": "out" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Native preset fast-path
+    let mut native_engine = FlowEngine::with_options(EngineOptions {
+        use_native_presets: true,
+        use_cache: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let native_res = native_engine.run(&doc, &Map::new()).unwrap();
+    assert_eq!(native_res.stats.nodes_native, 2);
+    let native_schem = native_res.outputs["schematic"].as_schematic().unwrap();
+    let (nx, ny, nz) = native_schem.get_tight_dimensions();
+    assert!(
+        nz > ny * 2 && nz >= 20,
+        "90-degree rot_x should lay the tall cylinder along Z, got dims=({nx}, {ny}, {nz})"
+    );
+
+    // QuickJS fallback must match native preset identically
+    let mut js_engine = FlowEngine::with_options(EngineOptions {
+        use_native_presets: false,
+        use_cache: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let js_res = js_engine.run(&doc, &Map::new()).unwrap();
+    assert_eq!(js_res.stats.nodes_native, 0);
+    let js_schem = js_res.outputs["schematic"].as_schematic().unwrap();
+    assert_eq!(js_schem.get_tight_dimensions(), (nx, ny, nz));
+    assert_eq!(js_schem.total_blocks(), native_schem.total_blocks());
+}
+
+#[test]
+fn export_mcstructure_encodes_bedrock_structure_bytes() {
+    let doc = FlowDocument::from_json_str(
+        &json!({
+            "format": 3,
+            "nodes": [
+                {
+                    "id": "b",
+                    "type": "code",
+                    "data": {
+                        "code": "const b = Build.create('tower'); b.box(0,0,0,2,3,2,'minecraft:stone_bricks'); return { build: b, jsExport: Blocks.export(b, 'mcstructure'), schemExport: Blocks.export(b, 'schem') };"
+                    }
+                },
+                { "id": "exp_mc", "type": "export", "data": { "format": "mcstructure", "label": "node_mc" } },
+                { "id": "exp_sc", "type": "export", "data": { "format": "schem", "label": "node_sc" } },
+                { "id": "out_js", "type": "output", "data": { "label": "js_mc" } },
+                { "id": "out_sc", "type": "output", "data": { "label": "js_sc" } }
+            ],
+            "edges": [
+                { "source": "b", "sourceHandle": "build", "target": "exp_mc" },
+                { "source": "b", "sourceHandle": "build", "target": "exp_sc" },
+                { "source": "b", "sourceHandle": "jsExport", "target": "out_js" },
+                { "source": "b", "sourceHandle": "schemExport", "target": "out_sc" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut engine = FlowEngine::new().unwrap();
+    let res = engine.run(&doc, &Map::new()).unwrap();
+
+    let node_mc = match &res.outputs["node_mc"] {
+        FlowValue::Artifact(a) => a,
+        other => panic!("expected mcstructure artifact, got {other:?}"),
+    };
+    let node_sc = match &res.outputs["node_sc"] {
+        FlowValue::Artifact(a) => a,
+        other => panic!("expected schem artifact, got {other:?}"),
+    };
+    let js_mc = match &res.outputs["js_mc"] {
+        FlowValue::Artifact(a) => a,
+        other => panic!("expected JS mcstructure artifact, got {other:?}"),
+    };
+
+    assert_eq!(node_mc.format, "mcstructure");
+    assert!(node_mc.filename.ends_with(".mcstructure"));
+    assert_eq!(js_mc.format, "mcstructure");
+    assert_eq!(node_mc.data, js_mc.data, "export node and Blocks.export must match");
+    assert_ne!(
+        node_mc.data, node_sc.data,
+        ".mcstructure bytes must not fall back to .schem encoding"
+    );
+
+    let decoded = nucleation::formats::mcstructure::from_mcstructure(&node_mc.data)
+        .expect("exported .mcstructure bytes must round-trip via Nucleation");
+    assert_eq!(decoded.total_blocks(), 36);
+    assert_eq!(decoded.get_tight_dimensions(), (3, 4, 3));
+}
+
+#[test]
+fn field_smooth_union_zero_performs_hard_union_and_rejects_negative() {
+    let doc = FlowDocument::from_json_str(
+        &json!({
+            "format": 3,
+            "nodes": [
+                {
+                    "id": "a",
+                    "type": "code",
+                    "data": {
+                        "code": "const s = Field.sphere(5); const b = Field.box(4, 4, 4, 0).translate(5, 0, 0); const mat = Material.solid('minecraft:stone'); return { hard: s.union(b).voxelize(mat).blockCount(), zero: s.smoothUnion(b, 0).voxelize(mat).blockCount(), smooth: s.smoothUnion(b, 3).voxelize(mat).blockCount() };"
+                    }
+                }
+            ],
+            "edges": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut engine = FlowEngine::new().unwrap();
+    let res = engine.run(&doc, &Map::new()).unwrap();
+    let hard = res.outputs["hard"].as_f64().unwrap();
+    let zero = res.outputs["zero"].as_f64().unwrap();
+    let smooth = res.outputs["smooth"].as_f64().unwrap();
+    assert_eq!(zero, hard, "smoothUnion(b, 0) must match hard union(b)");
+    assert!(smooth > hard, "smoothUnion(b, 3) should blend extra fillet voxels");
+
+    let bad = FlowDocument::from_json_str(
+        &json!({
+            "format": 3,
+            "nodes": [
+                {
+                    "id": "a",
+                    "type": "code",
+                    "data": { "code": "return Field.sphere(4).smoothUnion(Field.sphere(4), -1);" }
+                }
+            ],
+            "edges": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err = engine.run(&bad, &Map::new()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ScriptError);
+    assert!(err.to_string().contains("blend k must be finite and >= 0"), "{err}");
+}
+
+#[test]
+fn max_grid_cells_defaults_to_and_caps_at_nucleation_limit() {
+    assert_eq!(
+        EngineOptions::default().max_grid_cells,
+        nucleation::grid::MAX_GRID_CELLS
+    );
+
+    let oversize_grid = FlowDocument::from_json_str(
+        &json!({
+            "format": 3,
+            "nodes": [
+                {
+                    "id": "g",
+                    "type": "code",
+                    "data": { "code": "return { g: Grid.create(2049, 2049, 0) };" }
+                }
+            ],
+            "edges": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Default options reject 2049x2049 cleanly with MemoryLimit
+    let mut default_engine = FlowEngine::new().unwrap();
+    let err1 = default_engine.run(&oversize_grid, &Map::new()).unwrap_err();
+    assert_eq!(err1.code, ErrorCode::MemoryLimit, "{err1}");
+    assert!(
+        err1.to_string()
+            .contains(&format!("max_grid_cells ({})", nucleation::grid::MAX_GRID_CELLS)),
+        "{err1}"
+    );
+
+    // Explicitly raising max_grid_cells above Nucleation's hard cap still returns MemoryLimit
+    let mut raised_engine = FlowEngine::with_options(EngineOptions {
+        max_grid_cells: 4096 * 4096,
+        use_cache: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let err2 = raised_engine.run(&oversize_grid, &Map::new()).unwrap_err();
+    assert_eq!(err2.code, ErrorCode::MemoryLimit, "{err2}");
+}

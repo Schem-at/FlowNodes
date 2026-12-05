@@ -1540,7 +1540,17 @@ fn install_field_material_bindings<'js>(
     field_ctor!("fieldSmoothUnion", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, a: String, b: String, k: f64| -> JsResult<String> {
         let fa = st.borrow().get_field(&a).map_err(|e| js_err(&ctx, e))?;
         let fb = st.borrow().get_field(&b).map_err(|e| js_err(&ctx, e))?;
-        let out = fa.smooth_union(&fb, k as f32).map_err(|e| js_err(&ctx, e))?;
+        if !k.is_finite() || k < 0.0 {
+            return Err(js_err(
+                &ctx,
+                "Field.smoothUnion: blend k must be finite and >= 0 (use 0 for a hard union)",
+            ));
+        }
+        let out = if k == 0.0 {
+            fa.union(&fb)
+        } else {
+            fa.smooth_union(&fb, k as f32).map_err(|e| js_err(&ctx, e))?
+        };
         Ok(st.borrow_mut().insert_field(Arc::new(out)))
     });
     field_ctor!("fieldSubtract", |st: Rc<RefCell<HostStore>>| move |ctx: Ctx<'js>, a: String, b: String| -> JsResult<String> {

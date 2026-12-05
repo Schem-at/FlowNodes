@@ -1,11 +1,11 @@
-//! Artifact encoding (`schem`, `litematic`, `png`, `mcfunction`, `json`, `txt`, `csv`, `bin`, `zip`)
+//! Artifact encoding (`schem`, `litematic`, `mcstructure`, `png`, `mcfunction`, `json`, `txt`, `csv`, `bin`, `zip`)
 //! and Minecraft `BlockPalette` resolution.
 
 use crate::value::{encode_ngrd, normalize_block_id, Artifact, FlowValue, RgbaImage};
 use base64::Engine as _;
 use image::ImageEncoder;
 use nucleation::building::BlockPalette;
-use nucleation::formats::{litematic, schematic};
+use nucleation::formats::{litematic, mcstructure, schematic};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -192,6 +192,23 @@ pub fn export_value(
             FlowValue::Bytes(b) => (b.as_ref().clone(), Value::Object(Map::new())),
             FlowValue::Artifact(a) => (a.data.clone(), a.metadata.clone()),
             _ => return Err("export(litematic) requires a Schematic value".to_owned()),
+        },
+        "mcstructure" => match value {
+            FlowValue::Schematic(s) => {
+                let bytes = mcstructure::to_mcstructure(s)
+                    .map_err(|e| format!("encoding .mcstructure failed: {e}"))?;
+                let (dx, dy, dz) = s.get_tight_dimensions();
+                (
+                    bytes,
+                    serde_json::json!({
+                        "blocks": s.total_blocks(),
+                        "dimensions": [dx, dy, dz]
+                    }),
+                )
+            }
+            FlowValue::Bytes(b) => (b.as_ref().clone(), Value::Object(Map::new())),
+            FlowValue::Artifact(a) => (a.data.clone(), a.metadata.clone()),
+            _ => return Err("export(mcstructure) requires a Schematic value".to_owned()),
         },
         "png" => match value {
             FlowValue::Image(img) => {
