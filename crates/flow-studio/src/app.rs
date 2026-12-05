@@ -2276,25 +2276,32 @@ impl FlowStudioView {
                     && hi.is_some()
                     && widget.as_deref() != Some("input");
 
-                let mut box_el = div().flex().flex_col().gap_1p5().child(
+                let mut box_el = div().flex().flex_col().gap(px(5.0)).child(
+                    // Single-piece recessed well: ghost −, tabular value, ghost + (no triple borders)
                     div()
+                        .h(px(30.0))
+                        .px(px(2.0))
+                        .rounded(px(6.0))
+                        .bg(rgba(bg_inset()))
+                        .border_1()
+                        .border_color(rgba(0x00000000))
+                        .hover(|s| s.border_color(rgba(border_strong())))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap_1()
                         .child(
                             div()
                                 .id(SharedString::from(format!("{id_prefix}-dec-{node_id}")))
-                                .px_2()
-                                .py_0p5()
+                                .w(px(26.0))
+                                .h(px(24.0))
                                 .rounded(px(4.0))
                                 .cursor_pointer()
-                                .bg(rgba(bg_surface()))
-                                .hover(|s| s.bg(rgba(bg_surface_hover())))
-                                .border_1()
-                                .border_color(rgba(border_control()))
+                                .hover(|s| s.bg(rgba(bg_surface_hover())).text_color(rgba(text_primary())))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .text_xs()
-                                .text_color(rgba(text_primary()))
+                                .text_color(rgba(text_secondary()))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.set_node_value(&nid_dec, clamp_val(cur - step_v), cx);
                                 }))
@@ -2303,16 +2310,11 @@ impl FlowStudioView {
                         .child(
                             div()
                                 .flex_1()
-                                .px_2()
-                                .py_0p5()
-                                .rounded(px(4.0))
-                                .bg(rgba(bg_inset()))
-                                .border_1()
-                                .border_color(rgba(border_control()))
                                 .flex()
                                 .justify_center()
                                 .font_family(FONT_MONO)
-                                .text_xs()
+                                .text_size(px(12.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(rgba(text_primary()))
                                 .child(if is_int {
                                     format!("{}", cur.round() as i64)
@@ -2323,16 +2325,16 @@ impl FlowStudioView {
                         .child(
                             div()
                                 .id(SharedString::from(format!("{id_prefix}-inc-{node_id}")))
-                                .px_2()
-                                .py_0p5()
+                                .w(px(26.0))
+                                .h(px(24.0))
                                 .rounded(px(4.0))
                                 .cursor_pointer()
-                                .bg(rgba(bg_surface()))
-                                .hover(|s| s.bg(rgba(bg_surface_hover())))
-                                .border_1()
-                                .border_color(rgba(border_control()))
+                                .hover(|s| s.bg(rgba(bg_surface_hover())).text_color(rgba(text_primary())))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .text_xs()
-                                .text_color(rgba(text_primary()))
+                                .text_color(rgba(text_secondary()))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.set_node_value(&nid_inc, clamp_val(cur + step_v), cx);
                                 }))
@@ -2341,7 +2343,7 @@ impl FlowStudioView {
                 );
 
                 if show_slider && let (Some(a), Some(b)) = (lo, hi) && b > a {
-                    // 10 clickable stop segments for silky instant scrubbing across min..max
+                    // 10 clickable stop segments for instant scrubbing across min..max
                     let stops = 10usize;
                     let segs: Vec<_> = (0..=stops)
                         .map(|i| {
@@ -2352,7 +2354,7 @@ impl FlowStudioView {
                             div()
                                 .id(SharedString::from(format!("{id_prefix}-sl-{node_id}-{i}")))
                                 .flex_1()
-                                .h(px(5.0))
+                                .h(px(4.0))
                                 .cursor_pointer()
                                 .bg(if filled {
                                     rgba(slider_fill())
@@ -2367,11 +2369,11 @@ impl FlowStudioView {
                     box_el = box_el.child(
                         div()
                             .w_full()
-                            .rounded_full()
+                            .rounded(px(2.0))
                             .overflow_hidden()
                             .flex()
                             .flex_row()
-                            .gap(px(1.0))
+                            .gap(px(1.5))
                             .children(segs),
                     );
                 }
@@ -2958,19 +2960,19 @@ impl FlowStudioView {
         };
 
         div()
-            .py(px(6.0))
+            .py(px(3.0))
             .flex()
             .flex_col()
-            .gap_1p5()
+            .gap(px(4.0))
             .child(header_row)
             .children(field.description.as_ref().filter(|d| !d.is_empty()).map(|d| {
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(11.0))
                     .text_color(rgba(text_muted()))
                     .child(d.clone())
             }))
             .child(control)
-            .child(div().pt(px(4.0)).child(dashed_rule(border_subtle())))
+            .child(div().pt(px(3.0)).child(dashed_rule(border_subtle())))
             .into_any_element()
     }
 
@@ -7454,7 +7456,7 @@ impl FlowStudioView {
             .p_3()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(px(8.0))
             .overflow_y_scroll();
 
         if let Some(res) = &self.last_run {

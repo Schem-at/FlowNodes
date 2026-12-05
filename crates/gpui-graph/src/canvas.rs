@@ -122,8 +122,8 @@ pub struct GraphCanvasView {
 }
 
 /// Smallest zoom at which a graph opens: below this node text is too small to read.
-const MIN_READABLE_ZOOM: f32 = 0.65;
-const FRAME_PADDING: f32 = 56.0;
+const MIN_READABLE_ZOOM: f32 = 0.55;
+const FRAME_PADDING: f32 = 44.0;
 
 impl EventEmitter<GraphCanvasEvent> for GraphCanvasView {}
 
@@ -1509,7 +1509,7 @@ impl GraphCanvasView {
             } else if is_selected || is_hovered {
                 self.theme.wire_selected
             } else {
-                self.graph.edge_color(edge, self.theme.wire_default)
+                self.theme.wire_default
             };
 
             let width = (if is_selected || is_hovered || is_cut || is_live {

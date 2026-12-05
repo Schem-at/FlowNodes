@@ -724,7 +724,7 @@ impl ViewerPanelView {
             .w_full()
             .when(full_height, |s| s.flex_1().min_h(px(0.0)))
             .when(!full_height, |s| {
-                let h = if self.expanded_3d { 480.0 } else { 320.0 };
+                let h = if self.expanded_3d { 480.0 } else { 250.0 };
                 s.h(px(h)).rounded(px(6.0))
             })
             .overflow_hidden()
