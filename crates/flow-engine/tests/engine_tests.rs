@@ -1031,3 +1031,63 @@ fn field_transform_preset_rotates_by_degrees_in_native_and_js() {
     assert_eq!(js_schem.get_tight_dimensions(), (nx, ny, nz));
     assert_eq!(js_schem.total_blocks(), native_schem.total_blocks());
 }
+
+#[test]
+fn export_mcstructure_encodes_bedrock_structure_bytes() {
+    let doc = FlowDocument::from_json_str(
+        &json!({
+            "format": 3,
+            "nodes": [
+                {
+                    "id": "b",
+                    "type": "code",
+                    "data": {
+                        "code": "const b = Build.create('tower'); b.box(0,0,0,2,3,2,'minecraft:stone_bricks'); return { build: b, jsExport: Blocks.export(b, 'mcstructure'), schemExport: Blocks.export(b, 'schem') };"
+                    }
+                },
+                { "id": "exp_mc", "type": "export", "data": { "format": "mcstructure", "label": "node_mc" } },
+                { "id": "exp_sc", "type": "export", "data": { "format": "schem", "label": "node_sc" } },
+                { "id": "out_js", "type": "output", "data": { "label": "js_mc" } },
+                { "id": "out_sc", "type": "output", "data": { "label": "js_sc" } }
+            ],
+            "edges": [
+                { "source": "b", "sourceHandle": "build", "target": "exp_mc" },
+                { "source": "b", "sourceHandle": "build", "target": "exp_sc" },
+                { "source": "b", "sourceHandle": "jsExport", "target": "out_js" },
+                { "source": "b", "sourceHandle": "schemExport", "target": "out_sc" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut engine = FlowEngine::new().unwrap();
+    let res = engine.run(&doc, &Map::new()).unwrap();
+
+    let node_mc = match &res.outputs["node_mc"] {
+        FlowValue::Artifact(a) => a,
+        other => panic!("expected mcstructure artifact, got {other:?}"),
+    };
+    let node_sc = match &res.outputs["node_sc"] {
+        FlowValue::Artifact(a) => a,
+        other => panic!("expected schem artifact, got {other:?}"),
+    };
+    let js_mc = match &res.outputs["js_mc"] {
+        FlowValue::Artifact(a) => a,
+        other => panic!("expected JS mcstructure artifact, got {other:?}"),
+    };
+
+    assert_eq!(node_mc.format, "mcstructure");
+    assert!(node_mc.filename.ends_with(".mcstructure"));
+    assert_eq!(js_mc.format, "mcstructure");
+    assert_eq!(node_mc.data, js_mc.data, "export node and Blocks.export must match");
+    assert_ne!(
+        node_mc.data, node_sc.data,
+        ".mcstructure bytes must not fall back to .schem encoding"
+    );
+
+    let decoded = nucleation::formats::mcstructure::from_mcstructure(&node_mc.data)
+        .expect("exported .mcstructure bytes must round-trip via Nucleation");
+    assert_eq!(decoded.total_blocks(), 36);
+    assert_eq!(decoded.get_tight_dimensions(), (3, 4, 3));
+}
