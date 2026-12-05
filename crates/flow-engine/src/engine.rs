@@ -1059,9 +1059,22 @@ fn gather_node_inputs(
 ) -> IndexMap<String, FlowValue> {
     let mut out = IndexMap::new();
     let contract = node.code_contract();
+    let is_simple_script = node
+        .data_str("code")
+        .or_else(|| node.data_str("script"))
+        .is_some_and(|src| {
+            matches!(
+                crate::doc::detect_code_entry(src),
+                crate::doc::CodeEntryKind::SimpleScript
+            )
+        });
 
     for (name, ty) in &contract.inputs {
-        let def = ty.default_json_value();
+        let def = if is_simple_script {
+            ty.explicit_default_json_value().unwrap_or(Value::Null)
+        } else {
+            ty.default_json_value()
+        };
         if !def.is_null() {
             out.insert(name.clone(), FlowValue::from_json(def));
         }

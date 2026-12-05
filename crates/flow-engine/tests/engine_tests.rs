@@ -858,3 +858,106 @@ fn build_from_bytes_accepts_a_large_sdf_build_produced_under_the_same_limits() {
         .expect("Build.fromBytes must read back a 12.8M build under the same limits");
     assert_eq!(read_res.outputs["blocks"].as_f64(), Some(12765180.0));
 }
+
+#[test]
+fn unwired_simple_script_respects_input_helper_defaults() {
+    let script = r#"
+const base = 7;
+return {
+  size: input.slider('size', { min: 2, max: 20, step: 1, default: 6 }),
+  shorthand: input.slider('shorthand', 12),
+  bare: input.slider('bare'),
+  dynamic: input.slider('dynamic', { default: base * 3 }),
+  offset: input.number('offset', { default: -2.5 }),
+  count: input.int('count', 4),
+  label: input.text('label', { default: 'tower' }),
+  hollow: input.toggle('hollow', { default: true }),
+  shape: input.choice('shape', ['cube', 'arch'], 'arch'),
+  mode: input.choice('mode', { options: ['a', 'b'], default: 'b' }),
+  wall: input.block('wall', 'oak_planks'),
+  roof: input.block('roof', { default: 'deepslate_tiles' }),
+  pos: input.vec3('pos', [1, 2, 3]),
+  player: input.username('player', 'Alex'),
+  palPreset: input.palette('pal', { preset: 'wool' }).preset,
+};
+"#;
+
+    let unwired = FlowDocument::from_json_str(
+        &json!({
+            "format": 3,
+            "nodes": [
+                { "id": "a", "type": "code", "data": { "code": script } }
+            ],
+            "edges": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Static contract extraction keeps literal defaults & metadata
+    let contract = unwired.nodes[0].code_contract();
+    assert_eq!(
+        contract.inputs["size"].explicit_default_json_value(),
+        Some(json!(6.0))
+    );
+    assert_eq!(
+        contract.inputs["offset"].explicit_default_json_value(),
+        Some(json!(-2.5))
+    );
+    assert_eq!(
+        contract.inputs["hollow"].explicit_default_json_value(),
+        Some(json!(true))
+    );
+    assert_eq!(
+        contract.inputs["shape"].explicit_default_json_value(),
+        Some(json!("arch"))
+    );
+    assert_eq!(
+        contract.inputs["wall"].explicit_default_json_value(),
+        Some(json!("oak_planks"))
+    );
+    assert_eq!(
+        contract.inputs["dynamic"].explicit_default_json_value(),
+        None
+    );
+
+    let mut engine = FlowEngine::new().unwrap();
+    let res = engine.run(&unwired, &Map::new()).unwrap();
+    assert_eq!(res.outputs["size"].as_f64(), Some(6.0));
+    assert_eq!(res.outputs["shorthand"].as_f64(), Some(12.0));
+    assert_eq!(res.outputs["bare"].as_f64(), Some(10.0));
+    assert_eq!(res.outputs["dynamic"].as_f64(), Some(21.0));
+    assert_eq!(res.outputs["offset"].as_f64(), Some(-2.5));
+    assert_eq!(res.outputs["count"].as_f64(), Some(4.0));
+    assert_eq!(res.outputs["label"].as_str(), Some("tower"));
+    assert_eq!(res.outputs["hollow"].as_bool(), Some(true));
+    assert_eq!(res.outputs["shape"].as_str(), Some("arch"));
+    assert_eq!(res.outputs["mode"].as_str(), Some("b"));
+    assert_eq!(res.outputs["wall"].as_str(), Some("minecraft:oak_planks"));
+    assert_eq!(
+        res.outputs["roof"].as_str(),
+        Some("minecraft:deepslate_tiles")
+    );
+    assert_eq!(res.outputs["pos"].to_json_summary(), json!([1.0, 2.0, 3.0]));
+    assert_eq!(res.outputs["player"].as_str(), Some("Alex"));
+    assert_eq!(res.outputs["palPreset"].as_str(), Some("wool"));
+
+    // Wired input node still overrides the script default
+    let wired = FlowDocument::from_json_str(
+        &json!({
+            "format": 3,
+            "nodes": [
+                { "id": "in_sz", "type": "input", "data": { "field": { "name": "size", "type": { "kind": "number", "default": 9 } } } },
+                { "id": "a", "type": "code", "data": { "code": script } }
+            ],
+            "edges": [
+                { "source": "in_sz", "target": "a", "targetHandle": "size" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let wired_res = engine.run(&wired, &Map::new()).unwrap();
+    assert_eq!(wired_res.outputs["size"].as_f64(), Some(9.0));
+    assert_eq!(wired_res.outputs["hollow"].as_bool(), Some(true));
+}
