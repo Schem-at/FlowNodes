@@ -2366,9 +2366,19 @@ impl Render for GraphCanvasView {
         // while it is over the canvas, so the gesture listens on the window for as long as it lasts.
         let gesture_active = !matches!(self.interaction, Interaction::Idle);
         let gesture_view = cx.entity().clone();
+        let bounds_view = cx.entity().clone();
         let bg_canvas = canvas(
-            move |bounds, _window, _cx| {
+            move |bounds, window, cx| {
+                let prev = *bounds_ref.borrow();
                 *bounds_ref.borrow_mut() = bounds;
+                let dw = (f32::from(prev.size.width) - f32::from(bounds.size.width)).abs();
+                let dh = (f32::from(prev.size.height) - f32::from(bounds.size.height)).abs();
+                if dw > 0.5 || dh > 0.5 {
+                    let view = bounds_view.clone();
+                    window.defer(cx, move |_window, cx| {
+                        view.update(cx, |_, cx| cx.notify());
+                    });
+                }
             },
             move |bounds, _, window, cx| {
                 canvas_view.read(cx).paint_background_layer(bounds, window);
