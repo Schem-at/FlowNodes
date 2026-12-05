@@ -200,14 +200,13 @@ fn exec_field_transform(inputs: &IndexMap<String, FlowValue>) -> Result<IndexMap
     let rot_y = get_f64(inputs, "rot_y", 0.0);
     let scale = get_f64(inputs, "scale", 1.0);
 
-    // Match the preset JS identically: `f.rotate(inputs.rot_x * deg, inputs.rot_y * deg, 0)`
-    let deg = std::f64::consts::PI / 180.0;
+    // `Field::rotate` takes degrees; match the preset JS identically.
     if scale != 1.0 && scale > 0.0 {
         f = f.scale(scale as f32).map_err(|e| e.to_string())?;
     }
     if rot_x != 0.0 || rot_y != 0.0 {
         f = f
-            .rotate([(rot_x * deg) as f32, (rot_y * deg) as f32, 0.0])
+            .rotate([rot_x as f32, rot_y as f32, 0.0])
             .map_err(|e| e.to_string())?;
     }
     if x != 0.0 || y != 0.0 || z != 0.0 {
@@ -783,7 +782,7 @@ fn canonical_preset_code(preset_id: &str) -> Option<&'static str> {
         "shape-box" => "type Inputs = { width: number; height: number; depth: number; round: number };\ntype Outputs = { field: Field };\nfunction generate(inputs: Inputs): Outputs {\n  return { field: Field.box(Math.max(1, inputs.width) / 2, Math.max(1, inputs.height) / 2, Math.max(1, inputs.depth) / 2, Math.max(0, inputs.round)) };\n}",
         "shape-cylinder" => "type Inputs = { radius: number; height: number };\ntype Outputs = { field: Field };\nfunction generate(inputs: Inputs): Outputs {\n  return { field: Field.cylinder(Math.max(1, inputs.radius), Math.max(1, inputs.height) / 2) };\n}",
         "shape-torus" => "type Inputs = { major_r: number; minor_r: number };\ntype Outputs = { field: Field };\nfunction generate(inputs: Inputs): Outputs {\n  return { field: Field.torus(Math.max(2, inputs.major_r), Math.max(1, inputs.minor_r)) };\n}",
-        "field-transform" => "type Inputs = { field: Field; x: number; y: number; z: number; rot_x: number; rot_y: number; scale: number };\ntype Outputs = { field: Field };\nfunction generate(inputs: Inputs): Outputs {\n  let f = inputs.field;\n  const deg = Math.PI / 180;\n  if (inputs.scale !== 1 && inputs.scale > 0) f = f.scale(inputs.scale);\n  if (inputs.rot_x !== 0 || inputs.rot_y !== 0) f = f.rotate(inputs.rot_x * deg, inputs.rot_y * deg, 0);\n  if (inputs.x !== 0 || inputs.y !== 0 || inputs.z !== 0) f = f.translate(inputs.x, inputs.y, inputs.z);\n  return { field: f };\n}",
+        "field-transform" => "type Inputs = { field: Field; x: number; y: number; z: number; rot_x: number; rot_y: number; scale: number };\ntype Outputs = { field: Field };\nfunction generate(inputs: Inputs): Outputs {\n  let f = inputs.field;\n  if (inputs.scale !== 1 && inputs.scale > 0) f = f.scale(inputs.scale);\n  if (inputs.rot_x !== 0 || inputs.rot_y !== 0) f = f.rotate(inputs.rot_x, inputs.rot_y, 0);\n  if (inputs.x !== 0 || inputs.y !== 0 || inputs.z !== 0) f = f.translate(inputs.x, inputs.y, inputs.z);\n  return { field: f };\n}",
         "field-boolean" => "type Inputs = { a: Field; b: Field; op: 'smooth_union' | 'union' | 'subtract' | 'intersect'; blend: number };\ntype Outputs = { field: Field };\nfunction generate(inputs: Inputs): Outputs {\n  if (inputs.op === 'union') return { field: inputs.a.union(inputs.b) };\n  if (inputs.op === 'subtract') return { field: inputs.a.subtract(inputs.b) };\n  if (inputs.op === 'intersect') return { field: inputs.a.intersect(inputs.b) };\n  return { field: inputs.a.smoothUnion(inputs.b, Math.max(0.1, inputs.blend)) };\n}",
         "field-shell" => "type Inputs = { field: Field; thickness: number };\ntype Outputs = { field: Field };\nfunction generate(inputs: Inputs): Outputs {\n  return { field: inputs.field.shell(Math.max(0.5, inputs.thickness)) };\n}",
         "field-displace" => "type Inputs = { field: Field; scale: number; strength: number; seed: number };\ntype Outputs = { field: Field };\nfunction generate(inputs: Inputs): Outputs {\n  if (inputs.strength <= 0) return { field: inputs.field };\n  const noise = Field.perlin3(Math.max(0.01, inputs.scale), Math.round(inputs.seed), 3);\n  return { field: inputs.field.displace(noise, inputs.strength) };\n}",

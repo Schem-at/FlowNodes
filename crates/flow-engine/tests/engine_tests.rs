@@ -961,3 +961,73 @@ return {
     assert_eq!(wired_res.outputs["size"].as_f64(), Some(9.0));
     assert_eq!(wired_res.outputs["hollow"].as_bool(), Some(true));
 }
+
+#[test]
+fn field_transform_preset_rotates_by_degrees_in_native_and_js() {
+    let xform_code = "type Inputs = { field: Field; x: number; y: number; z: number; rot_x: number; rot_y: number; scale: number };\ntype Outputs = { field: Field };\nfunction generate(inputs: Inputs): Outputs {\n  let f = inputs.field;\n  if (inputs.scale !== 1 && inputs.scale > 0) f = f.scale(inputs.scale);\n  if (inputs.rot_x !== 0 || inputs.rot_y !== 0) f = f.rotate(inputs.rot_x, inputs.rot_y, 0);\n  if (inputs.x !== 0 || inputs.y !== 0 || inputs.z !== 0) f = f.translate(inputs.x, inputs.y, inputs.z);\n  return { field: f };\n}";
+    let vox_code = "type Inputs = { field: Field; material: Material; block: string };\ntype Outputs = { schematic: Build; blocks: number };\nfunction generate(inputs: Inputs): Outputs {\n  const mat = inputs.material || Material.solid(inputs.block || 'minecraft:stone_bricks');\n  const schematic = inputs.field.voxelize(mat, { name: 'Shape' });\n  return { schematic, blocks: schematic.blockCount() };\n}";
+
+    let doc = FlowDocument::from_json_str(
+        &json!({
+            "format": 3,
+            "nodes": [
+                {
+                    "id": "cyl",
+                    "type": "code",
+                    "data": { "code": "return { field: Field.cylinder(3, 12) };" }
+                },
+                {
+                    "id": "xf",
+                    "type": "code",
+                    "data": {
+                        "presetId": "field-transform",
+                        "code": xform_code,
+                        "defaults": { "rot_x": 90, "rot_y": 0, "scale": 1, "x": 0, "y": 0, "z": 0 }
+                    }
+                },
+                {
+                    "id": "vox",
+                    "type": "code",
+                    "data": { "presetId": "field-voxelize", "code": vox_code }
+                },
+                { "id": "out", "type": "output", "data": { "label": "schematic" } }
+            ],
+            "edges": [
+                { "source": "cyl", "sourceHandle": "field", "target": "xf", "targetHandle": "field" },
+                { "source": "xf", "sourceHandle": "field", "target": "vox", "targetHandle": "field" },
+                { "source": "vox", "sourceHandle": "schematic", "target": "out" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Native preset fast-path
+    let mut native_engine = FlowEngine::with_options(EngineOptions {
+        use_native_presets: true,
+        use_cache: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let native_res = native_engine.run(&doc, &Map::new()).unwrap();
+    assert_eq!(native_res.stats.nodes_native, 2);
+    let native_schem = native_res.outputs["schematic"].as_schematic().unwrap();
+    let (nx, ny, nz) = native_schem.get_tight_dimensions();
+    assert!(
+        nz > ny * 2 && nz >= 20,
+        "90-degree rot_x should lay the tall cylinder along Z, got dims=({nx}, {ny}, {nz})"
+    );
+
+    // QuickJS fallback must match native preset identically
+    let mut js_engine = FlowEngine::with_options(EngineOptions {
+        use_native_presets: false,
+        use_cache: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let js_res = js_engine.run(&doc, &Map::new()).unwrap();
+    assert_eq!(js_res.stats.nodes_native, 0);
+    let js_schem = js_res.outputs["schematic"].as_schematic().unwrap();
+    assert_eq!(js_schem.get_tight_dimensions(), (nx, ny, nz));
+    assert_eq!(js_schem.total_blocks(), native_schem.total_blocks());
+}
