@@ -507,17 +507,12 @@ pub fn project_flow_to_graph_with_run(
                 )
             };
 
-        let color_rgba = map
-            .port_types
-            .get(&(src_node.clone(), true, src_port.clone()))
-            .map(|t| t.color_rgba());
-
-        let mut g_edge = GraphEdge::new(
+        // Keep wires neutral hairline line-work; port sockets carry the type colour markers.
+        let g_edge = GraphEdge::new(
             EdgeId::new(edge.id.clone()),
             PortEndpoint::new(NodeId::new(src_node), PortId::new(src_port)),
             PortEndpoint::new(NodeId::new(dst_node), PortId::new(dst_port)),
         );
-        g_edge.color_rgba = color_rgba;
         graph.add_edge(g_edge);
     }
 
@@ -1143,8 +1138,6 @@ pub fn build_flow_body_renderer(
                 .p(px((5.0 * zoom).max(2.0)))
                 .rounded(px((4.0 * zoom).max(2.0)))
                 .bg(rgba(bg_inset()))
-                .border_1()
-                .border_color(rgba(border_subtle()))
                 .font_family(FONT_MONO)
                 .flex()
                 .flex_col()
@@ -1170,8 +1163,6 @@ pub fn build_flow_body_renderer(
                 .p(px((4.0 * zoom).max(2.0)))
                 .rounded(px((4.0 * zoom).max(2.0)))
                 .bg(rgba(bg_inset()))
-                .border_1()
-                .border_color(rgba(border_subtle()))
                 .flex()
                 .flex_col()
                 .gap(px((3.0 * zoom).max(1.0)))

@@ -313,12 +313,12 @@ pub fn build_preset_layout(
             .child(
                 DockLayout::v_split()
                     .child(DockLayout::tabs().panel(graph.clone()), None)
-                    .child(DockLayout::tabs().panel(inspect.clone()), Some(px(290.0))),
+                    .child(DockLayout::tabs().panel(inspect.clone()), Some(px(260.0))),
                 None,
             )
             .child(
                 DockLayout::tabs().panel(run.clone()),
-                Some(px(420.0)),
+                Some(px(450.0)),
             ),
     }
 }
@@ -365,15 +365,14 @@ impl Render for DragTabGhost {
             .px_3()
             .py(px(5.0))
             .rounded(px(6.0))
-            .bg(rgba(bg_surface_active()))
+            .bg(rgba(bg_overlay()))
             .border_1()
             .border_color(rgba(border_active()))
-            .text_xs()
+            .text_size(px(11.0))
             .font_family(FONT_SANS)
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgba(text_primary()))
-            .shadow_md()
-            .child(self.title.clone())
+            .child(self.title.to_uppercase())
     }
 }
 
@@ -456,7 +455,7 @@ impl TabGroupRenderer for StudioTabGroupSkin {
         for ix in visible_indices {
             let panel = &group.panels()[ix];
             let title = panel_display_title(panel, cx);
-            let p_icon = panel_icon(panel, cx);
+            let _ = panel_icon(panel, cx);
             let panel_id = panel.panel_id(cx);
             let is_active = ix == active_ix;
             let closable = group.is_panel_closable(panel_id, cx);
@@ -470,24 +469,24 @@ impl TabGroupRenderer for StudioTabGroupSkin {
                 .id((SharedString::from(format!("dock-tab-{node_id}-{ix}")), ix))
                 .relative()
                 .h_full()
-                .px(px(10.0))
+                .px(px(12.0))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(7.0))
                 .border_r_1()
                 .border_color(rgba(border_subtle()))
                 .when(is_active, |s| {
-                    s.bg(rgba(bg_surface()))
+                    s.bg(rgba(bg_panel()))
                         .text_color(rgba(text_primary()))
                         .font_weight(FontWeight::SEMIBOLD)
                 })
                 .when(!is_active, |s| {
                     s.bg(rgba(bg_panel()))
                         .text_color(rgba(text_muted()))
-                        .hover(|h| h.bg(rgba(bg_surface())).text_color(rgba(text_secondary())))
+                        .hover(|h| h.bg(rgba(bg_surface())).text_color(rgba(text_primary())))
                 })
-                .text_xs()
+                .text_size(px(11.0))
                 .whitespace_nowrap()
                 .cursor(if draggable {
                     CursorStyle::OpenHand
@@ -510,28 +509,28 @@ impl TabGroupRenderer for StudioTabGroupSkin {
                 })
                 .when(droppable, |this| {
                     this.drag_over::<DragPanel>(|style, _, _, _| {
-                        style.bg(rgba(bg_surface_active()))
+                        style.bg(rgba(bg_surface()))
                     })
                     .on_drop(move |drag: &DragPanel, window, cx| {
                         group_for_drop.drop_panel(drag.clone(), Some(ix), true, window, cx);
                     })
                 });
 
-            if draggable {
-                tab = tab.child(icon(
-                    StudioIcon::Grip,
-                    11.0,
-                    if is_active { text_muted() } else { text_disabled() },
-                ));
-            }
-
+            // OpenSchematic TileHeader leading dot: red on active panel tab, muted dot on inactive
             tab = tab
-                .child(icon(
-                    p_icon,
-                    12.5,
-                    if is_active { text_secondary() } else { text_muted() },
-                ))
-                .child(title);
+                .child(
+                    div()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(if is_active {
+                            rgba(accent())
+                        } else {
+                            rgba(dot_color())
+                        }),
+                )
+                .child(title.to_uppercase());
 
             if closable {
                 tab = tab.child(
@@ -544,7 +543,7 @@ impl TabGroupRenderer for StudioTabGroupSkin {
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgba(bg_surface_hover())))
+                        .hover(|s| s.bg(rgba(bg_surface())))
                         .active(|s| s.opacity(0.75))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
@@ -564,8 +563,8 @@ impl TabGroupRenderer for StudioTabGroupSkin {
                         .left(px(0.0))
                         .right(px(0.0))
                         .bottom_0()
-                        .h(px(2.0))
-                        .bg(rgba(tab_active_indicator())),
+                        .h(px(1.5))
+                        .bg(rgba(accent())),
                 );
             }
 
@@ -617,7 +616,7 @@ impl TabGroupRenderer for StudioTabGroupSkin {
 
         div()
             .id(("flow-tab-bar", node_id))
-            .h(px(32.0))
+            .h(px(34.0))
             .w_full()
             .flex_shrink_0()
             .bg(rgba(bg_panel()))
@@ -682,9 +681,9 @@ impl TabGroupRenderer for StudioTabGroupSkin {
                 .w((to.size().width - px(8.0)).max(px(16.0)))
                 .h((to.size().height - px(8.0)).max(px(16.0)))
                 .rounded(px(8.0))
-                .bg(rgba(0x7c86ff28))
-                .border_2()
-                .border_color(rgba(0x9ca5ffcc))
+                .bg(rgba(accent_soft()))
+                .border_1()
+                .border_color(rgba(accent()))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -692,15 +691,15 @@ impl TabGroupRenderer for StudioTabGroupSkin {
                     div()
                         .px(px(10.0))
                         .py(px(4.0))
-                        .rounded(px(5.0))
+                        .rounded(px(6.0))
                         .bg(rgba(bg_overlay()))
                         .border_1()
                         .border_color(rgba(border_active()))
-                        .text_xs()
+                        .text_size(px(11.0))
                         .font_family(FONT_SANS)
-                        .font_weight(FontWeight::MEDIUM)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgba(text_primary()))
-                        .child(label),
+                        .child(label.to_uppercase()),
                 )
                 .into_any_element(),
         )

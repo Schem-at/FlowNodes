@@ -670,7 +670,7 @@ impl FlowStudioView {
         });
         let dock_area = create_studio_dock_area(window, cx);
         let initial_layout =
-            build_preset_layout(WorkspacePreset::Default, &graph_panel, &inspect_panel, &run_panel);
+            build_preset_layout(WorkspacePreset::Studio, &graph_panel, &inspect_panel, &run_panel);
         dock_area.update(cx, |area, cx| {
             area.set_center(initial_layout, window, cx);
         });
@@ -699,7 +699,7 @@ impl FlowStudioView {
             inspect_panel,
             run_panel,
             panel_visibility,
-            active_preset: Some(WorkspacePreset::Default),
+            active_preset: Some(WorkspacePreset::Studio),
             code_input,
             editor_node_ctx,
             editor_diag_summary: ScriptDiagnosticsSummary::default(),
@@ -2218,14 +2218,11 @@ impl FlowStudioView {
                             .id(SharedString::from(format!("{id_prefix}-cfg-{node_id}")))
                             .px_1p5()
                             .py(px(1.0))
-                            .rounded(px(3.0))
+                            .rounded(px(4.0))
                             .cursor_pointer()
-                            .bg(rgba(bg_surface()))
-                            .hover(|s| s.bg(rgba(bg_surface_hover())))
-                            .border_1()
-                            .border_color(rgba(border_control()))
-                            .text_xs()
-                            .text_color(rgba(text_secondary()))
+                            .hover(|s| s.bg(rgba(bg_surface())).text_color(rgba(text_primary())))
+                            .text_size(px(11.0))
+                            .text_color(rgba(text_muted()))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.focus_field_in_inspector(&nid_cfg, window, cx);
                             }))
@@ -2961,26 +2958,19 @@ impl FlowStudioView {
         };
 
         div()
-            .p_2()
-            .rounded(px(6.0))
-            .bg(rgba(bg_surface()))
-            .border_1()
-            .border_color(if is_overridden {
-                rgba(border_strong())
-            } else {
-                rgba(border_subtle())
-            })
+            .py(px(6.0))
             .flex()
             .flex_col()
             .gap_1p5()
             .child(header_row)
             .children(field.description.as_ref().filter(|d| !d.is_empty()).map(|d| {
                 div()
-                    .text_xs()
+                    .text_size(px(11.5))
                     .text_color(rgba(text_muted()))
                     .child(d.clone())
             }))
             .child(control)
+            .child(div().pt(px(4.0)).child(dashed_rule(border_subtle())))
             .into_any_element()
     }
 
@@ -3007,40 +2997,44 @@ impl FlowStudioView {
              on_click: ClickCb| {
                 div()
                     .id(id)
-                    .h(px(24.0))
-                    .px(px(7.0))
-                    .rounded(px(5.0))
+                    .h(px(28.0))
+                    .px(px(9.0))
+                    .rounded(px(4.0))
                     .cursor_pointer()
                     .whitespace_nowrap()
                     .flex()
                     .items_center()
-                    .gap(px(4.5))
+                    .gap(px(5.0))
                     .bg(if active {
-                        rgba(bg_surface_active())
+                        rgba(accent_invert_bg())
                     } else {
                         rgba(0x00000000)
                     })
                     .hover(move |s| {
                         if active {
-                            s.bg(rgba(bg_surface_active()))
+                            s.bg(rgba(accent_invert_bg()))
                         } else {
-                            s.bg(rgba(bg_surface_hover())).text_color(rgba(text_primary()))
+                            s.text_color(rgba(text_primary()))
                         }
                     })
-                    .active(|s| s.opacity(0.82))
-                    .text_xs()
+                    .active(|s| s.opacity(0.85))
+                    .text_size(px(12.0))
                     .font_weight(if active {
-                        gpui::FontWeight::MEDIUM
+                        gpui::FontWeight::SEMIBOLD
                     } else {
-                        gpui::FontWeight::NORMAL
+                        gpui::FontWeight::MEDIUM
                     })
                     .text_color(if active {
-                        rgba(text_primary())
+                        rgba(accent_invert_text())
                     } else {
-                        rgba(text_muted())
+                        rgba(text_secondary())
                     })
                     .on_click(move |ev, win, app| on_click(ev, win, app))
-                    .child(icon(ic, 12.5, if active { text_primary() } else { text_muted() }))
+                    .child(icon(
+                        ic,
+                        12.0,
+                        if active { accent_invert_text() } else { text_muted() },
+                    ))
                     .child(label)
             };
 
@@ -3048,15 +3042,15 @@ impl FlowStudioView {
             div()
                 .flex_shrink_0()
                 .w(px(1.0))
-                .h(px(18.0))
+                .h(px(16.0))
                 .bg(rgba(border_subtle()))
         };
 
         div()
-            .h(px(48.0))
+            .h(px(46.0))
             .w_full()
-            .px_3()
-            .bg(rgba(bg_panel()))
+            .px(px(16.0))
+            .bg(rgba(bg_app()))
             .border_b_1()
             .border_color(rgba(border_subtle()))
             .flex()
@@ -3064,57 +3058,19 @@ impl FlowStudioView {
             .justify_between()
             .gap_2()
             .child(
-                // Left: quiet back icon, flow identity + dirty dot, sleek Examples menu
+                // Left: script identity (red unsaved dot + 13.5px semibold title) + Examples menu
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(10.0))
                     .min_w_0()
                     .flex_shrink(1.0)
-                    .children(web_mode.then(|| {
-                        toolbar_icon_btn(
-                            "btn-web-back",
-                            StudioIcon::ArrowLeft,
-                            true,
-                            false,
-                            cx.listener(|_, _, _, _| {
-                                #[cfg(target_arch = "wasm32")]
-                                crate::host::navigate("/");
-                            }),
-                        )
-                    }))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(7.0))
-                            .max_w(px(190.0))
-                            .child(
-                                div()
-                                    .w(px(24.0))
-                                    .h(px(24.0))
-                                    .flex_shrink_0()
-                                    .rounded(px(6.0))
-                                    .bg(rgba(bg_surface()))
-                                    .border_1()
-                                    .border_color(rgba(border_control()))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon(StudioIcon::Layers, 13.0, text_primary())),
-                            )
-                            .child(
-                                div()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_sm()
-                                    .text_color(rgba(text_primary()))
-                                    .truncate()
-                                    .child(if web_mode && !self.flow.name.is_empty() {
-                                        self.flow.name.clone()
-                                    } else {
-                                        "Flow Studio".to_owned()
-                                    }),
-                            )
+                            .max_w(px(210.0))
                             .children((self.dirty && web_mode).then(|| {
                                 div()
                                     .w(px(6.0))
@@ -3122,42 +3078,58 @@ impl FlowStudioView {
                                     .flex_shrink_0()
                                     .rounded_full()
                                     .bg(rgba(semantic_modified()))
-                            })),
+                            }))
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_size(px(13.5))
+                                    .text_color(rgba(text_primary()))
+                                    .truncate()
+                                    .child(if web_mode && !self.flow.name.is_empty() {
+                                        self.flow.name.clone()
+                                    } else {
+                                        "New script".to_owned()
+                                    }),
+                            ),
                     )
                     .children(has_samples.then(divider))
                     .children(has_samples.then(|| {
                         div()
                             .id("btn-examples-menu")
-                            .h(px(28.0))
-                            .px(px(9.0))
+                            .h(px(32.0))
+                            .px(px(10.0))
                             .flex_shrink_0()
                             .rounded(px(6.0))
                             .cursor_pointer()
                             .border_1()
                             .bg(if examples_open {
-                                rgba(bg_surface_active())
+                                rgba(accent_invert_bg())
                             } else {
-                                rgba(bg_surface())
+                                rgba(bg_panel())
                             })
                             .border_color(if examples_open {
-                                rgba(border_active())
+                                rgba(accent_invert_bg())
                             } else {
-                                rgba(border_control())
+                                rgba(border_subtle())
                             })
-                            .hover(|s| {
-                                s.bg(rgba(bg_surface_hover()))
-                                    .border_color(rgba(border_strong()))
-                                    .text_color(rgba(text_primary()))
+                            .hover(move |s| {
+                                if examples_open {
+                                    s.bg(rgba(accent_invert_bg()))
+                                } else {
+                                    s.border_color(rgba(border_active()))
+                                        .text_color(rgba(text_primary()))
+                                }
                             })
-                            .active(|s| s.opacity(0.82))
+                            .active(|s| s.opacity(0.85))
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
-                            .text_xs()
+                            .gap(px(6.0))
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(if examples_open {
-                                rgba(text_primary())
+                                rgba(accent_invert_text())
                             } else {
-                                rgba(text_secondary())
+                                rgba(text_primary())
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.examples_menu_open = !this.examples_menu_open;
@@ -3175,7 +3147,7 @@ impl FlowStudioView {
                                 },
                                 12.0,
                                 if examples_open {
-                                    text_primary()
+                                    accent_invert_text()
                                 } else {
                                     text_muted()
                                 },
@@ -3183,7 +3155,7 @@ impl FlowStudioView {
                     })),
             )
             .child(
-                // Center + Right: crisp icon-first canvas controls, layout switcher, and elevated Run cluster
+                // Center + Right: OpenSchematic 32px controls, Segmented layout switcher, and ONE red Run CTA
                 div()
                     .flex()
                     .items_center()
@@ -3199,37 +3171,36 @@ impl FlowStudioView {
                             .overflow_hidden()
                             .min_w_0()
                             .child(
-                                // Primary Add Node pill
+                                // Secondary + Node button
                                 div()
                                     .id("btn-add-node")
-                                    .h(px(28.0))
+                                    .h(px(32.0))
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .px(px(10.0))
+                                    .px(px(11.0))
                                     .rounded(px(6.0))
                                     .cursor_pointer()
                                     .border_1()
                                     .bg(if self.add_menu.is_some() {
                                         rgba(accent_invert_bg())
                                     } else {
-                                        rgba(bg_surface())
+                                        rgba(bg_panel())
                                     })
-                                    .hover(|s| {
-                                        s.bg(rgba(bg_surface_hover()))
-                                            .border_color(rgba(border_strong()))
-                                            .text_color(rgba(text_primary()))
-                                    })
-                                    .active(|s| s.opacity(0.82))
                                     .border_color(if self.add_menu.is_some() {
                                         rgba(accent_invert_bg())
                                     } else {
-                                        rgba(border_control())
+                                        rgba(border_subtle())
                                     })
+                                    .hover(|s| {
+                                        s.border_color(rgba(border_active()))
+                                            .text_color(rgba(text_primary()))
+                                    })
+                                    .active(|s| s.opacity(0.85))
                                     .flex()
                                     .items_center()
                                     .gap(px(5.0))
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(if self.add_menu.is_some() {
                                         rgba(accent_invert_text())
                                     } else {
@@ -3253,7 +3224,7 @@ impl FlowStudioView {
                                     }))
                                     .child(icon(
                                         StudioIcon::Plus,
-                                        13.0,
+                                        12.5,
                                         if self.add_menu.is_some() {
                                             accent_invert_text()
                                         } else {
@@ -3263,15 +3234,9 @@ impl FlowStudioView {
                                     .child("Node"),
                             )
                             .child(
-                                // Compact icon-only Undo / Redo segmented pill
+                                // Ghost Undo / Redo / Fit / Snap icon controls
                                 div()
                                     .flex_shrink_0()
-                                    .h(px(28.0))
-                                    .p(px(2.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgba(bg_inset()))
-                                    .border_1()
-                                    .border_color(rgba(border_subtle()))
                                     .flex()
                                     .items_center()
                                     .gap(px(2.0))
@@ -3292,21 +3257,7 @@ impl FlowStudioView {
                                         cx.listener(|this, _, _, cx| {
                                             this.canvas.update(cx, |c, cx| c.redo(cx));
                                         }),
-                                    )),
-                            )
-                            .child(
-                                // Compact icon-only Fit / Snap pill
-                                div()
-                                    .flex_shrink_0()
-                                    .h(px(28.0))
-                                    .p(px(2.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgba(bg_inset()))
-                                    .border_1()
-                                    .border_color(rgba(border_subtle()))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.0))
+                                    ))
                                     .child(toolbar_seg_icon(
                                         "btn-fit",
                                         StudioIcon::Fit,
@@ -3336,23 +3287,21 @@ impl FlowStudioView {
                                     StudioIcon::Merge,
                                     "Merge",
                                     true,
-                                    true,
+                                    false,
                                     cx.listener(|this, _, _, cx| this.merge_selected_nodes(cx)),
                                 )
                             }))
                             .child(divider())
                             .child(
-                                // Visual dock workspace layout switcher (Tabbed | Split | Studio)
+                                // OpenSchematic Segmented layout switcher (surface-muted track, ink active pill)
                                 div()
                                     .flex_shrink_0()
-                                    .h(px(28.0))
+                                    .h(px(32.0))
                                     .flex()
                                     .items_center()
                                     .p(px(2.0))
                                     .rounded(px(6.0))
                                     .bg(rgba(bg_inset()))
-                                    .border_1()
-                                    .border_color(rgba(border_subtle()))
                                     .gap(px(2.0))
                                     .child(layout_seg_btn(
                                         "btn-layout-default",
@@ -3504,19 +3453,37 @@ impl FlowStudioView {
                                 },
                             )
                             .child(
-                                // Auto-run with real pill toggle switch
+                                // OpenSchematic pressed Chip for Auto-run (ink fill when ON, never green or red)
                                 div()
                                     .id("btn-autorun")
-                                    .h(px(28.0))
-                                    .px(px(8.0))
-                                    .rounded(px(7.0))
+                                    .h(px(32.0))
+                                    .px(px(11.0))
+                                    .rounded(px(6.0))
                                     .flex_shrink_0()
                                     .cursor_pointer()
+                                    .border_1()
+                                    .bg(if self.auto_run {
+                                        rgba(accent_invert_bg())
+                                    } else {
+                                        rgba(bg_panel())
+                                    })
+                                    .border_color(if self.auto_run {
+                                        rgba(accent_invert_bg())
+                                    } else {
+                                        rgba(border_subtle())
+                                    })
+                                    .hover(|s| s.border_color(rgba(border_active())))
+                                    .active(|s| s.opacity(0.85))
                                     .flex()
                                     .items_center()
-                                    .gap(px(7.0))
-                                    .hover(|s| s.bg(rgba(bg_surface())))
-                                    .active(|s| s.opacity(0.85))
+                                    .gap(px(6.0))
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if self.auto_run {
+                                        rgba(accent_invert_text())
+                                    } else {
+                                        rgba(text_secondary())
+                                    })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.auto_run = !this.auto_run;
                                         this.status = if this.auto_run {
@@ -3533,89 +3500,52 @@ impl FlowStudioView {
                                     }))
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(if self.auto_run {
-                                                gpui::FontWeight::MEDIUM
-                                            } else {
-                                                gpui::FontWeight::NORMAL
-                                            })
-                                            .text_color(if self.auto_run {
-                                                rgba(text_primary())
-                                            } else {
-                                                rgba(text_muted())
-                                            })
-                                            .child("Auto"),
-                                    )
-                                    .child(
-                                        // Pill switch track + sliding white thumb knob
-                                        div()
-                                            .w(px(30.0))
-                                            .h(px(16.0))
+                                            .w(px(5.5))
+                                            .h(px(5.5))
                                             .rounded_full()
-                                            .p(px(2.0))
-                                            .border_1()
-                                            .border_color(if self.auto_run {
-                                                rgba(0x4ade8066)
-                                            } else {
-                                                rgba(border_control())
-                                            })
                                             .bg(if self.auto_run {
-                                                rgba(0x16a34aff)
+                                                rgba(accent_invert_text())
                                             } else {
-                                                rgba(switch_off_track())
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .when(self.auto_run, |s| s.justify_end())
-                                            .child(
-                                                div()
-                                                    .w(px(10.0))
-                                                    .h(px(10.0))
-                                                    .rounded_full()
-                                                    .bg(rgba(switch_knob()))
-                                                    .shadow_sm(),
-                                            ),
-                                    ),
+                                                rgba(dot_color())
+                                            }),
+                                    )
+                                    .child("Auto"),
                             )
                             .child(
-                                // Hero Run Flow CTA button
+                                // The ONE primary red CTA button on screen (OpenSchematic accent-solid #e02c00)
                                 div()
                                     .id("btn-run-flow")
-                                    .h(px(30.0))
+                                    .h(px(32.0))
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .px(px(13.0))
-                                    .rounded(px(7.0))
+                                    .px(px(14.0))
+                                    .rounded(px(6.0))
                                     .cursor_pointer()
-                                    .border_1()
                                     .bg(if self.is_running {
-                                        rgba(0x2a2518ff)
+                                        rgba(accent_soft())
                                     } else {
-                                        rgba(0x16a34aff)
+                                        rgba(semantic_run_bg())
                                     })
-                                    .border_color(if self.is_running {
-                                        rgba(semantic_warn())
-                                    } else {
-                                        rgba(0x4ade8077)
+                                    .when(self.is_running, |s| {
+                                        s.border_1().border_color(rgba(accent()))
                                     })
                                     .hover(|s| {
                                         if self.is_running {
-                                            s.bg(rgba(0x332c1bff))
+                                            s.bg(rgba(accent_soft()))
                                         } else {
-                                            s.bg(rgba(0x1db954ff)).border_color(rgba(0x86efac99))
+                                            s.bg(rgba(semantic_run_hover()))
                                         }
                                     })
-                                    .active(|s| s.opacity(0.85))
-                                    .shadow_sm()
+                                    .active(|s| s.opacity(0.88))
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .text_xs()
+                                    .text_size(px(12.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(if self.is_running {
-                                        rgba(0xfde68aff)
+                                        rgba(accent_ink())
                                     } else {
-                                        rgba(0xffffffff)
+                                        rgba(semantic_run_text())
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.run_current_flow(window, cx)
@@ -3626,17 +3556,17 @@ impl FlowStudioView {
                                         } else {
                                             StudioIcon::Play
                                         },
-                                        12.5,
+                                        12.0,
                                         if self.is_running {
-                                            0xfbbf24ff
+                                            accent_ink()
                                         } else {
-                                            0xffffffff
+                                            semantic_run_text()
                                         },
                                     ))
                                     .child(if self.is_running {
                                         "Running..."
                                     } else {
-                                        "Run Flow"
+                                        "Run"
                                     }),
                             ),
                     ),
@@ -4567,7 +4497,7 @@ impl FlowStudioView {
                                     .rounded_full()
                                     .p(px(2.0))
                                     .bg(if cur {
-                                        rgba(0x16a34aff)
+                                        rgba(switch_on_track())
                                     } else {
                                         rgba(switch_off_track())
                                     })
@@ -5036,23 +4966,17 @@ impl FlowStudioView {
                 let target_id = node_id.clone();
                 div()
                     .id(SharedString::from(format!("ov-{id_prefix}-{node_id}")))
-                    .px_2()
-                    .py_1()
-                    .rounded(px(5.0))
+                    .h(px(32.0))
+                    .px(px(6.0))
+                    .rounded(px(4.0))
                     .cursor_pointer()
-                    .bg(rgba(bg_surface()))
-                    .hover(|s| {
-                        s.bg(rgba(bg_surface_hover()))
-                            .border_color(rgba(border_strong()))
-                    })
-                    .active(|s| s.opacity(0.82))
-                    .border_1()
-                    .border_color(rgba(border_subtle()))
+                    .hover(|s| s.bg(rgba(bg_surface())))
+                    .active(|s| s.opacity(0.85))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .text_xs()
+                    .text_size(px(12.0))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.focus_field_in_inspector(&target_id, window, cx);
                     }))
@@ -5060,7 +4984,7 @@ impl FlowStudioView {
                         div()
                             .flex()
                             .items_center()
-                            .gap_1p5()
+                            .gap(px(8.0))
                             .overflow_hidden()
                             .child(
                                 div()
@@ -5080,9 +5004,21 @@ impl FlowStudioView {
                     .child(
                         div()
                             .font_family(FONT_MONO)
+                            .text_size(px(11.5))
                             .text_color(rgba(text_muted()))
                             .child(sub),
                     )
+            };
+
+            let interleave_dashed = |rows: Vec<gpui::Stateful<gpui::Div>>| -> Vec<gpui::AnyElement> {
+                let mut out = Vec::with_capacity(rows.len() * 2);
+                for (i, row) in rows.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(dashed_rule(border_subtle()));
+                    }
+                    out.push(row.into_any_element());
+                }
+                out
             };
 
             let input_chips: Vec<_> = self
@@ -5098,6 +5034,7 @@ impl FlowStudioView {
                     build_focus_chip("in", n.id.clone(), n.label(), PIGMENT_NUMBER, sub)
                 })
                 .collect();
+            let input_count = input_chips.len();
 
             let code_chips: Vec<_> = self
                 .flow
@@ -5115,6 +5052,7 @@ impl FlowStudioView {
                     )
                 })
                 .collect();
+            let code_count = code_chips.len();
 
             let output_chips: Vec<_> = self
                 .flow
@@ -5131,14 +5069,36 @@ impl FlowStudioView {
                     build_focus_chip("out", n.id.clone(), n.label(), PIGMENT_STRING, sub)
                 })
                 .collect();
+            let output_count = output_chips.len();
+
+            let section_heading = |title: &'static str, count: usize| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .pb(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgba(text_muted()))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgba(text_muted()))
+                            .child(format!("{count}")),
+                    )
+            };
 
             return div()
                 .id("inspector-overview-scroll")
                 .flex_1()
-                .p_3()
+                .p(px(16.0))
                 .flex()
                 .flex_col()
-                .gap_3()
+                .gap(px(12.0))
                 .overflow_y_scroll()
                 .child(
                     div()
@@ -5147,54 +5107,44 @@ impl FlowStudioView {
                         .gap_1()
                         .child(
                             div()
-                                .text_sm()
+                                .text_size(px(13.5))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(rgba(text_primary()))
                                 .child(self.flow.name.clone()),
                         )
-                        .child(div().text_xs().text_color(rgba(text_secondary())).child(desc)),
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgba(text_secondary()))
+                                .child(desc),
+                        ),
                 )
-                .children((!input_chips.is_empty()).then(|| {
+                .children((input_count > 0).then(|| {
                     div()
                         .flex()
                         .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgba(text_muted()))
-                                .child(format!("INPUTS ({})", input_chips.len())),
-                        )
-                        .children(input_chips)
+                        .gap(px(2.0))
+                        .child(dashed_rule(border_subtle()))
+                        .child(div().pt(px(8.0)).child(section_heading("INPUTS", input_count)))
+                        .children(interleave_dashed(input_chips))
                 }))
-                .children((!code_chips.is_empty()).then(|| {
+                .children((code_count > 0).then(|| {
                     div()
                         .flex()
                         .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgba(text_muted()))
-                                .child(format!("SCRIPTS ({})", code_chips.len())),
-                        )
-                        .children(code_chips)
+                        .gap(px(2.0))
+                        .child(dashed_rule(border_subtle()))
+                        .child(div().pt(px(8.0)).child(section_heading("SCRIPTS", code_count)))
+                        .children(interleave_dashed(code_chips))
                 }))
-                .children((!output_chips.is_empty()).then(|| {
+                .children((output_count > 0).then(|| {
                     div()
                         .flex()
                         .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgba(text_muted()))
-                                .child(format!("OUTPUTS ({})", output_chips.len())),
-                        )
-                        .children(output_chips)
+                        .gap(px(2.0))
+                        .child(dashed_rule(border_subtle()))
+                        .child(div().pt(px(8.0)).child(section_heading("OUTPUTS", output_count)))
+                        .children(interleave_dashed(output_chips))
                 }))
                 .into_any_element();
         }
@@ -6661,7 +6611,7 @@ impl FlowStudioView {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.run_current_flow(window, cx)
                                 }))
-                                .child(if self.is_running { "Running..." } else { "Run Flow" }),
+                                .child(if self.is_running { "Running..." } else { "Run" }),
                         ),
                 );
             }
@@ -7000,25 +6950,21 @@ impl FlowStudioView {
                     let sec_id = section.id.clone();
                     Some(
                         div()
-                            .p_2()
-                            .rounded(px(6.0))
-                            .bg(rgba(bg_inset()))
-                            .border_1()
-                            .border_color(rgba(border_subtle()))
                             .flex()
                             .flex_col()
-                            .gap_2()
+                            .gap_1()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .pt(px(2.0))
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(px(11.0))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgba(text_primary()))
-                                            .child(section.label.clone()),
+                                            .text_color(rgba(text_muted()))
+                                            .child(section.label.to_uppercase()),
                                     )
                                     .when(show_edit_group, |el| {
                                         el.child(
@@ -7028,14 +6974,14 @@ impl FlowStudioView {
                                                 )))
                                                 .px_1p5()
                                                 .py(px(1.0))
-                                                .rounded(px(3.0))
+                                                .rounded(px(4.0))
                                                 .cursor_pointer()
-                                                .bg(rgba(bg_surface()))
-                                                .hover(|s| s.bg(rgba(bg_surface_hover())))
-                                                .border_1()
-                                                .border_color(rgba(border_control()))
-                                                .text_xs()
-                                                .text_color(rgba(text_secondary()))
+                                                .hover(|s| {
+                                                    s.bg(rgba(bg_surface()))
+                                                        .text_color(rgba(text_primary()))
+                                                })
+                                                .text_size(px(11.0))
+                                                .text_color(rgba(text_muted()))
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         this.canvas.update(cx, |c, cx| {
@@ -7270,12 +7216,12 @@ impl FlowStudioView {
                                     .p(px(2.0))
                                     .border_1()
                                     .border_color(if self.auto_run {
-                                        rgba(0x4ade8066)
+                                        rgba(switch_on_track())
                                     } else {
-                                        rgba(border_control())
+                                        rgba(border_subtle())
                                     })
                                     .bg(if self.auto_run {
-                                        rgba(0x16a34aff)
+                                        rgba(switch_on_track())
                                     } else {
                                         rgba(switch_off_track())
                                     })
@@ -7287,47 +7233,55 @@ impl FlowStudioView {
                                             .w(px(10.0))
                                             .h(px(10.0))
                                             .rounded_full()
-                                            .bg(rgba(switch_knob()))
-                                            .shadow_sm(),
+                                            .bg(rgba(switch_knob())),
                                     ),
                             ),
                     )
                     .child(
                         div()
                             .id("fp-btn-run")
-                            .h(px(28.0))
-                            .px(px(11.0))
+                            .h(px(32.0))
+                            .px(px(12.0))
                             .rounded(px(6.0))
                             .cursor_pointer()
-                            .border_1()
                             .bg(if self.is_running {
-                                rgba(0x2a2518ff)
+                                rgba(accent_soft())
                             } else {
-                                rgba(0x16a34aff)
+                                rgba(semantic_run_bg())
                             })
-                            .border_color(if self.is_running {
-                                rgba(semantic_warn())
-                            } else {
-                                rgba(0x4ade8077)
+                            .when(self.is_running, |s| {
+                                s.border_1().border_color(rgba(accent()))
                             })
                             .hover(|s| {
                                 if self.is_running {
-                                    s.bg(rgba(0x332c1bff))
+                                    s.bg(rgba(accent_soft()))
                                 } else {
-                                    s.bg(rgba(0x1db954ff))
+                                    s.bg(rgba(semantic_run_hover()))
                                 }
                             })
                             .flex()
                             .items_center()
                             .gap(px(5.0))
-                            .text_xs()
+                            .text_size(px(12.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgba(0xffffffff))
+                            .text_color(if self.is_running {
+                                rgba(accent_ink())
+                            } else {
+                                rgba(semantic_run_text())
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.run_current_flow(window, cx);
                             }))
-                            .child(icon(StudioIcon::Play, 11.0, 0xffffffff))
-                            .child(if self.is_running { "Updating..." } else { "Run Flow" }),
+                            .child(icon(
+                                StudioIcon::Play,
+                                11.0,
+                                if self.is_running {
+                                    accent_ink()
+                                } else {
+                                    semantic_run_text()
+                                },
+                            ))
+                            .child(if self.is_running { "Running..." } else { "Run" }),
                     )
                     .child(toolbar_btn_with_icon(
                         "fp-toggle-inputs",
@@ -7490,6 +7444,7 @@ impl FlowStudioView {
         let iface = self.flow.normalized_interface();
         let inputs_collapsed = self.run_inputs_collapsed;
         let input_els = self.render_input_widgets("run", true, cx);
+        let has_inputs = !input_els.is_empty();
 
         let total_inputs = self.flow.nodes.iter().filter(|n| n.is_field_node()).count();
 
@@ -7505,68 +7460,80 @@ impl FlowStudioView {
         if let Some(res) = &self.last_run {
             let stats_banner = if let Some(stats) = &res.stats {
                 format!(
-                    "{} nodes • {:.1}ms run • {:.1}ms total",
+                    "{} nodes · {:.1}ms run · {:.1}ms total",
                     stats.node_count, stats.run_ms, stats.total_ms
                 )
             } else {
                 format!("Runner: {}", res.runner_label)
             };
 
+            let dot_col = if self.is_running {
+                accent()
+            } else if res.success {
+                semantic_ok()
+            } else {
+                semantic_err()
+            };
+
             container = container
                 .child(
+                    // Plain Artisan caption run-summary line (no green tinted box)
                     div()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded(px(6.0))
-                        .bg(if res.success {
-                            rgba(semantic_ok_bg())
-                        } else {
-                            rgba(semantic_err_bg())
-                        })
-                        .border_1()
-                        .border_color(if self.is_running {
-                            rgba(semantic_warn())
-                        } else if res.success {
-                            rgba(semantic_ok_border())
-                        } else {
-                            rgba(semantic_err_border())
-                        })
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .text_xs()
-                        .text_color(rgba(text_primary()))
+                        .text_size(px(11.5))
                         .child(
                             div()
-                                .font_family(FONT_MONO)
-                                .truncate()
-                                .child(stats_banner),
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(rgba(dot_col)),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_color(if res.success {
+                                            rgba(text_secondary())
+                                        } else {
+                                            rgba(semantic_err_text())
+                                        })
+                                        .truncate()
+                                        .child(stats_banner),
+                                ),
                         )
                         .children(self.is_running.then(|| {
                             div()
                                 .px_1p5()
-                                .py_0p5()
-                                .rounded(px(3.0))
-                                .bg(rgba(bg_surface_active()))
-                                .border_1()
-                                .border_color(rgba(semantic_warn()))
-                                .text_xs()
-                                .text_color(rgba(text_primary()))
-                                .child("Updating...")
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(rgba(accent_soft()))
+                                .text_size(px(11.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgba(accent_ink()))
+                                .child("Running...")
                         })),
                 )
                 .children(res.error.as_ref().map(|err| {
                     div()
-                        .p_2()
+                        .p(px(10.0))
                         .rounded(px(6.0))
                         .bg(rgba(semantic_err_bg()))
                         .border_1()
                         .border_color(rgba(semantic_err_border()))
-                        .text_xs()
+                        .text_size(px(12.0))
                         .text_color(rgba(semantic_err_text()))
                         .child(err.clone())
-                }));
+                }))
+                .child(dashed_rule(border_subtle()));
         }
 
         // Inputs section (collapsible so the 3D viewer / outputs can expand freely)
@@ -7592,17 +7559,22 @@ impl FlowStudioView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
-                                    .text_xs()
+                                    .gap(px(6.0))
+                                    .text_size(px(11.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgba(text_muted()))
                                     .child(if inputs_collapsed { "›" } else { "↓" })
-                                    .child(format!("INPUTS ({total_inputs})")),
+                                    .child("INPUTS")
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::NORMAL)
+                                            .child(format!("{total_inputs}")),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(rgba(text_disabled()))
+                                    .text_size(px(11.0))
+                                    .text_color(rgba(text_muted()))
                                     .child(if inputs_collapsed { "Show" } else { "Hide" }),
                             ),
                     )
@@ -7612,7 +7584,7 @@ impl FlowStudioView {
             );
         }
 
-        // 2. Grouped OUTPUTS (live viewer + output pills, or declared outputs pre-run)
+        // 2. Grouped OUTPUTS (live viewer + OpenSchematic Chip tabs, or declared outputs pre-run)
         if let Some(res) = &self.last_run {
             let output_pills: Vec<_> = res
                 .output_viewers
@@ -7623,35 +7595,34 @@ impl FlowStudioView {
                     let d_clone = data.clone();
                     div()
                         .id(SharedString::from(format!("out-pill-{key}")))
-                        .px_2()
-                        .py_1()
-                        .rounded(px(5.0))
+                        .h(px(30.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
                         .cursor_pointer()
                         .border_1()
                         .bg(if is_sel {
                             rgba(accent_invert_bg())
                         } else {
-                            rgba(bg_surface())
+                            rgba(bg_panel())
                         })
-                        .hover(|s| {
+                        .hover(move |s| {
                             if is_sel {
                                 s.bg(rgba(accent_invert_bg()))
                             } else {
-                                s.bg(rgba(bg_surface_hover()))
+                                s.border_color(rgba(border_active()))
                             }
                         })
-                        .active(|s| s.opacity(0.82))
+                        .active(|s| s.opacity(0.85))
                         .border_color(if is_sel {
                             rgba(accent_invert_bg())
                         } else {
-                            rgba(border_control())
+                            rgba(border_subtle())
                         })
-                        .text_xs()
-                        .font_weight(if is_sel {
-                            gpui::FontWeight::SEMIBOLD
-                        } else {
-                            gpui::FontWeight::NORMAL
-                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(11.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(if is_sel {
                             rgba(accent_invert_text())
                         } else {
@@ -7664,27 +7635,45 @@ impl FlowStudioView {
                             });
                             cx.notify();
                         }))
-                        .child(format!("{key} ({})", data.kind_label()))
+                        .child(key.clone())
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::NORMAL)
+                                .text_color(if is_sel {
+                                    rgba(accent_invert_text())
+                                } else {
+                                    rgba(text_muted())
+                                })
+                                .child(data.kind_label()),
+                        )
                 })
                 .collect();
 
             container = container
                 .child(
                     div()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(rgba(border_subtle()))
                         .flex()
                         .flex_col()
                         .gap_2()
+                        .when(has_inputs, |el| el.child(dashed_rule(border_subtle())))
                         .child(
                             div()
-                                .text_xs()
+                                .pt(px(2.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(11.0))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(rgba(text_muted()))
-                                .child(format!("OUTPUTS ({})", res.output_viewers.len())),
+                                .child("OUTPUTS")
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::NORMAL)
+                                        .child(format!("{}", res.output_viewers.len())),
+                                ),
                         )
-                        .child(div().flex().flex_wrap().gap_1().children(output_pills))
+                        .child(div().flex().flex_wrap().gap(px(6.0)).children(output_pills))
                         .child(div().flex_1().child(self.viewer_panel.clone())),
                 )
                 .children((!res.logs.is_empty()).then(|| {
@@ -7810,7 +7799,7 @@ impl FlowStudioView {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.run_current_flow(window, cx)
                                     }))
-                                    .child(if self.is_running { "Running..." } else { "Run Flow" }),
+                                    .child(if self.is_running { "Running..." } else { "Run" }),
                             ),
                     ),
             );
@@ -8265,21 +8254,80 @@ impl Render for FlowStudioView {
                     .overflow_hidden()
                     .child(self.dock_area.clone()),
             )
-            .child(
+            .child({
+                let status_dot = match &self.last_run {
+                    Some(r) if r.success => Some(semantic_ok()),
+                    Some(_) => Some(semantic_err()),
+                    None => None,
+                };
+                let kbd_hint = |key: &'static str, label: &'static str| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .h(px(20.0))
+                                .px(px(5.0))
+                                .rounded(px(4.0))
+                                .bg(rgba(bg_panel()))
+                                .border_1()
+                                .border_color(rgba(border_subtle()))
+                                .flex()
+                                .items_center()
+                                .text_size(px(10.5))
+                                .text_color(rgba(text_muted()))
+                                .child(key),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgba(text_muted()))
+                                .child(label),
+                        )
+                };
                 div()
-                    .h(px(28.0))
-                    .px_3()
-                    .bg(rgba(bg_panel()))
+                    .h(px(30.0))
+                    .px(px(16.0))
+                    .bg(rgba(bg_app()))
                     .border_t_1()
                     .border_color(rgba(border_subtle()))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .text_xs()
+                    .text_size(px(11.5))
                     .text_color(rgba(text_muted()))
-                    .child(SharedString::from(self.status.clone()))
-                    .child("Drag: pan • Wheel / pinch: zoom • Shift+drag: select • F: frame • Right-click: add node • Alt+drag: cut wires"),
-            )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .min_w_0()
+                            .children(status_dot.map(|c| {
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(rgba(c))
+                            }))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .child(SharedString::from(self.status.clone())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .flex_shrink_0()
+                            .child(kbd_hint("Space", "Pan"))
+                            .child(kbd_hint("F", "Frame"))
+                            .child(kbd_hint("⌘↵", "Run")),
+                    )
+            })
             .children(add_palette)
             .children(examples_menu)
     }
@@ -8295,28 +8343,34 @@ fn toolbar_seg_icon(
     let fg = if !enabled {
         text_disabled()
     } else if active {
-        semantic_ok()
+        accent_invert_text()
     } else {
         text_secondary()
     };
     let el = div()
         .id(id)
-        .w(px(26.0))
-        .h(px(24.0))
-        .rounded(px(4.5))
+        .w(px(32.0))
+        .h(px(32.0))
+        .rounded(px(6.0))
         .flex()
         .items_center()
         .justify_center()
         .bg(if active {
-            rgba(bg_surface_active())
+            rgba(accent_invert_bg())
         } else {
             rgba(0x00000000)
         })
-        .child(icon(which, 13.5, fg));
+        .child(icon(which, 14.0, fg));
     if enabled {
         el.cursor_pointer()
-            .hover(|s| s.bg(rgba(bg_surface_hover())))
-            .active(|s| s.opacity(0.78))
+            .hover(move |s| {
+                if active {
+                    s.bg(rgba(accent_invert_bg()))
+                } else {
+                    s.bg(rgba(bg_surface()))
+                }
+            })
+            .active(|s| s.opacity(0.8))
             .on_click(on_click)
     } else {
         el
@@ -8333,24 +8387,18 @@ fn toolbar_icon_btn(
     let fg = if !enabled {
         text_disabled()
     } else if active {
-        text_primary()
+        accent_invert_text()
     } else {
         text_secondary()
     };
     let el = div()
         .id(id)
-        .w(px(28.0))
-        .h(px(28.0))
+        .w(px(32.0))
+        .h(px(32.0))
         .flex_shrink_0()
         .rounded(px(6.0))
-        .border_1()
-        .border_color(if active {
-            rgba(border_active())
-        } else {
-            rgba(0x00000000)
-        })
         .bg(if active {
-            rgba(bg_surface_active())
+            rgba(accent_invert_bg())
         } else {
             rgba(0x00000000)
         })
@@ -8360,7 +8408,13 @@ fn toolbar_icon_btn(
         .child(icon(which, 14.0, fg));
     if enabled {
         el.cursor_pointer()
-            .hover(|s| s.bg(rgba(bg_surface())).border_color(rgba(border_control())))
+            .hover(move |s| {
+                if active {
+                    s.bg(rgba(accent_invert_bg()))
+                } else {
+                    s.bg(rgba(bg_surface()))
+                }
+            })
             .active(|s| s.opacity(0.8))
             .on_click(on_click)
     } else {
@@ -8377,51 +8431,52 @@ fn toolbar_btn_with_icon(
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
-        rgba(bg_surface_active())
+        rgba(accent_invert_bg())
     } else if enabled {
-        rgba(bg_surface())
+        rgba(bg_panel())
     } else {
         rgba(bg_panel())
     };
     let border = if active {
-        rgba(border_active())
-    } else if enabled {
-        rgba(border_control())
+        rgba(accent_invert_bg())
     } else {
         rgba(border_subtle())
     };
     let fg = if active {
-        text_primary()
+        accent_invert_text()
     } else if enabled {
-        text_secondary()
+        text_primary()
     } else {
         text_disabled()
     };
     let el = div()
         .id(id)
-        .h(px(28.0))
+        .h(px(32.0))
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px(px(9.0))
+        .px(px(11.0))
         .rounded(px(6.0))
         .border_1()
         .border_color(border)
         .bg(bg)
         .flex()
         .items_center()
-        .gap(px(5.0))
-        .text_xs()
+        .gap(px(6.0))
+        .text_size(px(12.0))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(rgba(fg))
-        .child(icon(which, 13.0, fg))
+        .child(icon(which, 12.5, fg))
         .child(label);
     if enabled {
         el.cursor_pointer()
-            .hover(|s| {
-                s.bg(rgba(bg_surface_hover()))
-                    .border_color(rgba(border_strong()))
-                    .text_color(rgba(text_primary()))
+            .hover(move |s| {
+                if active {
+                    s.bg(rgba(accent_invert_bg()))
+                } else {
+                    s.border_color(rgba(border_active()))
+                }
             })
-            .active(|s| s.opacity(0.82))
+            .active(|s| s.opacity(0.85))
             .on_click(on_click)
     } else {
         el

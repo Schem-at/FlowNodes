@@ -709,7 +709,7 @@ impl ViewerPanelView {
         let min_y_clip = if full_height { 36.0 } else { 72.0 };
 
         let border_col = if self.cam.first_person && is_focused {
-            rgba(semantic_ok_border())
+            rgba(accent())
         } else if self.cam.first_person {
             rgba(border_active())
         } else {
@@ -891,17 +891,11 @@ impl ViewerPanelView {
                                 div()
                                     .id("fp-mode-walk")
                                     .px_2()
-                                    .py(px(2.0))
+                                    .py(px(3.0))
                                     .rounded(px(4.0))
                                     .cursor_pointer()
                                     .bg(if is_fp {
-                                        rgba(semantic_ok_bg())
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .border_1()
-                                    .border_color(if is_fp {
-                                        rgba(semantic_ok_border())
+                                        rgba(accent_invert_bg())
                                     } else {
                                         rgba(0x00000000)
                                     })
@@ -910,12 +904,12 @@ impl ViewerPanelView {
                                     .gap_1()
                                     .text_xs()
                                     .font_weight(if is_fp {
-                                        gpui::FontWeight::MEDIUM
+                                        gpui::FontWeight::SEMIBOLD
                                     } else {
                                         gpui::FontWeight::NORMAL
                                     })
                                     .text_color(if is_fp {
-                                        rgba(semantic_ok())
+                                        rgba(accent_invert_text())
                                     } else {
                                         rgba(text_secondary())
                                     })
@@ -925,7 +919,7 @@ impl ViewerPanelView {
                                     .child(icon(
                                         StudioIcon::Eye,
                                         12.0,
-                                        if is_fp { semantic_ok() } else { text_muted() },
+                                        if is_fp { accent_invert_text() } else { text_muted() },
                                     ))
                                     .child("First Person"),
                             )
@@ -933,17 +927,11 @@ impl ViewerPanelView {
                                 div()
                                     .id("fp-mode-orbit")
                                     .px_2()
-                                    .py(px(2.0))
+                                    .py(px(3.0))
                                     .rounded(px(4.0))
                                     .cursor_pointer()
                                     .bg(if !is_fp {
-                                        rgba(bg_surface_active())
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .border_1()
-                                    .border_color(if !is_fp {
-                                        rgba(border_active())
+                                        rgba(accent_invert_bg())
                                     } else {
                                         rgba(0x00000000)
                                     })
@@ -951,8 +939,13 @@ impl ViewerPanelView {
                                     .items_center()
                                     .gap_1()
                                     .text_xs()
+                                    .font_weight(if !is_fp {
+                                        gpui::FontWeight::SEMIBOLD
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
                                     .text_color(if !is_fp {
-                                        rgba(text_primary())
+                                        rgba(accent_invert_text())
                                     } else {
                                         rgba(text_secondary())
                                     })
@@ -962,7 +955,7 @@ impl ViewerPanelView {
                                     .child(icon(
                                         StudioIcon::Compass,
                                         12.0,
-                                        if !is_fp { text_primary() } else { text_muted() },
+                                        if !is_fp { accent_invert_text() } else { text_muted() },
                                     ))
                                     .child("Orbit"),
                             ),
@@ -1195,7 +1188,7 @@ impl Render for ViewerPanelView {
                 .p_3()
                 .text_xs()
                 .text_color(rgba(text_muted()))
-                .child("Run the flow or select an output/preview node to inspect schematics, images, grids, and structured data.");
+                .child("Run the script or select an output node to inspect schematics, images, grids, and structured data.");
         };
 
         if self.immersive_mode
@@ -1206,43 +1199,45 @@ impl Render for ViewerPanelView {
 
         let header = div()
             .flex()
-            .items_center()
-            .justify_between()
-            .pb_2()
-            .border_b_1()
-            .border_color(rgba(border_subtle()))
+            .flex_col()
+            .gap_2()
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .justify_between()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(rgba(text_primary()))
-                            .child(self.title.clone()),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgba(text_primary()))
+                                    .child(self.title.to_uppercase()),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgba(bg_inset()))
+                                    .text_size(px(10.5))
+                                    .text_color(rgba(text_muted()))
+                                    .child(data.kind_label()),
+                            ),
                     )
                     .child(
                         div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded(px(3.0))
-                            .bg(rgba(bg_surface()))
-                            .border_1()
-                            .border_color(rgba(border_subtle()))
-                            .text_xs()
-                            .text_color(rgba(text_secondary()))
-                            .child(data.kind_label()),
+                            .font_family(FONT_MONO)
+                            .text_size(px(11.5))
+                            .text_color(rgba(text_muted()))
+                            .child(data.short_summary()),
                     ),
             )
-            .child(
-                div()
-                    .font_family(FONT_MONO)
-                    .text_xs()
-                    .text_color(rgba(text_muted()))
-                    .child(data.short_summary()),
-            );
+            .child(dashed_rule(border_subtle()));
 
         let body = match data {
             ViewerData::Schematic(model) => {
@@ -1252,38 +1247,42 @@ impl Render for ViewerPanelView {
                 let is_focused = self.focus_handle.is_focused(window);
 
                 let model_for_save = model.clone();
-                let palette_chips: Vec<_> = model
-                    .palette_top
-                    .iter()
-                    .take(8)
-                    .map(|stat| {
-                        let pct = if model.voxel_count > 0 {
-                            (stat.count as f32 / model.voxel_count as f32) * 100.0
-                        } else {
-                            0.0
-                        };
+                // Rexdr "Levels at the Playhead" inspired proportional Block Breakdown rows
+                // mapped onto OpenSchematic Artisan hairlines (no per-row bordered boxes).
+                let max_count = model.palette_top.first().map_or(1, |s| s.count.max(1));
+                let mut palette_rows: Vec<gpui::AnyElement> = Vec::new();
+                for (row_idx, stat) in model.palette_top.iter().take(8).enumerate() {
+                    if row_idx > 0 {
+                        palette_rows.push(dashed_rule(border_subtle()));
+                    }
+                    let pct = if model.voxel_count > 0 {
+                        (stat.count as f32 / model.voxel_count as f32) * 100.0
+                    } else {
+                        0.0
+                    };
+                    let fill_frac = (stat.count as f32 / max_count as f32).clamp(0.03, 1.0);
+                    palette_rows.push(
                         div()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(4.0))
-                            .bg(rgba(bg_surface()))
-                            .border_1()
-                            .border_color(rgba(border_subtle()))
+                            .h(px(30.0))
+                            .px(px(2.0))
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap_2()
-                            .text_xs()
+                            .gap(px(10.0))
+                            .text_size(px(11.5))
                             .child(
                                 div()
+                                    .w(px(124.0))
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap(px(7.0))
                                     .overflow_hidden()
                                     .child(
                                         div()
-                                            .w(px(10.0))
-                                            .h(px(10.0))
+                                            .w(px(8.0))
+                                            .h(px(8.0))
+                                            .flex_shrink_0()
                                             .rounded(px(2.0))
                                             .bg(rgba(stat.swatch_rgba())),
                                     )
@@ -1295,13 +1294,35 @@ impl Render for ViewerPanelView {
                                     ),
                             )
                             .child(
+                                // Proportional level bar (surface-strong track + block swatch fill)
                                 div()
-                                    .font_family(FONT_MONO)
-                                    .text_color(rgba(text_muted()))
-                                    .child(format!("{} ({:.0}%)", stat.count, pct)),
+                                    .flex_1()
+                                    .h(px(5.0))
+                                    .rounded(px(2.0))
+                                    .bg(rgba(slider_track()))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(gpui::relative(fill_frac))
+                                            .rounded(px(2.0))
+                                            .bg(rgba(stat.swatch_rgba())),
+                                    ),
                             )
-                    })
-                    .collect();
+                            .child(
+                                div()
+                                    .w(px(84.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .justify_end()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(11.0))
+                                    .text_color(rgba(text_muted()))
+                                    .child(format!("{} {:>3.0}%", stat.count, pct)),
+                            )
+                            .into_any_element(),
+                    );
+                }
 
                 // Interactive clickable 16-segment Y-layer scrubber
                 let seg_count = 16usize;
@@ -1316,7 +1337,7 @@ impl Render for ViewerPanelView {
                         div()
                             .id(SharedString::from(format!("yslice-seg-{i}")))
                             .flex_1()
-                            .h(px(6.0))
+                            .h(px(5.0))
                             .cursor_pointer()
                             .bg(if filled {
                                 rgba(slider_fill())
@@ -1332,59 +1353,170 @@ impl Render for ViewerPanelView {
                     .collect();
 
                 let viewport_div = self.build_3d_viewport(&model, false, is_focused, cx);
+                let is_3d = !is_fp && !self.cam.orthographic;
+                let is_iso = !is_fp && self.cam.orthographic && (self.cam.pitch_deg - 35.264).abs() < 5.0;
+                let is_front = !is_fp && self.cam.orthographic && self.cam.pitch_deg.abs() < 5.0;
+                let is_top = !is_fp && self.cam.orthographic && self.cam.pitch_deg > 75.0;
+
+                let seg_cam_btn = |id: &'static str,
+                                   label: &'static str,
+                                   active: bool,
+                                   on_click: Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>| {
+                    div()
+                        .id(id)
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .bg(if active {
+                            rgba(accent_invert_bg())
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .hover(move |s| {
+                            if active {
+                                s.bg(rgba(accent_invert_bg()))
+                            } else {
+                                s.text_color(rgba(text_primary()))
+                            }
+                        })
+                        .text_size(px(11.5))
+                        .font_weight(if active {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if active {
+                            rgba(accent_invert_text())
+                        } else {
+                            rgba(text_secondary())
+                        })
+                        .on_click(move |ev, win, app| on_click(ev, win, app))
+                        .child(label)
+                };
 
                 div()
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap(px(10.0))
                     .pt_2()
                     .child(viewport_div)
                     .child(
+                        // View Segmented control (3D | Iso | Front | Top) + Grid chip + First Person / Save
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap_2()
-                            .text_xs()
-                            .text_color(rgba(text_muted()))
-                            .child(if is_fp {
-                                if is_focused {
-                                    "WASD: fly • Space/Shift: up/down • Drag: look • Scroll: speed"
-                                } else {
-                                    "Click viewport to fly (WASD) • Drag: look • Esc: orbit"
-                                }
-                            } else {
-                                "Drag: orbit • Shift/Right-Drag: pan • Click, then scroll: zoom"
-                            })
+                            .flex_wrap()
+                            .gap(px(6.0))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1()
-                                    .flex_shrink_0()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .p(px(2.0))
+                                            .rounded(px(6.0))
+                                            .bg(rgba(bg_inset()))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(2.0))
+                                            .child(seg_cam_btn(
+                                                "cam-persp",
+                                                "3D",
+                                                is_3d,
+                                                Box::new(cx.listener(move |this, _, _, cx| {
+                                                    this.cam = CameraState::perspective(max_y);
+                                                    this.rerender_schematic();
+                                                    cx.notify();
+                                                })),
+                                            ))
+                                            .child(seg_cam_btn(
+                                                "cam-iso",
+                                                "Iso",
+                                                is_iso,
+                                                Box::new(cx.listener(move |this, _, _, cx| {
+                                                    this.cam = CameraState::isometric(max_y);
+                                                    this.rerender_schematic();
+                                                    cx.notify();
+                                                })),
+                                            ))
+                                            .child(seg_cam_btn(
+                                                "cam-front",
+                                                "Front",
+                                                is_front,
+                                                Box::new(cx.listener(move |this, _, _, cx| {
+                                                    this.cam = CameraState::front(max_y);
+                                                    this.rerender_schematic();
+                                                    cx.notify();
+                                                })),
+                                            ))
+                                            .child(seg_cam_btn(
+                                                "cam-top",
+                                                "Top",
+                                                is_top,
+                                                Box::new(cx.listener(move |this, _, _, cx| {
+                                                    this.cam = CameraState::top_down(max_y);
+                                                    this.rerender_schematic();
+                                                    cx.notify();
+                                                })),
+                                            )),
+                                    )
+                                    .child(chip_btn(
+                                        "cam-grid",
+                                        "Grid",
+                                        self.cam.show_grid,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.cam.show_grid = !this.cam.show_grid;
+                                            this.rerender_schematic();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(chip_btn(
+                                        "cam-fp-inline",
+                                        "Walk",
+                                        is_fp,
+                                        cx.listener(move |this, _, window, cx| {
+                                            if this.cam.first_person {
+                                                this.exit_first_person(cx);
+                                            } else {
+                                                this.enter_first_person(window, cx);
+                                            }
+                                        }),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
                                     .child(
                                         div()
                                             .id("cam-enter-fp-studio")
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded(px(4.0))
+                                            .h(px(28.0))
+                                            .px(px(8.0))
+                                            .rounded(px(6.0))
                                             .cursor_pointer()
-                                            .bg(rgba(semantic_ok_bg()))
-                                            .hover(|s| s.bg(rgba(0x164e36ff)))
+                                            .bg(rgba(bg_panel()))
                                             .border_1()
-                                            .border_color(rgba(semantic_ok_border()))
+                                            .border_color(rgba(border_subtle()))
+                                            .hover(|s| s.border_color(rgba(border_active())))
                                             .flex()
                                             .items_center()
-                                            .gap_1()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(rgba(semantic_ok()))
+                                            .gap(px(5.0))
+                                            .text_size(px(11.5))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgba(text_primary()))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.enter_first_person(window, cx);
                                                 cx.emit(ViewerPanelEvent::EnterImmersive);
                                             }))
-                                            .child(icon(StudioIcon::Eye, 12.0, semantic_ok()))
+                                            .child(icon(StudioIcon::Eye, 12.0, text_secondary()))
                                             .child("First Person"),
                                     )
                                     .child(mini_btn(
@@ -1394,131 +1526,69 @@ impl Render for ViewerPanelView {
                                             this.expanded_3d = !this.expanded_3d;
                                             cx.notify();
                                         }),
+                                    ))
+                                    .child(mini_btn(
+                                        "btn-export-schem",
+                                        "Save .schem",
+                                        cx.listener(move |this, _, _, cx| {
+                                            match model_for_save.export_schem_bytes() {
+                                                Ok(bytes) => {
+                                                    let name = format!(
+                                                        "{}.schem",
+                                                        if this.title.is_empty() {
+                                                            "output"
+                                                        } else {
+                                                            &this.title
+                                                        }
+                                                    );
+                                                    this.prompt_save_bytes(name, bytes, cx);
+                                                }
+                                                Err(e) => {
+                                                    this.note = Some(format!("Export error: {e}"));
+                                                    cx.notify();
+                                                }
+                                            }
+                                        }),
                                     )),
                             ),
                     )
+                    .child(dashed_rule(border_subtle()))
                     .child(
-                        // Camera Presets + inline First Person toggle + Export .schem button
+                        // Flat Y-Layer Slice control (no redundant inner box)
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .child(mini_btn(
-                                        "cam-fp-inline",
-                                        if is_fp { "Walk: ON" } else { "Walk" },
-                                        cx.listener(move |this, _, window, cx| {
-                                            if this.cam.first_person {
-                                                this.exit_first_person(cx);
-                                            } else {
-                                                this.enter_first_person(window, cx);
-                                            }
-                                        }),
-                                    ))
-                                    .child(mini_btn(
-                                        "cam-persp",
-                                        "3D",
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.cam = CameraState::perspective(max_y);
-                                            this.rerender_schematic();
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(mini_btn(
-                                        "cam-iso",
-                                        "Iso",
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.cam = CameraState::isometric(max_y);
-                                            this.rerender_schematic();
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(mini_btn(
-                                        "cam-front",
-                                        "Front",
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.cam = CameraState::front(max_y);
-                                            this.rerender_schematic();
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(mini_btn(
-                                        "cam-top",
-                                        "Top",
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.cam = CameraState::top_down(max_y);
-                                            this.rerender_schematic();
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(mini_btn(
-                                        "cam-grid",
-                                        if self.cam.show_grid { "Grid: ON" } else { "Grid" },
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.cam.show_grid = !this.cam.show_grid;
-                                            this.rerender_schematic();
-                                            cx.notify();
-                                        }),
-                                    )),
-                            )
-                            .child(mini_btn(
-                                "btn-export-schem",
-                                "Save .schem...",
-                                cx.listener(move |this, _, _, cx| {
-                                    match model_for_save.export_schem_bytes() {
-                                        Ok(bytes) => {
-                                            let name = format!(
-                                                "{}.schem",
-                                                if this.title.is_empty() {
-                                                    "output"
-                                                } else {
-                                                    &this.title
-                                                }
-                                            );
-                                            this.prompt_save_bytes(name, bytes, cx);
-                                        }
-                                        Err(e) => {
-                                            this.note = Some(format!("Export error: {e}"));
-                                            cx.notify();
-                                        }
-                                    }
-                                }),
-                            )),
-                    )
-                    .child(
-                        // Interactive Y-Layer Slice Bar
-                        div()
-                            .p_2()
-                            .rounded(px(6.0))
-                            .bg(rgba(bg_surface()))
-                            .border_1()
-                            .border_color(rgba(border_subtle()))
                             .flex()
                             .flex_col()
-                            .gap_1p5()
+                            .gap(px(6.0))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .text_xs()
                                     .child(
                                         div()
-                                            .text_color(rgba(text_secondary()))
-                                            .child(format!("Y-Layer Slice: {cur_y} / {max_y}")),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgba(text_muted()))
+                                                    .child("LAYER SLICE"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(11.5))
+                                                    .text_color(rgba(text_primary()))
+                                                    .child(format!("{cur_y} / {max_y}")),
+                                            ),
                                     )
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap_1()
+                                            .gap(px(4.0))
                                             .child(mini_btn(
                                                 "yslice-dec",
                                                 "−",
@@ -1553,11 +1623,11 @@ impl Render for ViewerPanelView {
                             .child(
                                 div()
                                     .w_full()
-                                    .rounded_full()
+                                    .rounded(px(2.0))
                                     .overflow_hidden()
                                     .flex()
                                     .flex_row()
-                                    .gap(px(1.0))
+                                    .gap(px(1.5))
                                     .children(y_segs),
                             ),
                     )
@@ -1566,33 +1636,56 @@ impl Render for ViewerPanelView {
                             .px_2()
                             .py_1()
                             .rounded(px(4.0))
-                            .bg(rgba(bg_surface()))
-                            .border_1()
-                            .border_color(rgba(border_control()))
-                            .text_xs()
+                            .bg(rgba(bg_inset()))
+                            .text_size(px(11.5))
                             .text_color(rgba(text_secondary()))
                             .child(msg)
                     }))
+                    .child(dashed_rule(border_subtle()))
                     .child(
-                        // Stats + Top-N Block Palette Breakdown
+                        // Block Breakdown deck header (uppercase label left, tabular dimensions right)
                         div()
-                            .text_xs()
-                            .text_color(rgba(text_muted()))
-                            .child(format!(
-                                "Dims: {}×{}×{}  •  Voxels: {}  •  Unique blocks: {}",
-                                model.dims[0],
-                                model.dims[1],
-                                model.dims[2],
-                                model.voxel_count,
-                                model.unique_blocks
-                            )),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgba(text_muted()))
+                                            .child("BLOCKS"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgba(text_muted()))
+                                            .child(format!("{}", model.unique_blocks)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(11.0))
+                                    .text_color(rgba(text_muted()))
+                                    .child(format!(
+                                        "{}×{}×{} · {} voxels",
+                                        model.dims[0],
+                                        model.dims[1],
+                                        model.dims[2],
+                                        model.voxel_count
+                                    )),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .children(palette_chips),
+                            .children(palette_rows),
                     )
                     .into_any_element()
             }
@@ -2256,16 +2349,62 @@ fn mini_btn(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .px_2()
-        .py_0p5()
-        .rounded(px(4.0))
+        .h(px(28.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
         .cursor_pointer()
-        .bg(rgba(bg_surface()))
-        .hover(|s| s.bg(rgba(bg_surface_hover())))
+        .bg(rgba(bg_panel()))
+        .hover(|s| s.border_color(rgba(border_active())))
         .border_1()
-        .border_color(rgba(border_control()))
-        .text_xs()
+        .border_color(rgba(border_subtle()))
+        .flex()
+        .items_center()
+        .text_size(px(11.5))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(rgba(text_primary()))
+        .on_click(on_click)
+        .child(label)
+}
+
+fn chip_btn(
+    id: &'static str,
+    label: &'static str,
+    pressed: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(28.0))
+        .px(px(9.0))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .border_1()
+        .bg(if pressed {
+            rgba(accent_invert_bg())
+        } else {
+            rgba(bg_panel())
+        })
+        .border_color(if pressed {
+            rgba(accent_invert_bg())
+        } else {
+            rgba(border_subtle())
+        })
+        .hover(move |s| {
+            if pressed {
+                s.bg(rgba(accent_invert_bg()))
+            } else {
+                s.border_color(rgba(border_active()))
+            }
+        })
+        .flex()
+        .items_center()
+        .text_size(px(11.5))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(if pressed {
+            rgba(accent_invert_text())
+        } else {
+            rgba(text_secondary())
+        })
         .on_click(on_click)
         .child(label)
 }

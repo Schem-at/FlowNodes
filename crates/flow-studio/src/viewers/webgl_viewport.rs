@@ -24,7 +24,7 @@ use web_sys::{
     WebGlTexture, WebGlUniformLocation, WebGlVertexArrayObject,
 };
 
-use crate::theme::{viewport_3d_bg_srgb, viewport_3d_grid_srgb};
+use crate::theme::{viewport_3d_accent_srgb, viewport_3d_bg_srgb, viewport_3d_grid_srgb};
 use crate::viewers::schematic::CameraState;
 
 /// Maximum total GPU vertices resident across cached scenes (~138 MiB VRAM with u16 indices).
@@ -611,9 +611,10 @@ fn build_grid_gpu(gl: &GL, bmin: [f32; 3], bmax: [f32; 3]) -> Option<GpuGrid> {
     };
     let y = bmin[1] - 0.01;
     let [gr, gg, gb] = viewport_3d_grid_srgb();
-    let base_col = [gr as f32 / 255.0, gg as f32 / 255.0, gb as f32 / 255.0, 0.55];
-    let x_axis_col = [0.64, 0.34, 0.34, 0.72];
-    let z_axis_col = [0.36, 0.50, 0.66, 0.72];
+    let [ar, ag, ab] = viewport_3d_accent_srgb();
+    let base_col = [gr as f32 / 255.0, gg as f32 / 255.0, gb as f32 / 255.0, 0.48];
+    let x_axis_col = [ar as f32 / 255.0, ag as f32 / 255.0, ab as f32 / 255.0, 0.72];
+    let z_axis_col = [gr as f32 / 255.0, gg as f32 / 255.0, gb as f32 / 255.0, 0.78];
 
     let mut data: Vec<f32> = Vec::new();
     let push_v = |buf: &mut Vec<f32>, p: [f32; 3], c: [f32; 4]| {
@@ -1700,6 +1701,23 @@ pub fn capture_uploaded_thumbnail(
         let scene_idx = vp.touch_scene((model_id, pack_version))?;
         vp.readback_scene(scene_idx, cam, min_y, max_y_rel, width, height)
     })
+}
+
+/// Rebuild cached 3D ground grids with the active theme's grid & accent colours.
+pub fn refresh_theme() {
+    VIEWPORT.with(|cell| {
+        if let Some(vp) = cell.borrow_mut().as_mut() {
+            if vp.context_lost || vp.gl.is_context_lost() {
+                return;
+            }
+            for scene in &mut vp.scenes {
+                if let Some(old) = scene.grid.take() {
+                    old.dispose(&vp.gl);
+                }
+                scene.grid = build_grid_gpu(&vp.gl, scene.bounds_min, scene.bounds_max);
+            }
+        }
+    });
 }
 
 /// Sync the hardware WebGL2 `<canvas>` position & size to GPUI's viewport bounds and draw.

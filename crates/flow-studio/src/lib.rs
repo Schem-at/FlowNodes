@@ -14,28 +14,16 @@ pub mod viewers;
 fn register_studio_fonts(cx: &mut gpui::App) {
     let fonts: Vec<std::borrow::Cow<'static, [u8]>> = vec![
         std::borrow::Cow::Borrowed(
-            include_bytes!("../assets/fonts/geist/Geist-Regular.ttf").as_slice(),
+            include_bytes!("../assets/fonts/openmono/OpenMono-Regular.ttf").as_slice(),
         ),
         std::borrow::Cow::Borrowed(
-            include_bytes!("../assets/fonts/geist/Geist-Medium.ttf").as_slice(),
+            include_bytes!("../assets/fonts/openmono/OpenMono-Medium.ttf").as_slice(),
         ),
         std::borrow::Cow::Borrowed(
-            include_bytes!("../assets/fonts/geist/Geist-SemiBold.ttf").as_slice(),
+            include_bytes!("../assets/fonts/openmono/OpenMono-SemiBold.ttf").as_slice(),
         ),
         std::borrow::Cow::Borrowed(
-            include_bytes!("../assets/fonts/geist/Geist-Bold.ttf").as_slice(),
-        ),
-        std::borrow::Cow::Borrowed(
-            include_bytes!("../assets/fonts/geist/GeistMono-Regular.ttf").as_slice(),
-        ),
-        std::borrow::Cow::Borrowed(
-            include_bytes!("../assets/fonts/geist/GeistMono-Medium.ttf").as_slice(),
-        ),
-        std::borrow::Cow::Borrowed(
-            include_bytes!("../assets/fonts/geist/GeistMono-SemiBold.ttf").as_slice(),
-        ),
-        std::borrow::Cow::Borrowed(
-            include_bytes!("../assets/fonts/geist/GeistMono-Bold.ttf").as_slice(),
+            include_bytes!("../assets/fonts/openmono/OpenMono-Bold.ttf").as_slice(),
         ),
         // On wasm32, gpui_web maps `.SystemUIFont` to `"IBM Plex Sans"` during
         // framework initialization; keep Regular embedded as a fallback safety net.
@@ -267,6 +255,7 @@ pub fn set_flow_studio_theme(mode: &str, overrides_json: Option<String>) {
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok());
     crate::theme::set_theme(parsed_mode, overrides.as_ref());
+    crate::viewers::webgl_viewport::refresh_theme();
     APP_HANDLE.with(|app_cell| {
         if let Some(handle) = app_cell.borrow().as_ref() {
             let _ = handle.update(|cx| {
