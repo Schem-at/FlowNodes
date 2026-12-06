@@ -18,6 +18,7 @@
 
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -172,13 +173,25 @@ pub fn format_color_as([r, g, b, a]: [u8; 4], fmt: ColorFormat) -> String {
     }
 }
 
-/// Cached per-document scan result so unchanged renders do zero scanning.
-#[derive(Clone, Debug, Default)]
+/// Cached per-document scan result so unchanged renders do zero scanning
+/// and rendering passes share the slice via O(1) `Arc` clone.
+#[derive(Clone, Debug)]
 pub struct InlineValueCache {
     source_len: usize,
     source_hash: u64,
-    pub occurrences: Vec<InlineValueOccurrence>,
+    pub occurrences: Arc<Vec<InlineValueOccurrence>>,
     pub unique_script_blocks: Vec<String>,
+}
+
+impl Default for InlineValueCache {
+    fn default() -> Self {
+        Self {
+            source_len: 0,
+            source_hash: 0,
+            occurrences: Arc::new(Vec::new()),
+            unique_script_blocks: Vec::new(),
+        }
+    }
 }
 
 impl InlineValueCache {
@@ -190,9 +203,9 @@ impl InlineValueCache {
         }
         self.source_len = len;
         self.source_hash = hash;
-        self.occurrences = scan_inline_values(src);
+        let scanned = scan_inline_values(src);
         let mut seen = Vec::new();
-        for occ in &self.occurrences {
+        for occ in &scanned {
             if let InlineValueKind::Block { canonical_id, .. } = &occ.kind
                 && !seen.contains(canonical_id)
             {
@@ -202,13 +215,14 @@ impl InlineValueCache {
                 }
             }
         }
+        self.occurrences = Arc::new(scanned);
         self.unique_script_blocks = seen;
     }
 
     pub fn clear(&mut self) {
         self.source_len = 0;
         self.source_hash = 0;
-        self.occurrences.clear();
+        self.occurrences = Arc::new(Vec::new());
         self.unique_script_blocks.clear();
     }
 }
@@ -866,7 +880,7 @@ pub type OnInlineValueHover = Rc<dyn Fn(Option<Range<usize>>, &mut Window, &mut 
 /// Render the non-overlapping inline block picture & colour swatch overlay over `Editor`.
 pub fn render_inline_value_overlay(
     editor_state: WeakEntity<EditorState>,
-    occurrences: Vec<InlineValueOccurrence>,
+    occurrences: Arc<Vec<InlineValueOccurrence>>,
     hovered_range: Option<Range<usize>>,
     on_click: OnInlineValueClick,
     on_hover: OnInlineValueHover,
@@ -901,7 +915,7 @@ struct InlineValueOverlayPrepaint {
 
 struct InlineValueOverlayElement {
     editor_state: WeakEntity<EditorState>,
-    occurrences: Vec<InlineValueOccurrence>,
+    occurrences: Arc<Vec<InlineValueOccurrence>>,
     hovered_range: Option<Range<usize>>,
     on_click: OnInlineValueClick,
     on_hover: OnInlineValueHover,
@@ -1573,6 +1587,16 @@ pub fn render_inline_value_picker(
                         .flex()
                         .flex_col()
                         .gap(px(1.5))
+                        .when(rows.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .py(px(14.0))
+                                    .text_center()
+                                    .text_size(px(11.0))
+                                    .text_color(rgba(text_muted()))
+                                    .child("No matching blocks"),
+                            )
+                        })
                         .children(rows),
                 )
                 .into_any_element()

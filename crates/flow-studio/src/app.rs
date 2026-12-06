@@ -443,7 +443,10 @@ impl FlowStudioView {
                 };
                 this.inline_picker = None;
                 this.hovered_inline_range = None;
-                this.inline_values.update(&updated);
+                let line_count = updated.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
+                if line_count <= 120 {
+                    this.inline_values.update(&updated);
+                }
                 if this.flush_code_editor_to_flow(cx) {
                     this.schedule_auto_run_with_delay(Duration::from_millis(550), cx);
                 }
@@ -1266,6 +1269,8 @@ impl FlowStudioView {
                 .await;
             let _ = this.update(cx, |studio, cx| {
                 if studio.diag_generation == diag_gen {
+                    let cur = studio.code_input.read(cx).value().to_string();
+                    studio.inline_values.update(&cur);
                     studio.refresh_code_diagnostics(cx);
                 }
             });
