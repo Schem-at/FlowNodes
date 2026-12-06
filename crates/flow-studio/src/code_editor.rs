@@ -747,7 +747,8 @@ impl InferredType {
 }
 
 /// Extract the API symbol under or immediately before the caret (e.g. `"Field.smoothUnion"`,
-/// `"b.hollowBox"`, `"input.slider"`, `"Material"`) so `F1` / `Cmd+K` can jump straight to it.
+/// `"b.hollowBox"`, `"input.slider"`, `"Material"`), falling back to the enclosing call site
+/// when the caret is inside a function call's arguments, so `F1` / `Cmd+K` jumps straight to it.
 pub fn symbol_at_cursor(src: &str, offset: usize) -> Option<String> {
     if src.is_empty() {
         return None;
@@ -757,48 +758,87 @@ pub fn symbol_at_cursor(src: &str, offset: usize) -> Option<String> {
     while off > 0 && !src.is_char_boundary(off) {
         off -= 1;
     }
-    if off < bytes.len() && !is_ident_continue(bytes[off]) && off > 0 && is_ident_continue(bytes[off - 1]) {
-        off -= 1;
-    }
-    if off >= bytes.len() || !is_ident_continue(bytes[off]) {
-        return None;
-    }
-    let mut start = off;
-    while start > 0 && is_ident_continue(bytes[start - 1]) {
-        start -= 1;
-    }
-    let mut end = off;
-    while end < bytes.len() && is_ident_continue(bytes[end]) {
-        end += 1;
-    }
-    let word = &src[start..end];
-    if word.is_empty() {
-        return None;
+
+    let extract_at = |pos: usize| -> Option<String> {
+        let mut p = pos.min(bytes.len());
+        if p < bytes.len() && !is_ident_continue(bytes[p]) && p > 0 && is_ident_continue(bytes[p - 1]) {
+            p -= 1;
+        }
+        if p >= bytes.len() || !is_ident_continue(bytes[p]) {
+            return None;
+        }
+        let mut start = p;
+        while start > 0 && is_ident_continue(bytes[start - 1]) {
+            start -= 1;
+        }
+        let mut end = p;
+        while end < bytes.len() && is_ident_continue(bytes[end]) {
+            end += 1;
+        }
+        let word = &src[start..end];
+        if word.is_empty() {
+            return None;
+        }
+        let mut dot = start;
+        while dot > 0 && bytes[dot - 1].is_ascii_whitespace() {
+            dot -= 1;
+        }
+        if dot > 0 && bytes[dot - 1] == b'.' {
+            let mut r_end = dot - 1;
+            while r_end > 0 && matches!(bytes[r_end - 1], b'!' | b'?') {
+                r_end -= 1;
+            }
+            let mut r_start = r_end;
+            while r_start > 0 && is_ident_continue(bytes[r_start - 1]) {
+                r_start -= 1;
+            }
+            if r_start < r_end {
+                let recv = &src[r_start..r_end];
+                let var_types = infer_local_var_types(src);
+                if let Some(ty) = var_types.get(recv) {
+                    return Some(format!("{}.{}", ty.receiver_key(), word));
+                }
+                return Some(format!("{recv}.{word}"));
+            }
+        }
+        Some(word.to_owned())
+    };
+
+    // 1. Direct token under cursor if it resolves in `flow_api_spec`
+    if let Some(direct) = extract_at(off)
+        && flow_api_spec::find_for_symbol(&direct).is_some()
+    {
+        return Some(direct);
     }
 
-    let mut dot = start;
-    while dot > 0 && bytes[dot - 1].is_ascii_whitespace() {
-        dot -= 1;
-    }
-    if dot > 0 && bytes[dot - 1] == b'.' {
-        let mut r_end = dot - 1;
-        while r_end > 0 && matches!(bytes[r_end - 1], b'!' | b'?') {
-            r_end -= 1;
-        }
-        let mut r_start = r_end;
-        while r_start > 0 && is_ident_continue(bytes[r_start - 1]) {
-            r_start -= 1;
-        }
-        if r_start < r_end {
-            let recv = &src[r_start..r_end];
-            let var_types = infer_local_var_types(src);
-            if let Some(ty) = var_types.get(recv) {
-                return Some(format!("{}.{}", ty.receiver_key(), word));
+    // 2. Fall back to the enclosing function call name (e.g. cursor inside `input.block('material', |)`)
+    let mut depth = 0i32;
+    let mut scan = off;
+    while scan > 0 {
+        scan -= 1;
+        match bytes[scan] {
+            b')' => depth += 1,
+            b'(' => {
+                if depth == 0 {
+                    let mut fn_end = scan;
+                    while fn_end > 0 && bytes[fn_end - 1].is_ascii_whitespace() {
+                        fn_end -= 1;
+                    }
+                    if fn_end > 0
+                        && let Some(call_sym) = extract_at(fn_end - 1)
+                        && flow_api_spec::find_for_symbol(&call_sym).is_some()
+                    {
+                        return Some(call_sym);
+                    }
+                    break;
+                }
+                depth -= 1;
             }
-            return Some(format!("{recv}.{word}"));
+            _ => {}
         }
     }
-    Some(word.to_owned())
+
+    extract_at(off)
 }
 
 #[derive(Clone, Debug)]

@@ -663,6 +663,7 @@ fn render_results_list(
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("ref-hit-{idx}")))
+                        .flex_shrink_0()
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
@@ -739,6 +740,7 @@ fn render_results_list(
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("ref-hit-{idx}")))
+                        .flex_shrink_0()
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
@@ -866,6 +868,7 @@ fn render_api_detail(
 
     // Title + Action buttons row
     let mut top_row = div()
+        .flex_shrink_0()
         .flex()
         .flex_wrap()
         .items_center()
@@ -963,6 +966,7 @@ fn render_api_detail(
     // Signature well
     pane = pane.child(
         div()
+            .flex_shrink_0()
             .px(px(12.0))
             .py(px(8.0))
             .rounded(px(7.0))
@@ -978,6 +982,7 @@ fn render_api_detail(
     // Summary & details
     pane = pane.child(
         div()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(px(6.0))
@@ -1001,7 +1006,7 @@ fn render_api_detail(
 
     // Visual strip: block pictures + colour swatches
     if !spec.blocks.is_empty() || !spec.swatches.is_empty() {
-        let mut strip = div().flex().flex_wrap().items_center().gap(px(8.0));
+        let mut strip = div().flex_shrink_0().flex().flex_wrap().items_center().gap(px(8.0));
         for &blk in spec.blocks {
             let short = blk.strip_prefix("minecraft:").unwrap_or(blk);
             strip = strip.child(
@@ -1071,6 +1076,7 @@ fn render_api_detail(
     // Parameters table
     if !spec.params.is_empty() {
         let mut tbl = div()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .rounded(px(7.0))
@@ -1158,6 +1164,7 @@ fn render_api_detail(
     // Options bag table
     if !spec.options.is_empty() {
         let mut tbl = div()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .rounded(px(7.0))
@@ -1245,6 +1252,7 @@ fn render_api_detail(
     // Returns row
     pane = pane.child(
         div()
+            .flex_shrink_0()
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -1272,6 +1280,7 @@ fn render_api_detail(
     if !spec.errors.is_empty() {
         pane = pane.child(
             div()
+                .flex_shrink_0()
                 .px(px(11.0))
                 .py(px(8.0))
                 .rounded(px(7.0))
@@ -1320,6 +1329,7 @@ fn render_guide_detail(
     // Guide header
     pane = pane.child(
         div()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(px(6.0))
@@ -1358,7 +1368,7 @@ fn render_guide_detail(
 
     // Section filter pills
     if guide.sections.len() > 1 {
-        let mut pills = div().flex().flex_wrap().gap(px(5.0));
+        let mut pills = div().flex_shrink_0().flex().flex_wrap().gap(px(5.0));
         for sec in guide.sections {
             let active = active_section_id == Some(sec.id);
             let cb = on_action.clone();
@@ -1407,6 +1417,7 @@ fn render_guide_detail(
 
     for (s_idx, sec) in ordered.into_iter().enumerate() {
         let mut sec_div = div()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -1521,6 +1532,7 @@ fn render_code_example_card(
     let code_cpy = code.to_owned();
 
     div()
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .rounded(px(8.0))
@@ -1618,6 +1630,7 @@ fn render_doc_image_figure(
     entry: Option<&DocImageEntry>,
 ) -> AnyElement {
     let mut fig = div()
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .gap(px(6.0))
