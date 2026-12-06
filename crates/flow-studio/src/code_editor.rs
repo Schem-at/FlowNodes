@@ -3195,8 +3195,7 @@ fn expand_line_literals(line: &str, max_width: usize) -> Vec<String> {
                 let entries = split_top_level_commas(inner);
                 let has_nested_obj = inner.contains('{');
                 let should_expand = if b == b'{' {
-                    entries.len() >= 3
-                        || (entries.len() >= 2 && (trimmed.len() > max_width || has_nested_obj))
+                    entries.len() >= 2 && (trimmed.len() > max_width || has_nested_obj)
                 } else {
                     entries.len() >= 4
                         && trimmed.len() > max_width
@@ -3435,8 +3434,14 @@ fn format_flow_script_inner(src: &str) -> String {
                 }
             }
         }
+        let is_switch_default = trimmed
+            .strip_prefix("default:")
+            .is_some_and(|rest| {
+                let r = rest.trim();
+                r.is_empty() || r.starts_with("//") || r.starts_with("/*") || r.starts_with('{')
+            });
         let is_case_label = !in_block_comment
-            && (trimmed.starts_with("case ") || trimmed.starts_with("default:"));
+            && (trimmed.starts_with("case ") || is_switch_default);
         let is_chain_continuation = !in_block_comment
             && trimmed.starts_with('.')
             && !trimmed.starts_with("...");
@@ -4664,6 +4669,20 @@ return { schematic: b };
             try_format_flow_script(&fmt1).expect("second pass"),
             fmt1,
             "formatter must be idempotent"
+        );
+
+        // 2b. `default: 10,` inside an object literal must stay indented (not dedented like switch `default:`)
+        let obj_default = "const h = input.slider('height', {\nmin: 4,\nmax: 24,\ndefault: 10,\n});";
+        let fmt_def = try_format_flow_script(obj_default).expect("format obj with default prop");
+        assert!(
+            fmt_def.contains("  default: 10,"),
+            "`default:` object property must be indented 2 spaces, got:\n{fmt_def}"
+        );
+        // Short single-line `input.slider` option bag stays on one line
+        let short_slider = "const height = input.slider('height', { min: 4, max: 24, default: 10 });";
+        assert_eq!(
+            try_format_flow_script(short_slider).expect("short slider"),
+            short_slider
         );
 
         // 3. Every snippet in FLOW_SNIPPETS formats cleanly & idempotently
