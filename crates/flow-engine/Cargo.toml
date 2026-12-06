@@ -46,3 +46,6 @@ base64.workspace = true
 thiserror = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 rayon = { version = "1.10", optional = true }
+
+[dev-dependencies]
+flow-api-spec = { path = "../flow-api-spec" }

@@ -9,6 +9,7 @@ description = "Flow format-3 visual node-graph editor and runner built on gpui-g
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+flow-api-spec = { path = "../flow-api-spec" }
 gpui-graph = { path = "../gpui-graph" }
 gpui.workspace = true
 gpui_platform.workspace = true

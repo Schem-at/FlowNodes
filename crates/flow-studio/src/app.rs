@@ -64,6 +64,9 @@ use crate::palette_composer::{
     dedup_preserving_order, generate_oklab_block_gradient, preset_block_list,
     render_palette_composer, sort_blocks_by_hue, sort_blocks_by_lightness,
 };
+use crate::reference_modal::{
+    DocImageEntry, ReferenceModalAction, ReferenceModalState, render_reference_modal,
+};
 #[cfg(target_arch = "wasm32")]
 use crate::host::{FileInputPayload, PickedFile};
 use crate::projection::{
@@ -122,6 +125,9 @@ pub struct FlowStudioView {
     inline_picker_input: Entity<InputState>,
     palette_composer: Option<PaletteComposerState>,
     palette_composer_input: Entity<InputState>,
+    reference_modal: Option<ReferenceModalState>,
+    reference_search_input: Entity<InputState>,
+    doc_image_cache: HashMap<String, DocImageEntry>,
     diag_generation: u64,
     last_code_snapshot: String,
     /// Whole-line payload copied/cut via empty-selection `Cmd/Ctrl+C` or `Cmd/Ctrl+X`,
@@ -347,6 +353,10 @@ impl FlowStudioView {
             InputState::new(window, cx)
                 .placeholder("Search blocks to add (Enter adds first match)...")
         });
+        let reference_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search API, guides, or intent (e.g. hollow, gradient, erode)...")
+        });
 
         cx.subscribe_in(
             &goto_line_input,
@@ -539,6 +549,23 @@ impl FlowStudioView {
                     }
                 }
                 _ => {}
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &reference_search_input,
+            window,
+            |this, input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let q = input.read(cx).value().to_string();
+                    if let Some(modal) = this.reference_modal.as_mut() {
+                        modal.set_query(q);
+                        modal.status_toast = None;
+                        this.ensure_visible_doc_images_loaded(cx);
+                        cx.notify();
+                    }
+                }
             },
         )
         .detach();
@@ -921,6 +948,9 @@ impl FlowStudioView {
             inline_picker_input,
             palette_composer: None,
             palette_composer_input,
+            reference_modal: None,
+            reference_search_input,
+            doc_image_cache: HashMap::new(),
             diag_generation: 0,
             last_code_snapshot: String::new(),
             last_line_clipboard: None,
@@ -1099,6 +1129,7 @@ impl FlowStudioView {
             &self.goto_line_input,
             &self.inline_picker_input,
             &self.palette_composer_input,
+            &self.reference_search_input,
         ];
         self.code_input.focus_handle(cx).contains_focused(window, cx)
             || fields
@@ -1878,6 +1909,73 @@ impl FlowStudioView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let cmd = keystroke.modifiers.platform || keystroke.modifiers.control;
+        let key = keystroke.key.as_str();
+
+        // F1 or Cmd/Ctrl+K toggles the in-editor Reference & Guides modal from anywhere.
+        if (key == "f1" && !cmd && !keystroke.modifiers.alt && !keystroke.modifiers.shift)
+            || (cmd && !keystroke.modifiers.alt && !keystroke.modifiers.shift && key.eq_ignore_ascii_case("k"))
+        {
+            if self.reference_modal.is_some() {
+                self.close_reference_modal(window, cx);
+            } else {
+                self.open_reference_modal(window, cx);
+            }
+            return true;
+        }
+
+        if self.reference_modal.is_some() && !cmd && !keystroke.modifiers.alt {
+            match key {
+                "escape" => {
+                    self.close_reference_modal(window, cx);
+                    return true;
+                }
+                "up" => {
+                    if let Some(modal) = self.reference_modal.as_mut() {
+                        modal.move_selection(-1);
+                        modal.status_toast = None;
+                    }
+                    self.ensure_visible_doc_images_loaded(cx);
+                    cx.notify();
+                    return true;
+                }
+                "down" => {
+                    if let Some(modal) = self.reference_modal.as_mut() {
+                        modal.move_selection(1);
+                        modal.status_toast = None;
+                    }
+                    self.ensure_visible_doc_images_loaded(cx);
+                    cx.notify();
+                    return true;
+                }
+                "enter" => {
+                    let insert_code = self.reference_modal.as_ref().and_then(|m| {
+                        m.active_hit().and_then(|hit| match hit.kind {
+                            flow_api_spec::SearchHitKind::Api(spec) => {
+                                if !spec.insert.is_empty() {
+                                    Some(spec.insert.to_owned())
+                                } else if !spec.example.is_empty() {
+                                    Some(spec.example.to_owned())
+                                } else {
+                                    None
+                                }
+                            }
+                            flow_api_spec::SearchHitKind::Guide { .. } => None,
+                        })
+                    });
+                    if let Some(code) = insert_code {
+                        self.handle_reference_modal_action(
+                            ReferenceModalAction::InsertCode(code),
+                            window,
+                            cx,
+                        );
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
         if self.palette_composer.is_some()
             && !keystroke.modifiers.control
             && !keystroke.modifiers.platform
@@ -2455,6 +2553,172 @@ impl FlowStudioView {
                     && comp.hovered_block != bid
                 {
                     comp.hovered_block = bid;
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn open_reference_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.completion_popup.close();
+        self.inline_picker = None;
+        self.palette_composer = None;
+        self.add_menu = None;
+        self.examples_menu_open = false;
+
+        let initial_sym = {
+            let ed = self.code_input.read(cx);
+            let src = ed.value().to_string();
+            let cur = ed.cursor();
+            crate::code_editor::symbol_at_cursor(&src, cur)
+        };
+
+        self.reference_modal = Some(ReferenceModalState::open(initial_sym.as_deref()));
+        #[cfg(target_arch = "wasm32")]
+        crate::viewers::webgl_viewport::set_modal_occluded(true);
+
+        self.reference_search_input.update(cx, |inp, cx| {
+            inp.set_value(String::new(), window, cx);
+            inp.focus(window, cx);
+        });
+        self.ensure_visible_doc_images_loaded(cx);
+        cx.notify();
+    }
+
+    fn close_reference_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reference_modal = None;
+        #[cfg(target_arch = "wasm32")]
+        crate::viewers::webgl_viewport::set_modal_occluded(false);
+        if self.editing_code_node.is_some() {
+            self.code_input.update(cx, |ed, cx| ed.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
+    fn ensure_visible_doc_images_loaded(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<String> = match self.reference_modal.as_ref() {
+            Some(modal) => modal
+                .visible_doc_image_paths()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            None => return,
+        };
+        for path in paths {
+            if self.doc_image_cache.contains_key(&path) {
+                continue;
+            }
+            self.doc_image_cache
+                .insert(path.clone(), DocImageEntry::Loading);
+            #[cfg(target_arch = "wasm32")]
+            {
+                let path_clone = path.clone();
+                cx.spawn(async move |this, cx| {
+                    let loaded =
+                        crate::reference_modal::fetch_doc_image_web(path_clone.clone()).await;
+                    let _ = this.update(cx, |studio, cx| {
+                        let entry = match loaded {
+                            Some((image, width, height)) => DocImageEntry::Loaded {
+                                image,
+                                width,
+                                height,
+                            },
+                            None => DocImageEntry::Unavailable,
+                        };
+                        studio.doc_image_cache.insert(path_clone, entry);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let entry = match crate::reference_modal::load_doc_image_native(&path) {
+                    Some((image, width, height)) => DocImageEntry::Loaded {
+                        image,
+                        width,
+                        height,
+                    },
+                    None => DocImageEntry::Unavailable,
+                };
+                self.doc_image_cache.insert(path, entry);
+            }
+        }
+    }
+
+    fn handle_reference_modal_action(
+        &mut self,
+        action: ReferenceModalAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ReferenceModalAction::Close => {
+                self.close_reference_modal(window, cx);
+            }
+            ReferenceModalAction::SelectIndex(idx) => {
+                if let Some(modal) = self.reference_modal.as_mut() {
+                    if idx < modal.hits.len() {
+                        modal.selected = idx;
+                        modal.active_guide_section = None;
+                        modal.status_toast = None;
+                    }
+                }
+                self.ensure_visible_doc_images_loaded(cx);
+                cx.notify();
+            }
+            ReferenceModalAction::SetMode(mode) => {
+                if let Some(modal) = self.reference_modal.as_mut() {
+                    modal.set_mode(mode);
+                    modal.status_toast = None;
+                }
+                self.ensure_visible_doc_images_loaded(cx);
+                cx.notify();
+            }
+            ReferenceModalAction::SetCategory(cat) => {
+                if let Some(modal) = self.reference_modal.as_mut() {
+                    modal.set_category(cat);
+                    modal.status_toast = None;
+                }
+                self.ensure_visible_doc_images_loaded(cx);
+                cx.notify();
+            }
+            ReferenceModalAction::QuickQuery(q) => {
+                let q_str = q.to_owned();
+                if let Some(modal) = self.reference_modal.as_mut() {
+                    modal.set_query(q_str.clone());
+                    modal.status_toast = None;
+                }
+                self.reference_search_input.update(cx, |inp, cx| {
+                    inp.set_value(q_str, window, cx);
+                    inp.focus(window, cx);
+                });
+                self.ensure_visible_doc_images_loaded(cx);
+                cx.notify();
+            }
+            ReferenceModalAction::SelectGuideSection(sec_id) => {
+                if let Some(modal) = self.reference_modal.as_mut() {
+                    modal.active_guide_section = Some(sec_id);
+                    modal.detail_scroll.scroll_to_item(0);
+                }
+                cx.notify();
+            }
+            ReferenceModalAction::CopyCode(code) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(code));
+                if let Some(modal) = self.reference_modal.as_mut() {
+                    modal.status_toast = Some("Copied to clipboard".to_owned());
+                }
+                cx.notify();
+            }
+            ReferenceModalAction::InsertCode(code) => {
+                self.close_reference_modal(window, cx);
+                if self.editing_code_node.is_some() {
+                    let cur = self.code_input.read(cx).cursor();
+                    self.replace_code_inner_range(cur..cur, code, window, cx);
+                } else {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(code));
+                    self.status = "Copied snippet to clipboard (open a code node to insert)".into();
                     cx.notify();
                 }
             }
@@ -5204,7 +5468,64 @@ impl FlowStudioView {
                                     text_muted()
                                 },
                             ))
-                    })),
+                    }))
+                    .child({
+                        let docs_open = self.reference_modal.is_some();
+                        div()
+                            .id("btn-top-docs")
+                            .h(px(32.0))
+                            .px(px(10.0))
+                            .flex_shrink_0()
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .border_1()
+                            .bg(if docs_open {
+                                rgba(accent_invert_bg())
+                            } else {
+                                rgba(bg_panel())
+                            })
+                            .border_color(if docs_open {
+                                rgba(accent_invert_bg())
+                            } else {
+                                rgba(border_subtle())
+                            })
+                            .hover(move |s| {
+                                if docs_open {
+                                    s.bg(rgba(accent_invert_bg()))
+                                } else {
+                                    s.border_color(rgba(border_active()))
+                                        .text_color(rgba(text_primary()))
+                                }
+                            })
+                            .active(|s| s.opacity(0.85))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if docs_open {
+                                rgba(accent_invert_text())
+                            } else {
+                                rgba(text_primary())
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.reference_modal.is_some() {
+                                    this.close_reference_modal(window, cx);
+                                } else {
+                                    this.open_reference_modal(window, cx);
+                                }
+                            }))
+                            .child(icon(
+                                StudioIcon::Book,
+                                12.5,
+                                if docs_open {
+                                    accent_invert_text()
+                                } else {
+                                    text_muted()
+                                },
+                            ))
+                            .child("Docs")
+                    }),
             )
             .child(
                 // Center + Right: OpenSchematic 32px controls, Segmented layout switcher, and ONE red Run CTA
@@ -7434,6 +7755,48 @@ impl FlowStudioView {
                             window.dispatch_action(Box::new(ToggleCodeActions), cx);
                         })),
                     ))
+                    .child(
+                        div()
+                            .id("code-btn-docs")
+                            .h(px(24.0))
+                            .px(px(7.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .bg(rgba(if self.reference_modal.is_some() {
+                                accent_soft()
+                            } else {
+                                bg_panel()
+                            }))
+                            .border_1()
+                            .border_color(rgba(if self.reference_modal.is_some() {
+                                border_active()
+                            } else {
+                                border_subtle()
+                            }))
+                            .hover(|s| {
+                                s.bg(rgba(bg_surface_hover()))
+                                    .border_color(rgba(border_strong()))
+                            })
+                            .active(|s| s.opacity(0.8))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.0))
+                            .text_color(rgba(if self.reference_modal.is_some() {
+                                accent_ink()
+                            } else {
+                                text_secondary()
+                            }))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.reference_modal.is_some() {
+                                    this.close_reference_modal(window, cx);
+                                } else {
+                                    this.open_reference_modal(window, cx);
+                                }
+                            }))
+                            .child(icon(StudioIcon::Book, 11.5, text_secondary()))
+                            .child("Docs"),
+                    )
                     .child(
                         div()
                             .id("code-btn-palette")
@@ -12421,23 +12784,45 @@ impl DivCondExt for gpui::Div {}
 impl DivCondExt for gpui::Stateful<gpui::Div> {}
 
 impl Render for FlowStudioView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.fp_immersive_mode {
             #[cfg(target_arch = "wasm32")]
             {
-                let blocked = cx.has_active_drag();
+                let blocked = cx.has_active_drag() || self.reference_modal.is_some();
                 self.viewer_panel.update(cx, |vp, _| {
                     vp.set_webgl_blocked(blocked);
                 });
+                crate::viewers::webgl_viewport::set_modal_occluded(self.reference_modal.is_some());
             }
             return self.render_fp_immersive_workspace(cx);
         }
 
         let add_palette = self.render_add_node_palette(cx);
         let examples_menu = self.render_examples_menu(cx);
+        let reference_overlay = self.reference_modal.as_ref().map(|modal| {
+            let vp_size = window.viewport_size();
+            let w: f32 = vp_size.width.into();
+            let h: f32 = vp_size.height.into();
+            let weak = cx.entity().downgrade();
+            render_reference_modal(
+                modal,
+                &self.reference_search_input,
+                &self.doc_image_cache,
+                w,
+                h,
+                Rc::new(move |action, window, cx| {
+                    if let Some(studio) = weak.upgrade() {
+                        studio.update(cx, |this, cx| {
+                            this.handle_reference_modal_action(action, window, cx);
+                        });
+                    }
+                }),
+            )
+        });
 
         #[cfg(target_arch = "wasm32")]
         {
+            crate::viewers::webgl_viewport::set_modal_occluded(reference_overlay.is_some());
             // A maximised panel covers the others, and the 3D view would stay drawn on top of it.
             let covered = |kind: StudioPanelKind| {
                 let area = self.dock_area.read(cx);
@@ -12472,6 +12857,7 @@ impl Render for FlowStudioView {
             let blocked = !viewer_mounted
                 || add_palette.is_some()
                 || examples_menu.is_some()
+                || reference_overlay.is_some()
                 || cx.has_active_drag();
             self.viewer_panel.update(cx, |vp, _| {
                 vp.set_webgl_blocked(blocked);
@@ -12569,14 +12955,14 @@ impl Render for FlowStudioView {
                             .flex_shrink_0();
                         if in_code {
                             hints = hints
+                                .child(kbd_hint("F1 / ⌘K", "Docs"))
                                 .child(kbd_hint("⌘F", "Find"))
-                                .child(kbd_hint("⌘G", "Line"))
                                 .child(kbd_hint("⌘2", "Graph"))
                                 .child(kbd_hint("⌘↵", "Run"));
                         } else {
                             hints = hints
+                                .child(kbd_hint("F1 / ⌘K", "Docs"))
                                 .child(kbd_hint("Space", "Pan"))
-                                .child(kbd_hint("F", "Frame"))
                                 .child(kbd_hint("⌘1", "Code"))
                                 .child(kbd_hint("⌘↵", "Run"));
                         }
@@ -12585,6 +12971,7 @@ impl Render for FlowStudioView {
             })
             .children(add_palette)
             .children(examples_menu)
+            .children(reference_overlay)
     }
 }
 

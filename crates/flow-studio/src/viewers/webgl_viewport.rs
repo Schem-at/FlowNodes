@@ -1625,6 +1625,10 @@ pub fn sync_and_render_uploaded(
     max_y_rel: i32,
     rect: (f32, f32, f32, f32),
 ) -> bool {
+    if MODAL_OCCLUDED.with(|c| c.get()) {
+        hide();
+        return true;
+    }
     let (x, y, w, h) = rect;
     if w < 4.0 || h < 4.0 {
         hide();
@@ -1733,6 +1737,10 @@ pub fn sync_and_render(
     max_y_rel: i32,
     rect: (f32, f32, f32, f32),
 ) -> Option<UploadSummary> {
+    if MODAL_OCCLUDED.with(|c| c.get()) {
+        hide();
+        return None;
+    }
     let (x, y, w, h) = rect;
     if w < 4.0 || h < 4.0 {
         hide();
@@ -1803,6 +1811,19 @@ pub fn sync_and_render(
 /// the panel it belongs to when that panel scrolls it partly out of sight.
 pub fn clip_to(left: f32, top: f32, right: f32, bottom: f32) {
     CLIP.with(|clip| *clip.borrow_mut() = Some([left, top, right, bottom]));
+}
+
+thread_local! {
+    static MODAL_OCCLUDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Suppress the hardware WebGL2 `<canvas>` overlay while a full-screen modal (e.g. Reference &
+/// Guides) is open so the DOM canvas never floats above GPUI's modal surface.
+pub fn set_modal_occluded(occluded: bool) {
+    MODAL_OCCLUDED.with(|c| c.set(occluded));
+    if occluded {
+        hide();
+    }
 }
 
 /// Hide the hardware WebGL2 `<canvas>` immediately (when switching tabs, non-schematic viewers,

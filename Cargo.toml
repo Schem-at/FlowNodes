@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/gpui-graph",
+    "crates/flow-api-spec",
     "crates/flow-engine",
     "crates/flow-studio",
 ]

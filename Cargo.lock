@@ -1788,11 +1788,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ce81f49ae8a0482e4c55ea62ebbd7e5a686af544c00b9d090bba3ff9be97b3d"
 
 [[package]]
+name = "flow-api-spec"
+version = "0.2.0"
+
+[[package]]
 name = "flow-engine"
 version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "flow-api-spec",
  "image",
  "indexmap",
  "mc-tick",
@@ -1820,6 +1825,7 @@ dependencies = [
  "base64 0.22.1",
  "console_error_panic_hook",
  "console_log",
+ "flow-api-spec",
  "flow-engine",
  "getrandom 0.2.17",
  "getrandom 0.3.4",

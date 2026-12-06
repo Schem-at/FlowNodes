@@ -262,32 +262,27 @@ fn is_flow_special_var(word: &str) -> bool {
 fn is_flow_type_or_global(word: &str) -> bool {
     matches!(
         word,
-        "Field"
-            | "Material"
-            | "Build"
+        "Build"
             | "Grid"
-            | "Schematic"
-            | "SchematicUtils"
+            | "Field"
+            | "Material"
+            | "Palette"
+            | "Sim"
+            | "BuildAnimation"
+            | "Image"
+            | "Mcfunction"
+            | "McfunctionBuilder"
             | "Blocks"
             | "Calculator"
-            | "Noise"
-            | "Easing"
             | "Random"
-            | "Image"
-            | "Vec2"
-            | "Vec3"
-            | "Vec"
-            | "Rom"
-            | "Asm"
+            | "Easing"
+            | "Table"
+            | "Bytes"
             | "Progress"
             | "Logger"
             | "Schemati"
-            | "Nucleation"
-            | "Bytes"
-            | "Table"
-            | "Mcfunction"
-            | "Combinatorics"
-            | "Pathfinding"
+            | "world"
+            | "console"
             | "Math"
             | "Array"
             | "Object"
@@ -302,7 +297,6 @@ fn is_flow_type_or_global(word: &str) -> bool {
             | "Uint8ClampedArray"
             | "Int32Array"
             | "Float32Array"
-            | "console"
     )
 }
 
@@ -655,822 +649,7 @@ struct ApiEntry {
     doc: &'static str,
 }
 
-const INPUT_MEMBERS: &[ApiEntry] = &[
-    ApiEntry {
-        name: "slider",
-        kind: CompletionItemKind::METHOD,
-        signature: "slider(name: string, opts?: { min?: number; max?: number; step?: number; default?: number }): number",
-        insert: "slider(",
-        doc: "Reads a numeric slider input port. Declares an interactive slider control on the Flow graph.",
-    },
-    ApiEntry {
-        name: "number",
-        kind: CompletionItemKind::METHOD,
-        signature: "number(name: string, opts?: { min?: number; max?: number; step?: number; default?: number }): number",
-        insert: "number(",
-        doc: "Reads a numeric input port (integer or floating-point).",
-    },
-    ApiEntry {
-        name: "string",
-        kind: CompletionItemKind::METHOD,
-        signature: "string(name: string, defaultValue?: string): string",
-        insert: "string(",
-        doc: "Reads a text string input port.",
-    },
-    ApiEntry {
-        name: "toggle",
-        kind: CompletionItemKind::METHOD,
-        signature: "toggle(name: string, defaultValue?: boolean): boolean",
-        insert: "toggle(",
-        doc: "Reads a boolean toggle switch input port.",
-    },
-    ApiEntry {
-        name: "boolean",
-        kind: CompletionItemKind::METHOD,
-        signature: "boolean(name: string, defaultValue?: boolean): boolean",
-        insert: "boolean(",
-        doc: "Reads a boolean input port.",
-    },
-    ApiEntry {
-        name: "block",
-        kind: CompletionItemKind::METHOD,
-        signature: "block(name: string, defaultBlock?: string): string",
-        insert: "block(",
-        doc: "Reads a Minecraft block ID input (e.g. `'stone_bricks'` or `'minecraft:oak_planks'`).",
-    },
-    ApiEntry {
-        name: "palette",
-        kind: CompletionItemKind::METHOD,
-        signature: "palette(name: string, defaultPreset?: string): BlockPalette",
-        insert: "palette(",
-        doc: "Reads a block palette selection input (resolve with `Blocks.palette(...)`).",
-    },
-    ApiEntry {
-        name: "enum",
-        kind: CompletionItemKind::METHOD,
-        signature: "enum(name: string, options: string[], defaultValue?: string): string",
-        insert: "enum(",
-        doc: "Reads an enumerated choice input.",
-    },
-    ApiEntry {
-        name: "vec3",
-        kind: CompletionItemKind::METHOD,
-        signature: "vec3(name: string, defaultValue?: [number, number, number]): Vec3",
-        insert: "vec3(",
-        doc: "Reads a 3D coordinate `[x, y, z]` input.",
-    },
-    ApiEntry {
-        name: "field",
-        kind: CompletionItemKind::METHOD,
-        signature: "field(name: string): Field | undefined",
-        insert: "field(",
-        doc: "Reads a signed-distance or noise `Field` wired from an upstream node.",
-    },
-    ApiEntry {
-        name: "build",
-        kind: CompletionItemKind::METHOD,
-        signature: "build(name: string): Schematic",
-        insert: "build(",
-        doc: "Reads a mutable Nucleation `Build` / `Schematic` wired from an upstream node.",
-    },
-    ApiEntry {
-        name: "schematic",
-        kind: CompletionItemKind::METHOD,
-        signature: "schematic(name: string): Schematic",
-        insert: "schematic(",
-        doc: "Reads a `Schematic` value from a connected input port or file.",
-    },
-    ApiEntry {
-        name: "grid",
-        kind: CompletionItemKind::METHOD,
-        signature: "grid(name: string): Grid",
-        insert: "grid(",
-        doc: "Reads a 2D heightmap/scalar `Grid` from an upstream node.",
-    },
-    ApiEntry {
-        name: "image",
-        kind: CompletionItemKind::METHOD,
-        signature: "image(name: string): PixelImage",
-        insert: "image(",
-        doc: "Reads an image asset input.",
-    },
-    ApiEntry {
-        name: "file",
-        kind: CompletionItemKind::METHOD,
-        signature: "file(name: string): ToolFile",
-        insert: "file(",
-        doc: "Reads a binary or text file input.",
-    },
-    ApiEntry {
-        name: "any",
-        kind: CompletionItemKind::METHOD,
-        signature: "any(name: string): any",
-        insert: "any(",
-        doc: "Reads any dynamically typed input value from a port.",
-    },
-];
-
-const FIELD_STATIC_MEMBERS: &[ApiEntry] = &[
-    ApiEntry {
-        name: "sphere",
-        kind: CompletionItemKind::METHOD,
-        signature: "Field.sphere(radius: number): Field",
-        insert: "sphere(",
-        doc: "Creates a 3D signed-distance sphere field centered at the origin.",
-    },
-    ApiEntry {
-        name: "box",
-        kind: CompletionItemKind::METHOD,
-        signature: "Field.box(hx: number, hy: number, hz: number, round?: number): Field",
-        insert: "box(",
-        doc: "Creates a 3D SDF box field with half-extents `(hx, hy, hz)` and optional edge rounding.",
-    },
-    ApiEntry {
-        name: "cylinder",
-        kind: CompletionItemKind::METHOD,
-        signature: "Field.cylinder(radius: number, height: number): Field",
-        insert: "cylinder(",
-        doc: "Creates a vertical 3D SDF cylinder field.",
-    },
-    ApiEntry {
-        name: "capsule",
-        kind: CompletionItemKind::METHOD,
-        signature: "Field.capsule(ax, ay, az, bx, by, bz, radius): Field",
-        insert: "capsule(",
-        doc: "Creates a 3D SDF capsule between two points.",
-    },
-    ApiEntry {
-        name: "torus",
-        kind: CompletionItemKind::METHOD,
-        signature: "Field.torus(majorRadius: number, minorRadius: number): Field",
-        insert: "torus(",
-        doc: "Creates a 3D SDF torus centered on the XZ plane.",
-    },
-    ApiEntry {
-        name: "cone",
-        kind: CompletionItemKind::METHOD,
-        signature: "Field.cone(radius: number, height: number): Field",
-        insert: "cone(",
-        doc: "Creates a 3D SDF cone field.",
-    },
-    ApiEntry {
-        name: "perlin2",
-        kind: CompletionItemKind::METHOD,
-        signature: "Field.perlin2(frequency: number, seed?: number, octaves?: number): Field",
-        insert: "perlin2(",
-        doc: "Creates a 2D fractal Perlin noise field (ideal for `Grid.fromField(...)`).",
-    },
-    ApiEntry {
-        name: "perlin3",
-        kind: CompletionItemKind::METHOD,
-        signature: "Field.perlin3(frequency: number, seed?: number, octaves?: number): Field",
-        insert: "perlin3(",
-        doc: "Creates a 3D fractal Perlin noise field for caves, clouds, and terrain.",
-    },
-    ApiEntry {
-        name: "simplex2",
-        kind: CompletionItemKind::METHOD,
-        signature: "Field.simplex2(frequency: number, seed?: number, octaves?: number): Field",
-        insert: "simplex2(",
-        doc: "Creates a 2D simplex noise field.",
-    },
-    ApiEntry {
-        name: "simplex3",
-        kind: CompletionItemKind::METHOD,
-        signature: "Field.simplex3(frequency: number, seed?: number, octaves?: number): Field",
-        insert: "simplex3(",
-        doc: "Creates a 3D simplex noise field.",
-    },
-    ApiEntry {
-        name: "worley",
-        kind: CompletionItemKind::METHOD,
-        signature: "Field.worley(frequency: number, seed?: number): Field",
-        insert: "worley(",
-        doc: "Creates a cellular / Worley Voronoi distance field.",
-    },
-    ApiEntry {
-        name: "create",
-        kind: CompletionItemKind::METHOD,
-        signature: "Field.create(width: number, height: number, fn?: number | ((x, z) => number)): FieldData",
-        insert: "create(",
-        doc: "Creates a 2D numeric `FieldData` array.",
-    },
-    ApiEntry {
-        name: "fromNoise",
-        kind: CompletionItemKind::METHOD,
-        signature: "Field.fromNoise(width: number, height: number, options?: FractalNoiseOptions): FieldData",
-        insert: "fromNoise(",
-        doc: "Generates a 2D `FieldData` heightmap directly from fractal noise.",
-    },
-    ApiEntry {
-        name: "normalize",
-        kind: CompletionItemKind::METHOD,
-        signature: "Field.normalize(field: FieldData, lo?: number, hi?: number): FieldData",
-        insert: "normalize(",
-        doc: "Rescales a 2D `FieldData` into `[lo, hi]` (default `0..1`).",
-    },
-    ApiEntry {
-        name: "terrace",
-        kind: CompletionItemKind::METHOD,
-        signature: "Field.terrace(field: FieldData, steps: number): FieldData",
-        insert: "terrace(",
-        doc: "Quantizes a 2D field into stepped contour terraces.",
-    },
-    ApiEntry {
-        name: "toTerrain",
-        kind: CompletionItemKind::METHOD,
-        signature: "Field.toTerrain(field: FieldData, options?: { maxHeight?: number; surface?: string; fill?: string }): Schematic",
-        insert: "toTerrain(",
-        doc: "Converts a 2D height field into a Minecraft terrain `Schematic`.",
-    },
-    ApiEntry {
-        name: "toImage",
-        kind: CompletionItemKind::METHOD,
-        signature: "Field.toImage(field: FieldData, palette?: string): Image",
-        insert: "toImage(",
-        doc: "Renders a 2D field to a color-mapped `Image`.",
-    },
-];
-
-const FIELD_INSTANCE_MEMBERS: &[ApiEntry] = &[
-    ApiEntry {
-        name: "smoothUnion",
-        kind: CompletionItemKind::METHOD,
-        signature: "smoothUnion(other: Field, k: number): Field",
-        insert: "smoothUnion(",
-        doc: "Smooth polynomial CSG union with blend radius `k`.",
-    },
-    ApiEntry {
-        name: "smoothSubtract",
-        kind: CompletionItemKind::METHOD,
-        signature: "smoothSubtract(other: Field, k: number): Field",
-        insert: "smoothSubtract(",
-        doc: "Smooth CSG subtraction with blend radius `k`.",
-    },
-    ApiEntry {
-        name: "smoothIntersect",
-        kind: CompletionItemKind::METHOD,
-        signature: "smoothIntersect(other: Field, k: number): Field",
-        insert: "smoothIntersect(",
-        doc: "Smooth CSG intersection with blend radius `k`.",
-    },
-    ApiEntry {
-        name: "union",
-        kind: CompletionItemKind::METHOD,
-        signature: "union(other: Field): Field",
-        insert: "union(",
-        doc: "Sharp CSG union (`min(a, b)`).",
-    },
-    ApiEntry {
-        name: "subtract",
-        kind: CompletionItemKind::METHOD,
-        signature: "subtract(other: Field): Field",
-        insert: "subtract(",
-        doc: "Sharp CSG subtraction (`max(a, -b)`).",
-    },
-    ApiEntry {
-        name: "intersect",
-        kind: CompletionItemKind::METHOD,
-        signature: "intersect(other: Field): Field",
-        insert: "intersect(",
-        doc: "Sharp CSG intersection (`max(a, b)`).",
-    },
-    ApiEntry {
-        name: "translate",
-        kind: CompletionItemKind::METHOD,
-        signature: "translate(dx: number, dy: number, dz: number): Field",
-        insert: "translate(",
-        doc: "Translates the field by `(dx, dy, dz)` blocks.",
-    },
-    ApiEntry {
-        name: "scale",
-        kind: CompletionItemKind::METHOD,
-        signature: "scale(factor: number): Field",
-        insert: "scale(",
-        doc: "Uniformly scales the SDF field.",
-    },
-    ApiEntry {
-        name: "rotate",
-        kind: CompletionItemKind::METHOD,
-        signature: "rotate(rx: number, ry: number, rz: number): Field",
-        insert: "rotate(",
-        doc: "Rotates the field around X/Y/Z axes.",
-    },
-    ApiEntry {
-        name: "shell",
-        kind: CompletionItemKind::METHOD,
-        signature: "shell(thickness: number): Field",
-        insert: "shell(",
-        doc: "Hollows the SDF into a surface shell of the given block thickness.",
-    },
-    ApiEntry {
-        name: "offset",
-        kind: CompletionItemKind::METHOD,
-        signature: "offset(delta: number): Field",
-        insert: "offset(",
-        doc: "Expands (`delta > 0`) or erodes (`delta < 0`) the SDF surface.",
-    },
-    ApiEntry {
-        name: "voxelize",
-        kind: CompletionItemKind::METHOD,
-        signature: "voxelize(material: Material | string, opts?: { name?: string; bounds?: [number, number, number, number, number, number] }): Schematic",
-        insert: "voxelize(",
-        doc: "Evaluates the SDF into a native Nucleation `Schematic` painted with `material`.",
-    },
-];
-
-const MATERIAL_MEMBERS: &[ApiEntry] = &[
-    ApiEntry {
-        name: "oklabGradient",
-        kind: CompletionItemKind::METHOD,
-        signature: "Material.oklabGradient(fromHex: string, toHex: string, opts?: { family?: string; axis?: 'x' | 'y' | 'z'; min?: number; max?: number; dither?: boolean }): Material",
-        insert: "oklabGradient(",
-        doc: "Perceptually smooth OKLab color gradient across Minecraft blocks (supports `'concrete'`, `'terracotta'`, `'wool'`, `'stone'`, dithering, and axis bounds).",
-    },
-    ApiEntry {
-        name: "solid",
-        kind: CompletionItemKind::METHOD,
-        signature: "Material.solid(blockId: string): Material",
-        insert: "solid(",
-        doc: "Uniform single-block material (e.g. `Material.solid('stone_bricks')`).",
-    },
-    ApiEntry {
-        name: "noise",
-        kind: CompletionItemKind::METHOD,
-        signature: "Material.noise(blocks: string[], opts?: { frequency?: number; seed?: number }): Material",
-        insert: "noise(",
-        doc: "3D noise-blended multi-block material for natural stone/moss variation.",
-    },
-    ApiEntry {
-        name: "gradient",
-        kind: CompletionItemKind::METHOD,
-        signature: "Material.gradient(blocks: string[], opts?: { axis?: 'x' | 'y' | 'z'; min?: number; max?: number; dither?: boolean }): Material",
-        insert: "gradient(",
-        doc: "Gradient across an explicit ordered list of Minecraft block IDs.",
-    },
-    ApiEntry {
-        name: "checker",
-        kind: CompletionItemKind::METHOD,
-        signature: "Material.checker(blockA: string, blockB: string, scale?: number): Material",
-        insert: "checker(",
-        doc: "3D checkerboard pattern alternating between two blocks.",
-    },
-    ApiEntry {
-        name: "stripes",
-        kind: CompletionItemKind::METHOD,
-        signature: "Material.stripes(blocks: string[], opts?: { axis?: 'x' | 'y' | 'z'; width?: number }): Material",
-        insert: "stripes(",
-        doc: "Banded strata / striped block material along an axis.",
-    },
-];
-
-const BUILD_STATIC_MEMBERS: &[ApiEntry] = &[
-    ApiEntry {
-        name: "create",
-        kind: CompletionItemKind::METHOD,
-        signature: "Build.create(name?: string): Build",
-        insert: "create(",
-        doc: "Creates a new empty native Nucleation `Build` / `Schematic` workspace.",
-    },
-    ApiEntry {
-        name: "fromData",
-        kind: CompletionItemKind::METHOD,
-        signature: "Build.fromData(bytes: Uint8Array): Build",
-        insert: "fromData(",
-        doc: "Decodes a `.litematic`, `.schem`, or `.schematic` binary buffer into a `Build`.",
-    },
-];
-
-const SCHEMATIC_INSTANCE_MEMBERS: &[ApiEntry] = &[
-    ApiEntry {
-        name: "box",
-        kind: CompletionItemKind::METHOD,
-        signature: "box(x0, y0, z0, x1, y1, z1, block: string): this",
-        insert: "box(",
-        doc: "Fills a solid axis-aligned cuboid from `(x0,y0,z0)` to `(x1,y1,z1)` inclusive.",
-    },
-    ApiEntry {
-        name: "walls",
-        kind: CompletionItemKind::METHOD,
-        signature: "walls(x0, y0, z0, x1, y1, z1, block: string): this",
-        insert: "walls(",
-        doc: "Builds the four vertical perimeter walls of a cuboid (open top & bottom).",
-    },
-    ApiEntry {
-        name: "hollowBox",
-        kind: CompletionItemKind::METHOD,
-        signature: "hollowBox(x0, y0, z0, x1, y1, z1, block: string): this",
-        insert: "hollowBox(",
-        doc: "Builds a 6-sided hollow cuboid shell.",
-    },
-    ApiEntry {
-        name: "fill",
-        kind: CompletionItemKind::METHOD,
-        signature: "fill(x0, y0, z0, x1, y1, z1, block: string): this",
-        insert: "fill(",
-        doc: "Fills a cuboid region with `block`.",
-    },
-    ApiEntry {
-        name: "fillExpr",
-        kind: CompletionItemKind::METHOD,
-        signature: "fillExpr(bounds: [x0, y0, z0, x1, y1, z1], expr: string, palette: string[]): this",
-        insert: "fillExpr(",
-        doc: "Native fast expression evaluator over a 3D bounding box; return palette index (`0..n-1`) or `-1` for air.",
-    },
-    ApiEntry {
-        name: "fillColumn",
-        kind: CompletionItemKind::METHOD,
-        signature: "fillColumn(x, z, y0, y1, block: string): this",
-        insert: "fillColumn(",
-        doc: "Fills a vertical column from `y0` to `y1`.",
-    },
-    ApiEntry {
-        name: "fillPlane",
-        kind: CompletionItemKind::METHOD,
-        signature: "fillPlane(x0, z0, x1, z1, y, block: string): this",
-        insert: "fillPlane(",
-        doc: "Fills a flat horizontal XZ rectangle at height `y`.",
-    },
-    ApiEntry {
-        name: "line",
-        kind: CompletionItemKind::METHOD,
-        signature: "line(x0, y0, z0, x1, y1, z1, block: string): this",
-        insert: "line(",
-        doc: "Draws a 3D voxel line segment between two coordinates.",
-    },
-    ApiEntry {
-        name: "sphere",
-        kind: CompletionItemKind::METHOD,
-        signature: "sphere(cx, cy, cz, radius, block: string, hollow?: boolean): this",
-        insert: "sphere(",
-        doc: "Places a solid or hollow voxel sphere.",
-    },
-    ApiEntry {
-        name: "cylinder",
-        kind: CompletionItemKind::METHOD,
-        signature: "cylinder(cx, cy, cz, radius, height, block: string, hollow?: boolean): this",
-        insert: "cylinder(",
-        doc: "Places a vertical voxel cylinder.",
-    },
-    ApiEntry {
-        name: "set",
-        kind: CompletionItemKind::METHOD,
-        signature: "set(x: number, y: number, z: number, block: string): this",
-        insert: "set(",
-        doc: "Sets a single block at `(x, y, z)`.",
-    },
-    ApiEntry {
-        name: "set_block",
-        kind: CompletionItemKind::METHOD,
-        signature: "set_block(x: number, y: number, z: number, block: string): void",
-        insert: "set_block(",
-        doc: "Low-level single block setter.",
-    },
-    ApiEntry {
-        name: "get_block",
-        kind: CompletionItemKind::METHOD,
-        signature: "get_block(x: number, y: number, z: number): string | null",
-        insert: "get_block(",
-        doc: "Returns the block ID at `(x, y, z)` or `null` if air/out-of-bounds.",
-    },
-    ApiEntry {
-        name: "paste",
-        kind: CompletionItemKind::METHOD,
-        signature: "paste(other: Schematic, dx?: number, dy?: number, dz?: number, opts?: { skipAir?: boolean }): this",
-        insert: "paste(",
-        doc: "Pastes another schematic/build into this one at offset `(dx, dy, dz)`.",
-    },
-    ApiEntry {
-        name: "merge",
-        kind: CompletionItemKind::METHOD,
-        signature: "merge(other: Schematic, options?: { at?: Vec3; skipAir?: boolean }): this",
-        insert: "merge(",
-        doc: "Merges another schematic with optional position and air-skipping.",
-    },
-    ApiEntry {
-        name: "clone",
-        kind: CompletionItemKind::METHOD,
-        signature: "clone(): Schematic",
-        insert: "clone()",
-        doc: "Returns a deep copy of this schematic.",
-    },
-    ApiEntry {
-        name: "mirror",
-        kind: CompletionItemKind::METHOD,
-        signature: "mirror(axis: 'x' | 'y' | 'z'): Schematic",
-        insert: "mirror(",
-        doc: "Returns a new schematic mirrored across the given axis.",
-    },
-    ApiEntry {
-        name: "rotate",
-        kind: CompletionItemKind::METHOD,
-        signature: "rotate(degrees: number): Schematic",
-        insert: "rotate(",
-        doc: "Returns a new schematic rotated around Y by multiples of 90°.",
-    },
-    ApiEntry {
-        name: "blockCount",
-        kind: CompletionItemKind::METHOD,
-        signature: "blockCount(): number",
-        insert: "blockCount()",
-        doc: "Returns total count of non-air blocks placed in this schematic.",
-    },
-    ApiEntry {
-        name: "counts",
-        kind: CompletionItemKind::METHOD,
-        signature: "counts(includeAir?: boolean): Array<[string, number]>",
-        insert: "counts(",
-        doc: "Returns block frequency histogram sorted descending.",
-    },
-    ApiEntry {
-        name: "blockCounts",
-        kind: CompletionItemKind::METHOD,
-        signature: "blockCounts(): Map<string, number>",
-        insert: "blockCounts()",
-        doc: "Returns a `Map<blockId, count>` of all placed blocks.",
-    },
-    ApiEntry {
-        name: "blocks",
-        kind: CompletionItemKind::METHOD,
-        signature: "blocks(options?: { includeAir?: boolean }): SchematicBlock[]",
-        insert: "blocks(",
-        doc: "Iterates all blocks as `{ x, y, z, name }` records.",
-    },
-    ApiEntry {
-        name: "bounds",
-        kind: CompletionItemKind::PROPERTY,
-        signature: "readonly bounds: { width, height, depth, min, max }",
-        insert: "bounds",
-        doc: "Bounding box dimensions and min/max coordinates of the schematic.",
-    },
-    ApiEntry {
-        name: "heightmap",
-        kind: CompletionItemKind::METHOD,
-        signature: "heightmap(): { height: number[][]; surface: string[][] }",
-        insert: "heightmap()",
-        doc: "Computes top-most block Y elevation and surface block per `(x, z)` column.",
-    },
-];
-
-const GRID_STATIC_MEMBERS: &[ApiEntry] = &[
-    ApiEntry {
-        name: "fromField",
-        kind: CompletionItemKind::METHOD,
-        signature: "Grid.fromField(field: Field, width: number, depth: number): Grid",
-        insert: "fromField(",
-        doc: "Samples a 2D noise/SDF `Field` onto a `width × depth` native scalar `Grid`.",
-    },
-    ApiEntry {
-        name: "create",
-        kind: CompletionItemKind::METHOD,
-        signature: "Grid.create<T>(width: number, height: number, value: T | ((x, z) => T)): T[][]",
-        insert: "create(",
-        doc: "Creates a 2D array grid filled by value or `(x, z)` callback.",
-    },
-    ApiEntry {
-        name: "bfs",
-        kind: CompletionItemKind::METHOD,
-        signature: "Grid.bfs(grid, start: { x, z }, goal: { x, z }, passable: (x, z) => boolean): GridCell[] | null",
-        insert: "bfs(",
-        doc: "Breadth-first shortest path on a 2D grid.",
-    },
-    ApiEntry {
-        name: "neighbors4",
-        kind: CompletionItemKind::METHOD,
-        signature: "Grid.neighbors4(grid, x: number, z: number): GridCell[]",
-        insert: "neighbors4(",
-        doc: "Returns orthogonal 4-connected neighbor cells inside grid bounds.",
-    },
-    ApiEntry {
-        name: "neighbors8",
-        kind: CompletionItemKind::METHOD,
-        signature: "Grid.neighbors8(grid, x: number, z: number): GridCell[]",
-        insert: "neighbors8(",
-        doc: "Returns 8-connected neighbor cells inside grid bounds.",
-    },
-];
-
-const GRID_INSTANCE_MEMBERS: &[ApiEntry] = &[
-    ApiEntry {
-        name: "normalize",
-        kind: CompletionItemKind::METHOD,
-        signature: "normalize(): Grid",
-        insert: "normalize()",
-        doc: "Normalizes all grid values linearly into `[0, 1]`.",
-    },
-    ApiEntry {
-        name: "erode",
-        kind: CompletionItemKind::METHOD,
-        signature: "erode(iterations: number, rate?: number, deposition?: number): Grid",
-        insert: "erode(",
-        doc: "Runs hydraulic/thermal terrain erosion over the heightmap.",
-    },
-    ApiEntry {
-        name: "terrace",
-        kind: CompletionItemKind::METHOD,
-        signature: "terrace(steps: number): Grid",
-        insert: "terrace(",
-        doc: "Quantizes elevations into stepped contour terraces.",
-    },
-    ApiEntry {
-        name: "blur",
-        kind: CompletionItemKind::METHOD,
-        signature: "blur(radius?: number): Grid",
-        insert: "blur(",
-        doc: "Smooths the 2D scalar grid with a box/Gaussian kernel.",
-    },
-    ApiEntry {
-        name: "clamp",
-        kind: CompletionItemKind::METHOD,
-        signature: "clamp(min: number, max: number): Grid",
-        insert: "clamp(",
-        doc: "Clamps grid entries into `[min, max]`.",
-    },
-    ApiEntry {
-        name: "get",
-        kind: CompletionItemKind::METHOD,
-        signature: "get(x: number, z: number): number",
-        insert: "get(",
-        doc: "Reads the scalar elevation at `(x, z)`.",
-    },
-    ApiEntry {
-        name: "set",
-        kind: CompletionItemKind::METHOD,
-        signature: "set(x: number, z: number, value: number): this",
-        insert: "set(",
-        doc: "Writes a scalar value at `(x, z)`.",
-    },
-    ApiEntry {
-        name: "toArray",
-        kind: CompletionItemKind::METHOD,
-        signature: "toArray(): number[]",
-        insert: "toArray()",
-        doc: "Copies the entire grid into a flat row-major JS array in one fast native call (`z * width + x`).",
-    },
-    ApiEntry {
-        name: "fromArray",
-        kind: CompletionItemKind::METHOD,
-        signature: "Grid.fromArray(width: number, height: number, values: number[]): Grid",
-        insert: "fromArray(",
-        doc: "Builds a native `Grid` from a flat row-major array in one bulk call.",
-    },
-    ApiEntry {
-        name: "toBiomes",
-        kind: CompletionItemKind::METHOD,
-        signature: "toBiomes(moisture: Grid, opts: { amplitude: number; waterY?: number; biomes: BiomeRule[] }): Schematic",
-        insert: "toBiomes(",
-        doc: "Extrudes elevation + moisture grids into a multi-biome Minecraft terrain `Schematic`.",
-    },
-    ApiEntry {
-        name: "toImage",
-        kind: CompletionItemKind::METHOD,
-        signature: "toImage(palette?: 'terrain' | 'viridis' | 'grayscale' | 'magma'): Image",
-        insert: "toImage(",
-        doc: "Renders the grid heightmap to an image.",
-    },
-];
-
-const BLOCKS_MEMBERS: &[ApiEntry] = &[
-    ApiEntry {
-        name: "palette",
-        kind: CompletionItemKind::METHOD,
-        signature: "Blocks.palette(choice?: Partial<BlockPalette>): ResolvedPalette",
-        insert: "palette(",
-        doc: "Resolves a `BlockPalette` preset + include/exclude/replace rules against Nucleation.",
-    },
-    ApiEntry {
-        name: "image",
-        kind: CompletionItemKind::METHOD,
-        signature: "Blocks.image(file: unknown, width?: number): Promise<PixelImage>",
-        insert: "image(",
-        doc: "Decodes and optionally resizes an uploaded image into RGBA `PixelImage`.",
-    },
-    ApiEntry {
-        name: "skin",
-        kind: CompletionItemKind::METHOD,
-        signature: "Blocks.skin(username: string): Promise<SkinProfile>",
-        insert: "skin(",
-        doc: "Fetches a Minecraft player's skin texture and slim/classic model metadata.",
-    },
-    ApiEntry {
-        name: "pixelArt",
-        kind: CompletionItemKind::METHOD,
-        signature: "Blocks.pixelArt(image: PixelImage, palette: ResolvedPalette, orientation?: string, dither?: boolean): Schematic",
-        insert: "pixelArt(",
-        doc: "Converts a `PixelImage` into a Minecraft block pixel-art `Schematic`.",
-    },
-    ApiEntry {
-        name: "statue",
-        kind: CompletionItemKind::METHOD,
-        signature: "Blocks.statue(skin: SkinProfile, palette: ResolvedPalette, scale?: number, overlay?: string, parts?: string[]): Schematic",
-        insert: "statue(",
-        doc: "Builds a 3D Minecraft player statue schematic from a `SkinProfile`.",
-    },
-    ApiEntry {
-        name: "measure",
-        kind: CompletionItemKind::METHOD,
-        signature: "Blocks.measure(schematic): { dimensions, block_count, blocks_used, palette_size, placed }",
-        insert: "measure(",
-        doc: "Computes dimensions and material bill-of-quantities for a schematic.",
-    },
-    ApiEntry {
-        name: "export",
-        kind: CompletionItemKind::METHOD,
-        signature: "Blocks.export(schematic, format?: 'litematic' | 'schem' | 'nbt'): { base64, format }",
-        insert: "export(",
-        doc: "Serializes a schematic into the chosen Minecraft schematic format.",
-    },
-];
-
-const CALCULATOR_MEMBERS: &[ApiEntry] = &[
-    ApiEntry {
-        name: "clamp",
-        kind: CompletionItemKind::METHOD,
-        signature: "Calculator.clamp(value: number, min: number, max: number): number",
-        insert: "clamp(",
-        doc: "Clamps `value` to `[min, max]`.",
-    },
-    ApiEntry {
-        name: "lerp",
-        kind: CompletionItemKind::METHOD,
-        signature: "Calculator.lerp(a: number, b: number, t: number): number",
-        insert: "lerp(",
-        doc: "Linearly interpolates between `a` and `b` by `t`.",
-    },
-    ApiEntry {
-        name: "remap",
-        kind: CompletionItemKind::METHOD,
-        signature: "Calculator.remap(value, inMin, inMax, outMin, outMax): number",
-        insert: "remap(",
-        doc: "Maps `value` from `[inMin, inMax]` into `[outMin, outMax]`.",
-    },
-    ApiEntry {
-        name: "distance2D",
-        kind: CompletionItemKind::METHOD,
-        signature: "Calculator.distance2D(x1, y1, x2, y2): number",
-        insert: "distance2D(",
-        doc: "Euclidean distance in 2D.",
-    },
-    ApiEntry {
-        name: "distance3D",
-        kind: CompletionItemKind::METHOD,
-        signature: "Calculator.distance3D(x1, y1, z1, x2, y2, z2): number",
-        insert: "distance3D(",
-        doc: "Euclidean distance in 3D.",
-    },
-    ApiEntry {
-        name: "degToRad",
-        kind: CompletionItemKind::METHOD,
-        signature: "Calculator.degToRad(degrees: number): number",
-        insert: "degToRad(",
-        doc: "Converts degrees to radians.",
-    },
-    ApiEntry {
-        name: "radToDeg",
-        kind: CompletionItemKind::METHOD,
-        signature: "Calculator.radToDeg(radians: number): number",
-        insert: "radToDeg(",
-        doc: "Converts radians to degrees.",
-    },
-];
-
-const NOISE_MEMBERS: &[ApiEntry] = &[
-    ApiEntry {
-        name: "get2D",
-        kind: CompletionItemKind::METHOD,
-        signature: "Noise.get2D(x: number, y: number, frequency?: number): number",
-        insert: "get2D(",
-        doc: "2D coherent noise in `[-1, 1]`.",
-    },
-    ApiEntry {
-        name: "get3D",
-        kind: CompletionItemKind::METHOD,
-        signature: "Noise.get3D(x: number, y: number, z: number, frequency?: number): number",
-        insert: "get3D(",
-        doc: "3D coherent noise in `[-1, 1]`.",
-    },
-    ApiEntry {
-        name: "getFractal2D",
-        kind: CompletionItemKind::METHOD,
-        signature: "Noise.getFractal2D(x, y, opts?: { octaves?, frequency?, lacunarity?, persistence? }): number",
-        insert: "getFractal2D(",
-        doc: "Multi-octave fractal 2D noise.",
-    },
-    ApiEntry {
-        name: "getFractal3D",
-        kind: CompletionItemKind::METHOD,
-        signature: "Noise.getFractal3D(x, y, z, opts?: FractalNoiseOptions): number",
-        insert: "getFractal3D(",
-        doc: "Multi-octave fractal 3D noise.",
-    },
-    ApiEntry {
-        name: "worley",
-        kind: CompletionItemKind::METHOD,
-        signature: "Noise.worley(x, y, opts?: { frequency?, jitter? }): number",
-        insert: "worley(",
-        doc: "2D Worley / Voronoi cellular noise.",
-    },
-];
+// Flow API entries come directly from `flow_api_spec` (single source of truth).
 
 const MATH_MEMBERS: &[ApiEntry] = &[
     ApiEntry { name: "floor", kind: CompletionItemKind::METHOD, signature: "Math.floor(x: number): number", insert: "floor(", doc: "Rounds down to the largest integer <= `x`." },
@@ -1486,27 +665,7 @@ const MATH_MEMBERS: &[ApiEntry] = &[
     ApiEntry { name: "PI", kind: CompletionItemKind::CONSTANT, signature: "Math.PI: number", insert: "PI", doc: "Ratio of a circle's circumference to its diameter (`3.14159...`)." },
 ];
 
-const TOP_LEVEL_GLOBALS: &[ApiEntry] = &[
-    ApiEntry { name: "input", kind: CompletionItemKind::VARIABLE, signature: "const input: FlowInputReader", insert: "input.", doc: "Reads typed inputs and upstream wired ports (`input.slider(...)`, `input.field(...)`, `input.build(...)`, `input.block(...)`)." },
-    ApiEntry { name: "progress", kind: CompletionItemKind::FUNCTION, signature: "progress(fraction: number, message?: string): void", insert: "progress(", doc: "Reports node execution progress (`0.0..1.0`) with a live status line." },
-    ApiEntry { name: "Field", kind: CompletionItemKind::CLASS, signature: "declare const Field", insert: "Field.", doc: "3D Signed-Distance Field (SDF) & fractal noise primitives (`Field.sphere`, `Field.box`, `Field.perlin2`, ...)." },
-    ApiEntry { name: "Material", kind: CompletionItemKind::CLASS, signature: "declare const Material", insert: "Material.", doc: "Procedural voxel materials for `field.voxelize(mat)` (`Material.oklabGradient`, `Material.solid`, `Material.noise`)." },
-    ApiEntry { name: "Build", kind: CompletionItemKind::CLASS, signature: "declare const Build", insert: "Build.", doc: "Native Nucleation schematic builder (`Build.create('name')`)." },
-    ApiEntry { name: "Grid", kind: CompletionItemKind::CLASS, signature: "declare const Grid", insert: "Grid.", doc: "2D scalar heightmap & erosion grid (`Grid.fromField`, `.erode`, `.toBiomes`)." },
-    ApiEntry { name: "Schematic", kind: CompletionItemKind::CLASS, signature: "declare class Schematic", insert: "Schematic", doc: "Minecraft schematic container with voxel geometry, transforms, and counts." },
-    ApiEntry { name: "Blocks", kind: CompletionItemKind::MODULE, signature: "declare const Blocks", insert: "Blocks.", doc: "Palette resolution, skins, pixel art, statues, measurement, and export helpers." },
-    ApiEntry { name: "Palette", kind: CompletionItemKind::CLASS, signature: "declare class Palette", insert: "Palette.", doc: "Minecraft block palettes (`concrete`, `wool`, `terracotta`, `wood`, `fromBlocks`, `gradient`, `blocks`, `sorted`)." },
-    ApiEntry { name: "Calculator", kind: CompletionItemKind::MODULE, signature: "declare const Calculator", insert: "Calculator.", doc: "Math & interpolation utilities (`clamp`, `lerp`, `remap`, `distance3D`)." },
-    ApiEntry { name: "Noise", kind: CompletionItemKind::MODULE, signature: "declare const Noise", insert: "Noise.", doc: "2D/3D Perlin, fractal, and Worley cellular noise generators." },
-    ApiEntry { name: "Random", kind: CompletionItemKind::MODULE, signature: "declare const Random", insert: "Random.", doc: "Deterministic seeded RNG, hashing, `int`, `pick`, and `shuffle`." },
-    ApiEntry { name: "Image", kind: CompletionItemKind::CLASS, signature: "declare class Image", insert: "Image.", doc: "RGBA pixel buffer creation, ramps, and field-to-image colormaps." },
-    ApiEntry { name: "Vec2", kind: CompletionItemKind::CLASS, signature: "class Vec2(x?, y?)", insert: "Vec2", doc: "2D vector class." },
-    ApiEntry { name: "Vec3", kind: CompletionItemKind::CLASS, signature: "class Vec3(x?, y?, z?)", insert: "Vec3", doc: "3D vector class / `[x, y, z]` tuple." },
-    ApiEntry { name: "Rom", kind: CompletionItemKind::MODULE, signature: "declare const Rom", insert: "Rom.", doc: "ISA-agnostic ROM data encoding & spatial placement layout." },
-    ApiEntry { name: "Asm", kind: CompletionItemKind::MODULE, signature: "declare const Asm", insert: "Asm.", doc: "Declarative two-pass assembler construction kit (`Asm.define`)." },
-    ApiEntry { name: "Progress", kind: CompletionItemKind::MODULE, signature: "declare const Progress", insert: "Progress.", doc: "Structured progress reporting (`report`, `step`, `tick`, `log`)." },
-    ApiEntry { name: "Logger", kind: CompletionItemKind::MODULE, signature: "declare const Logger", insert: "Logger.", doc: "Runtime logging (`log`, `warn`, `error`, `debug`)." },
-    ApiEntry { name: "Schemati", kind: CompletionItemKind::MODULE, signature: "declare const Schemati", insert: "Schemati.", doc: "Schemat.io platform API (`searchSchematics`, `loadSchematic`, `getTags`)." },
+const JS_BUILTIN_GLOBALS: &[ApiEntry] = &[
     ApiEntry { name: "Math", kind: CompletionItemKind::MODULE, signature: "Math", insert: "Math.", doc: "Standard JavaScript Math object." },
     ApiEntry { name: "const", kind: CompletionItemKind::KEYWORD, signature: "const name = value;", insert: "const ", doc: "Declares a block-scoped constant binding." },
     ApiEntry { name: "let", kind: CompletionItemKind::KEYWORD, signature: "let name = value;", insert: "let ", doc: "Declares a mutable block-scoped variable." },
@@ -1514,83 +673,22 @@ const TOP_LEVEL_GLOBALS: &[ApiEntry] = &[
     ApiEntry { name: "while", kind: CompletionItemKind::KEYWORD, signature: "while (condition) { ... }", insert: "while (condition) {\n  \n}", doc: "While loop statement." },
 ];
 
-const PALETTE_STATIC_MEMBERS: &[ApiEntry] = &[
-    ApiEntry { name: "gradient", kind: CompletionItemKind::METHOD, signature: "Palette.gradient(from: string, to: string, steps?: number, family?: string): string[]", insert: "gradient('minecraft:deepslate', 'minecraft:white_concrete', 6, 'solid')", doc: "Generates a smooth Oklab array of Minecraft block IDs between two blocks or hex colours." },
-    ApiEntry { name: "fromBlocks", kind: CompletionItemKind::METHOD, signature: "Palette.fromBlocks(blocks: string[]): Palette", insert: "fromBlocks(['minecraft:stone', 'minecraft:andesite'])", doc: "Creates a custom Palette from an array of Minecraft block IDs." },
-    ApiEntry { name: "concrete", kind: CompletionItemKind::METHOD, signature: "Palette.concrete(): Palette", insert: "concrete()", doc: "All 16 concrete blocks." },
-    ApiEntry { name: "wool", kind: CompletionItemKind::METHOD, signature: "Palette.wool(): Palette", insert: "wool()", doc: "All 16 wool blocks." },
-    ApiEntry { name: "terracotta", kind: CompletionItemKind::METHOD, signature: "Palette.terracotta(): Palette", insert: "terracotta()", doc: "Terracotta and dyed terracotta blocks." },
-    ApiEntry { name: "wood", kind: CompletionItemKind::METHOD, signature: "Palette.wood(): Palette", insert: "wood()", doc: "Wood planks and log building blocks." },
-    ApiEntry { name: "grayscale", kind: CompletionItemKind::METHOD, signature: "Palette.grayscale(): Palette", insert: "grayscale()", doc: "Monochrome neutral gray, black, and white building blocks." },
-    ApiEntry { name: "solid", kind: CompletionItemKind::METHOD, signature: "Palette.solid(): Palette", insert: "solid()", doc: "All opaque full-cube building blocks." },
-    ApiEntry { name: "all", kind: CompletionItemKind::METHOD, signature: "Palette.all(): Palette", insert: "all()", doc: "Full buildable Minecraft block palette." },
-];
-
-const PALETTE_INSTANCE_MEMBERS: &[ApiEntry] = &[
-    ApiEntry { name: "blocks", kind: CompletionItemKind::METHOD, signature: "blocks(): string[]", insert: "blocks()", doc: "Returns all Minecraft block IDs in this palette as a string array." },
-    ApiEntry { name: "ids", kind: CompletionItemKind::METHOD, signature: "ids(): string[]", insert: "ids()", doc: "Alias for `blocks()`: returns all block IDs in this palette." },
-    ApiEntry { name: "sorted", kind: CompletionItemKind::METHOD, signature: "sorted(by?: 'lightness' | 'light_to_dark' | 'hue' | 'name'): string[]", insert: "sorted('lightness')", doc: "Returns this palette's block IDs ordered perceptually by Oklab lightness, hue, or name." },
-    ApiEntry { name: "gradient", kind: CompletionItemKind::METHOD, signature: "gradient(from: string, to: string, steps?: number): string[]", insert: "gradient('minecraft:black_wool', 'minecraft:white_wool', 6)", doc: "Generates an Oklab gradient of `steps` blocks drawn from this palette." },
-    ApiEntry { name: "closest", kind: CompletionItemKind::METHOD, signature: "closest(r: number, g: number, b: number): string", insert: "closest(128, 128, 128)", doc: "Returns the nearest Minecraft block ID in this palette for an RGB colour." },
-    ApiEntry { name: "len", kind: CompletionItemKind::METHOD, signature: "len(): number", insert: "len()", doc: "Number of blocks in this palette." },
-    ApiEntry { name: "forMaterial", kind: CompletionItemKind::METHOD, signature: "forMaterial(transparent?: boolean): Palette", insert: "forMaterial(false)", doc: "Filters this palette to opaque or glass blocks." },
-];
-
-struct OptionPropEntry {
-    name: &'static str,
-    insert: &'static str,
-    detail: &'static str,
-    doc: &'static str,
-}
-
-const GRADIENT_OPTION_PROPS: &[OptionPropEntry] = &[
-    OptionPropEntry { name: "family", insert: "family: 'concrete'", detail: "'concrete' | 'terracotta' | 'wool' | 'stone' | 'wood' | 'glass'", doc: "Block family filter for palette matching." },
-    OptionPropEntry { name: "axis", insert: "axis: 'y'", detail: "'x' | 'y' | 'z'", doc: "World axis along which the gradient interpolates." },
-    OptionPropEntry { name: "min", insert: "min: -16", detail: "number", doc: "Start coordinate along the gradient axis." },
-    OptionPropEntry { name: "max", insert: "max: 16", detail: "number", doc: "End coordinate along the gradient axis." },
-    OptionPropEntry { name: "dither", insert: "dither: true", detail: "boolean", doc: "Apply ordered dithering to soften block transitions." },
-    OptionPropEntry { name: "palette", insert: "palette: []", detail: "string[]", doc: "Explicit list of Minecraft block IDs to sample from." },
-    OptionPropEntry { name: "stops", insert: "stops: []", detail: "ColorStop[]", doc: "Custom multi-stop color ramp." },
-];
-
-const VOXELIZE_OPTION_PROPS: &[OptionPropEntry] = &[
-    OptionPropEntry { name: "name", insert: "name: 'Output'", detail: "string", doc: "Display name stored in the schematic metadata." },
-    OptionPropEntry { name: "bounds", insert: "bounds: { min: [-32, -32, -32], max: [32, 32, 32] }", detail: "Bounds3D", doc: "Explicit bounding box override for voxel sampling." },
-    OptionPropEntry { name: "padding", insert: "padding: 2", detail: "number", doc: "Extra voxel padding around inferred SDF bounds." },
-    OptionPropEntry { name: "origin", insert: "origin: [0, 0, 0]", detail: "[number, number, number]", doc: "Schematic placement origin offset." },
-];
-
-const FIELD_OPTION_PROPS: &[OptionPropEntry] = &[
-    OptionPropEntry { name: "center", insert: "center: [0, 0, 0]", detail: "[number, number, number]", doc: "Center point of the primitive." },
-    OptionPropEntry { name: "size", insert: "size: [16, 16, 16]", detail: "[number, number, number]", doc: "Box dimensions `[w, h, d]`." },
-    OptionPropEntry { name: "radius", insert: "radius: 8", detail: "number", doc: "Primitive radius in blocks." },
-    OptionPropEntry { name: "height", insert: "height: 16", detail: "number", doc: "Height along the Y axis." },
-    OptionPropEntry { name: "seed", insert: "seed: 42", detail: "number", doc: "Deterministic noise seed." },
-    OptionPropEntry { name: "scale", insert: "scale: 0.05", detail: "number", doc: "Spatial frequency multiplier." },
-    OptionPropEntry { name: "octaves", insert: "octaves: 4", detail: "number", doc: "Number of fBm noise octaves." },
-];
-
-const BUILD_OPTION_PROPS: &[OptionPropEntry] = &[
-    OptionPropEntry { name: "name", insert: "name: 'Build'", detail: "string", doc: "Schematic name." },
-    OptionPropEntry { name: "author", insert: "author: ''", detail: "string", doc: "Optional author metadata." },
-    OptionPropEntry { name: "description", insert: "description: ''", detail: "string", doc: "Optional description metadata." },
-];
-
 /// Map a Flow port's type name to the canonical `input.<method>('<id>')` declaration line.
 pub fn input_snippet_for_port(port: &PortHint) -> String {
     let method = match port.type_name.to_ascii_lowercase().as_str() {
         "number" | "integer" | "int" | "float" => "number",
-        "string" | "text" | "enum" => "string",
+        "string" | "text" | "color" => "string",
+        "enum" | "choice" => "choice",
         "boolean" | "bool" => "boolean",
         "block" => "block",
+        "palette" => "palette",
         "field" => "field",
         "schematic" | "build" => "schematic",
         "grid" | "heightmap" => "grid",
         "image" => "image",
         "vec3" => "vec3",
-        "color" => "color",
         "file" => "file",
-        _ => "get",
+        _ => "any",
     };
     let var_name: String = port
         .id
@@ -1608,10 +706,99 @@ pub fn input_snippet_for_port(port: &PortHint) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InferredType {
     Field,
-    Schematic,
+    Build,
     Grid,
     Material,
     Palette,
+    Sim,
+    BuildAnimation,
+    Image,
+    McfunctionBuilder,
+}
+
+impl InferredType {
+    fn receiver_key(self) -> &'static str {
+        match self {
+            Self::Field => "Field#",
+            Self::Build => "Build#",
+            Self::Grid => "Grid#",
+            Self::Material => "Material",
+            Self::Palette => "Palette#",
+            Self::Sim => "Sim#",
+            Self::BuildAnimation => "BuildAnimation#",
+            Self::Image => "Image#",
+            Self::McfunctionBuilder => "McfunctionBuilder#",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Field => "Field",
+            Self::Build => "Build",
+            Self::Grid => "Grid",
+            Self::Material => "Material",
+            Self::Palette => "Palette",
+            Self::Sim => "Sim",
+            Self::BuildAnimation => "BuildAnimation",
+            Self::Image => "Image",
+            Self::McfunctionBuilder => "McfunctionBuilder",
+        }
+    }
+}
+
+/// Extract the API symbol under or immediately before the caret (e.g. `"Field.smoothUnion"`,
+/// `"b.hollowBox"`, `"input.slider"`, `"Material"`) so `F1` / `Cmd+K` can jump straight to it.
+pub fn symbol_at_cursor(src: &str, offset: usize) -> Option<String> {
+    if src.is_empty() {
+        return None;
+    }
+    let bytes = src.as_bytes();
+    let mut off = offset.min(src.len());
+    while off > 0 && !src.is_char_boundary(off) {
+        off -= 1;
+    }
+    if off < bytes.len() && !is_ident_continue(bytes[off]) && off > 0 && is_ident_continue(bytes[off - 1]) {
+        off -= 1;
+    }
+    if off >= bytes.len() || !is_ident_continue(bytes[off]) {
+        return None;
+    }
+    let mut start = off;
+    while start > 0 && is_ident_continue(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = off;
+    while end < bytes.len() && is_ident_continue(bytes[end]) {
+        end += 1;
+    }
+    let word = &src[start..end];
+    if word.is_empty() {
+        return None;
+    }
+
+    let mut dot = start;
+    while dot > 0 && bytes[dot - 1].is_ascii_whitespace() {
+        dot -= 1;
+    }
+    if dot > 0 && bytes[dot - 1] == b'.' {
+        let mut r_end = dot - 1;
+        while r_end > 0 && matches!(bytes[r_end - 1], b'!' | b'?') {
+            r_end -= 1;
+        }
+        let mut r_start = r_end;
+        while r_start > 0 && is_ident_continue(bytes[r_start - 1]) {
+            r_start -= 1;
+        }
+        if r_start < r_end {
+            let recv = &src[r_start..r_end];
+            let var_types = infer_local_var_types(src);
+            if let Some(ty) = var_types.get(recv) {
+                return Some(format!("{}.{}", ty.receiver_key(), word));
+            }
+            return Some(format!("{recv}.{word}"));
+        }
+    }
+    Some(word.to_owned())
 }
 
 #[derive(Clone, Debug)]
@@ -1742,11 +929,7 @@ fn collect_local_decls(src: &str) -> Vec<LocalDecl> {
                 if name_len > 0 {
                     let name = rest_t[..name_len].to_owned();
                     let detail = match var_types.get(&name) {
-                        Some(InferredType::Field) => "const: Field".to_owned(),
-                        Some(InferredType::Schematic) => "const: Schematic".to_owned(),
-                        Some(InferredType::Grid) => "const: Grid".to_owned(),
-                        Some(InferredType::Material) => "const: Material".to_owned(),
-                        Some(InferredType::Palette) => "const: Palette".to_owned(),
+                        Some(ty) => format!("const: {}", ty.label()),
                         None => "local variable".to_owned(),
                     };
                     push_decl(
@@ -1819,23 +1002,26 @@ fn infer_local_var_types(src: &str) -> HashMap<String, InferredType> {
         if rhs.starts_with("Field.")
             || rhs.starts_with("input.field(")
             || rhs.contains(".smoothUnion(")
-            || rhs.contains(".smoothSubtract(")
-            || rhs.contains(".translate(")
-            || rhs.contains(".rotate")
+            || rhs.contains(".union(")
+            || rhs.contains(".subtract(")
+            || rhs.contains(".intersect(")
+            || rhs.contains(".shell(")
+            || rhs.contains(".displace(")
         {
             map.insert(var_name, InferredType::Field);
         } else if rhs.starts_with("Build.")
-            || rhs.starts_with("new Schematic")
-            || rhs.starts_with("Schematic.")
+            || rhs.starts_with("world.create(")
             || rhs.starts_with("input.build(")
             || rhs.starts_with("input.schematic(")
             || rhs.contains(".voxelize(")
+            || rhs.contains(".toHeightmap(")
             || rhs.contains(".toBiomes(")
-            || rhs.contains(".toTerrain(")
             || rhs.contains("Blocks.pixelArt(")
-            || rhs.contains("Blocks.statue(")
+            || rhs.contains("Blocks.extrudeFootprints(")
+            || rhs.contains(".bake(")
+            || rhs.contains(".toBuild(")
         {
-            map.insert(var_name, InferredType::Schematic);
+            map.insert(var_name, InferredType::Build);
         } else if rhs.starts_with("Grid.")
             || rhs.starts_with("input.grid(")
             || rhs.contains(".normalize(")
@@ -1847,13 +1033,74 @@ fn infer_local_var_types(src: &str) -> HashMap<String, InferredType> {
             map.insert(var_name, InferredType::Material);
         } else if rhs.starts_with("Palette.") && !rhs.starts_with("Palette.gradient(") {
             map.insert(var_name, InferredType::Palette);
+        } else if rhs.starts_with("Sim.") {
+            map.insert(var_name, InferredType::Sim);
+        } else if rhs.starts_with("BuildAnimation.") {
+            map.insert(var_name, InferredType::BuildAnimation);
+        } else if rhs.starts_with("Image.") || rhs.starts_with("Blocks.image(") || rhs.starts_with("input.image(") {
+            map.insert(var_name, InferredType::Image);
+        } else if rhs.starts_with("Mcfunction.builder(") {
+            map.insert(var_name, InferredType::McfunctionBuilder);
         }
     }
     map
 }
 
-fn enclosing_options_call(before: &str) -> Option<&'static [OptionPropEntry]> {
-    // Walk backward to find an unclosed `{` whose enclosing call is a known Flow API.
+fn spec_completion_kind(kind: flow_api_spec::ApiEntryKind) -> CompletionItemKind {
+    match kind {
+        flow_api_spec::ApiEntryKind::Class => CompletionItemKind::CLASS,
+        flow_api_spec::ApiEntryKind::Module => CompletionItemKind::MODULE,
+        flow_api_spec::ApiEntryKind::StaticMethod | flow_api_spec::ApiEntryKind::Method => {
+            CompletionItemKind::METHOD
+        }
+        flow_api_spec::ApiEntryKind::Property => CompletionItemKind::PROPERTY,
+        flow_api_spec::ApiEntryKind::Constant => CompletionItemKind::CONSTANT,
+        flow_api_spec::ApiEntryKind::Function | flow_api_spec::ApiEntryKind::InputHelper => {
+            CompletionItemKind::FUNCTION
+        }
+        flow_api_spec::ApiEntryKind::Topic => CompletionItemKind::TEXT,
+    }
+}
+
+fn spec_member_insert_text(spec: &flow_api_spec::ApiSpec) -> String {
+    match spec.kind {
+        flow_api_spec::ApiEntryKind::Property | flow_api_spec::ApiEntryKind::Constant => {
+            spec.name.to_owned()
+        }
+        _ => {
+            if spec.params.is_empty() {
+                format!("{}()", spec.name)
+            } else {
+                format!("{}(", spec.name)
+            }
+        }
+    }
+}
+
+fn spec_global_insert_text(spec: &flow_api_spec::ApiSpec) -> String {
+    match spec.kind {
+        flow_api_spec::ApiEntryKind::Function => format!("{}(", spec.name),
+        flow_api_spec::ApiEntryKind::Class | flow_api_spec::ApiEntryKind::Module => {
+            format!("{}.", spec.name)
+        }
+        _ => spec.name.to_owned(),
+    }
+}
+
+fn spec_hover_markdown(spec: &flow_api_spec::ApiSpec) -> String {
+    let mut md = format!("```ts\n{}\n```\n\n{}", spec.signature, spec.summary);
+    if !spec.details.is_empty() {
+        md.push_str("\n\n");
+        md.push_str(spec.details);
+    }
+    if !spec.errors.is_empty() {
+        md.push_str("\n\n**Note:** ");
+        md.push_str(spec.errors);
+    }
+    md
+}
+
+fn enclosing_options_spec(before: &str) -> Option<&'static [flow_api_spec::OptionSpec]> {
     let bytes = before.as_bytes();
     let mut brace_depth = 0i32;
     let mut open_brace = None;
@@ -1871,78 +1118,80 @@ fn enclosing_options_call(before: &str) -> Option<&'static [OptionPropEntry]> {
         }
     }
     let brace_idx = open_brace?;
-    // Look up to 200 bytes before `{` for the enclosing function call name.
     let lookback_start = brace_idx.saturating_sub(200);
     let prefix_ctx = &before[lookback_start..brace_idx];
-    // Skip if this `{` is a statement block (`for (...) {`, `if (...) {`, `function ... {`, `return {`)
     let trimmed_pre = prefix_ctx.trim_end();
     if trimmed_pre.ends_with("return")
         || trimmed_pre.ends_with("else")
         || trimmed_pre.ends_with("try")
         || trimmed_pre.ends_with(')')
     {
-        // Only treat `)` as statement block; call options look like `fn(a, {` or `fn({`
-        if trimmed_pre.ends_with(')') || trimmed_pre.ends_with("return") || trimmed_pre.ends_with("else") || trimmed_pre.ends_with("try") {
-            return None;
-        }
+        return None;
     }
-    if prefix_ctx.contains("oklabGradient(") || prefix_ctx.contains("Material.gradient(") {
-        Some(GRADIENT_OPTION_PROPS)
+    let spec_id = if prefix_ctx.contains("oklabGradient(") {
+        "Material.oklabGradient"
     } else if prefix_ctx.contains(".voxelize(") {
-        Some(VOXELIZE_OPTION_PROPS)
-    } else if prefix_ctx.contains("Build.create(") {
-        Some(BUILD_OPTION_PROPS)
-    } else if prefix_ctx.contains("Field.") {
-        Some(FIELD_OPTION_PROPS)
+        "Field#.voxelize"
+    } else if prefix_ctx.contains("Grid.fromField(") {
+        "Grid.fromField"
+    } else if prefix_ctx.contains(".toHeightmap(") {
+        "Grid#.toHeightmap"
+    } else if prefix_ctx.contains(".toBiomes(") {
+        "Grid#.toBiomes"
+    } else if prefix_ctx.contains("pixelArt(") {
+        "Blocks.pixelArt"
+    } else if prefix_ctx.contains("imageToSchematic(") {
+        "Palette#.imageToSchematic"
+    } else if prefix_ctx.contains("voxelizeModel(") {
+        "Blocks.voxelizeModel"
+    } else if prefix_ctx.contains("input.slider(") {
+        "input.slider"
+    } else if prefix_ctx.contains(".paste(") {
+        "Build#.paste"
+    } else if prefix_ctx.contains("Image.fromField(") {
+        "Image.fromField"
     } else {
-        None
-    }
+        return None;
+    };
+    flow_api_spec::find_by_id(spec_id).map(|s| s.options)
 }
 
-fn members_for_receiver<'a>(
+fn spec_receiver_key<'a>(
     receiver: &str,
     var_types: &HashMap<String, InferredType>,
-) -> Option<&'a [ApiEntry]> {
+) -> Option<&'static str> {
     match receiver {
-        "input" => Some(INPUT_MEMBERS),
-        "Field" => Some(FIELD_STATIC_MEMBERS),
-        "Material" => Some(MATERIAL_MEMBERS),
-        "Build" => Some(BUILD_STATIC_MEMBERS),
-        "Grid" => Some(GRID_STATIC_MEMBERS),
-        "Schematic" => Some(SCHEMATIC_INSTANCE_MEMBERS),
-        "Blocks" => Some(BLOCKS_MEMBERS),
-        "Palette" => Some(PALETTE_STATIC_MEMBERS),
-        "Calculator" => Some(CALCULATOR_MEMBERS),
-        "Noise" => Some(NOISE_MEMBERS),
-        "Math" => Some(MATH_MEMBERS),
-        other => match var_types.get(other) {
-            Some(InferredType::Field) => Some(FIELD_INSTANCE_MEMBERS),
-            Some(InferredType::Schematic) => Some(SCHEMATIC_INSTANCE_MEMBERS),
-            Some(InferredType::Grid) => Some(GRID_INSTANCE_MEMBERS),
-            Some(InferredType::Material) => Some(MATERIAL_MEMBERS),
-            Some(InferredType::Palette) => Some(PALETTE_INSTANCE_MEMBERS),
-            None => None,
-        },
+        "input" => Some("input"),
+        "Field" => Some("Field"),
+        "Material" => Some("Material"),
+        "Build" => Some("Build"),
+        "Grid" => Some("Grid"),
+        "Blocks" => Some("Blocks"),
+        "Palette" => Some("Palette"),
+        "Sim" => Some("Sim"),
+        "BuildAnimation" => Some("BuildAnimation"),
+        "Image" => Some("Image"),
+        "Mcfunction" => Some("Mcfunction"),
+        "Calculator" => Some("Calculator"),
+        "Random" => Some("Random"),
+        "Easing" => Some("Easing"),
+        "Table" => Some("Table"),
+        "Bytes" => Some("Bytes"),
+        "Progress" => Some("Progress"),
+        "Logger" | "console" => Some("Logger"),
+        "Schemati" => Some("Schemati"),
+        "world" => Some("world"),
+        other => var_types.get(other).map(|ty| ty.receiver_key()),
     }
 }
 
-fn all_api_tables() -> &'static [(&'static str, &'static [ApiEntry])] {
-    &[
-        ("input", INPUT_MEMBERS),
-        ("Field", FIELD_STATIC_MEMBERS),
-        ("Field", FIELD_INSTANCE_MEMBERS),
-        ("Material", MATERIAL_MEMBERS),
-        ("Build", BUILD_STATIC_MEMBERS),
-        ("Schematic", SCHEMATIC_INSTANCE_MEMBERS),
-        ("Grid", GRID_STATIC_MEMBERS),
-        ("Grid", GRID_INSTANCE_MEMBERS),
-        ("Blocks", BLOCKS_MEMBERS),
-        ("Palette", PALETTE_STATIC_MEMBERS),
-        ("Palette", PALETTE_INSTANCE_MEMBERS),
-        ("Calculator", CALCULATOR_MEMBERS),
-        ("Noise", NOISE_MEMBERS),
-        ("Math", MATH_MEMBERS),
-    ]
+fn option_insert_text(opt: &flow_api_spec::OptionSpec) -> String {
+    match opt.default {
+        Some(def) if !def.is_empty() && def != "inferred" && def != "required" && def != "none" => {
+            format!("{}: {}", opt.name, def)
+        }
+        _ => format!("{}: ", opt.name),
+    }
 }
 
 // ============================================================================
@@ -2240,18 +1489,33 @@ pub fn compute_completions_with_mode(
         let var_types = infer_local_var_types(src);
 
         // Chained call e.g. `Field.box(...).` or `Grid.fromField(...).`
-        let chained_table = if recv_end > 0 && bytes[recv_end - 1] == b')' {
+        let chained_receiver: Option<&'static str> = if recv_end > 0 && bytes[recv_end - 1] == b')' {
             let line_slice = &src[line_start..recv_end];
-            if line_slice.contains("Field.") || line_slice.contains("smoothUnion(") || line_slice.contains("translate(") {
-                Some(FIELD_INSTANCE_MEMBERS)
-            } else if line_slice.contains("Grid.fromField(")
+            if line_slice.contains("Field.") || line_slice.contains("smoothUnion(") || line_slice.contains(".shell(") {
+                Some("Field#")
+            } else if line_slice.contains("Grid.")
                 || line_slice.contains(".normalize(")
                 || line_slice.contains(".erode(")
                 || line_slice.contains(".terrace(")
             {
-                Some(GRID_INSTANCE_MEMBERS)
-            } else if line_slice.contains("Build.create(") || line_slice.contains(".voxelize(") {
-                Some(SCHEMATIC_INSTANCE_MEMBERS)
+                Some("Grid#")
+            } else if line_slice.contains("Build.create(")
+                || line_slice.contains("Build.fromBytes(")
+                || line_slice.contains(".voxelize(")
+                || line_slice.contains(".toHeightmap(")
+                || line_slice.contains(".toBiomes(")
+            {
+                Some("Build#")
+            } else if line_slice.contains("Palette.") && !line_slice.contains("Palette.gradient(") {
+                Some("Palette#")
+            } else if line_slice.contains("Sim.from(") {
+                Some("Sim#")
+            } else if line_slice.contains("BuildAnimation.create(") {
+                Some("BuildAnimation#")
+            } else if line_slice.contains("Image.create(") || line_slice.contains("Image.blank(") {
+                Some("Image#")
+            } else if line_slice.contains("Mcfunction.builder(") {
+                Some("McfunctionBuilder#")
             } else {
                 None
             }
@@ -2259,30 +1523,21 @@ pub fn compute_completions_with_mode(
             None
         };
 
-        let table = if let Some(t) = chained_table {
-            Some(t)
-        } else {
-            let mut recv_start = recv_end;
-            while recv_start > 0 && is_ident_continue(bytes[recv_start - 1]) {
-                recv_start -= 1;
-            }
-            let receiver = &src[recv_start..recv_end];
-            members_for_receiver(receiver, &var_types)
-        };
+        let mut recv_start = recv_end;
+        while recv_start > 0 && is_ident_continue(bytes[recv_start - 1]) {
+            recv_start -= 1;
+        }
+        let receiver = &src[recv_start..recv_end];
 
-        if let Some(entries) = table {
-            return entries
+        if chained_receiver.is_none() && receiver == "Math" {
+            return MATH_MEMBERS
                 .iter()
                 .filter(|e| {
                     prefix_lower.is_empty()
                         || e.name.to_ascii_lowercase().contains(&prefix_lower)
                 })
                 .map(|e| {
-                    let rank = if e.name.to_ascii_lowercase().starts_with(&prefix_lower) {
-                        "0"
-                    } else {
-                        "1"
-                    };
+                    let rank = if e.name.to_ascii_lowercase().starts_with(&prefix_lower) { "0" } else { "1" };
                     make_completion_item(
                         rope,
                         word_start..safe_offset,
@@ -2291,6 +1546,34 @@ pub fn compute_completions_with_mode(
                         e.kind,
                         Some(e.signature.to_owned()),
                         Some(format!("```ts\n{}\n```\n\n{}", e.signature, e.doc)),
+                        rank,
+                    )
+                })
+                .collect();
+        }
+
+        let recv_key = chained_receiver.or_else(|| spec_receiver_key(receiver, &var_types));
+        if let Some(key) = recv_key {
+            return flow_api_spec::members_for_receiver(key)
+                .into_iter()
+                .filter(|s| {
+                    prefix_lower.is_empty()
+                        || s.name.to_ascii_lowercase().contains(&prefix_lower)
+                })
+                .map(|s| {
+                    let rank = if s.name.to_ascii_lowercase().starts_with(&prefix_lower) {
+                        "0"
+                    } else {
+                        "1"
+                    };
+                    make_completion_item(
+                        rope,
+                        word_start..safe_offset,
+                        s.name.to_owned(),
+                        spec_member_insert_text(s),
+                        spec_completion_kind(s.kind),
+                        Some(s.signature.to_owned()),
+                        Some(spec_hover_markdown(s)),
                         rank,
                     )
                 })
@@ -2306,7 +1589,7 @@ pub fn compute_completions_with_mode(
         .collect();
 
     // C0: Option-object properties inside `{ ... }` calls like `Material.oklabGradient(..., { | })`
-    if let Some(opt_props) = enclosing_options_call(before) {
+    if let Some(opt_props) = enclosing_options_spec(before) {
         let mut opt_items = Vec::new();
         for (idx, prop) in opt_props.iter().enumerate() {
             if prefix_lower.is_empty() || prop.name.to_ascii_lowercase().contains(&prefix_lower) {
@@ -2315,14 +1598,21 @@ pub fn compute_completions_with_mode(
                 } else {
                     format!("1{idx:02}")
                 };
+                let def_note = prop
+                    .default
+                    .map(|d| format!(" (default: `{d}`)"))
+                    .unwrap_or_default();
                 opt_items.push(make_completion_item(
                     rope,
                     word_start..safe_offset,
                     prop.name.to_owned(),
-                    prop.insert.to_owned(),
+                    option_insert_text(prop),
                     CompletionItemKind::PROPERTY,
-                    Some(prop.detail.to_owned()),
-                    Some(format!("```ts\n{}: {}\n```\n\n{}", prop.name, prop.detail, prop.doc)),
+                    Some(prop.type_str.to_owned()),
+                    Some(format!(
+                        "```ts\n{}: {}\n```\n\n{}{}",
+                        prop.name, prop.type_str, prop.doc, def_note
+                    )),
                     &rank,
                 ));
             }
@@ -2435,8 +1725,27 @@ pub fn compute_completions_with_mode(
         }
     }
 
-    // C3: Flow runtime globals & TypeScript keywords
-    for e in TOP_LEVEL_GLOBALS {
+    // C3: Flow runtime globals (single source of truth from `flow_api_spec`) + JS/TS keywords
+    for s in flow_api_spec::members_for_receiver("global") {
+        if s.name.to_ascii_lowercase().contains(&prefix_lower) {
+            let rank = if s.name.to_ascii_lowercase().starts_with(&prefix_lower) {
+                "1"
+            } else {
+                "3"
+            };
+            items.push(make_completion_item(
+                rope,
+                word_start..safe_offset,
+                s.name.to_owned(),
+                spec_global_insert_text(s),
+                spec_completion_kind(s.kind),
+                Some(s.signature.to_owned()),
+                Some(spec_hover_markdown(s)),
+                rank,
+            ));
+        }
+    }
+    for e in JS_BUILTIN_GLOBALS {
         if e.name.to_ascii_lowercase().contains(&prefix_lower) {
             let rank = if e.name.to_ascii_lowercase().starts_with(&prefix_lower) {
                 "1"
@@ -2670,17 +1979,32 @@ pub fn compute_hover(
     }
 
     let markdown = if let Some(recv) = receiver {
-        let var_types = infer_local_var_types(src);
-        members_for_receiver(recv, &var_types)
-            .and_then(|tbl| tbl.iter().find(|e| e.name == word))
-            .or_else(|| {
-                all_api_tables()
-                    .iter()
-                    .flat_map(|(_, tbl)| tbl.iter())
-                    .find(|e| e.name == word)
-            })
-            .map(|e| format!("```ts\n{}\n```\n\n{}", e.signature, e.doc))
-    } else if let Some(e) = TOP_LEVEL_GLOBALS.iter().find(|e| e.name == word) {
+        if recv == "Math" {
+            MATH_MEMBERS
+                .iter()
+                .find(|e| e.name == word)
+                .map(|e| format!("```ts\n{}\n```\n\n{}", e.signature, e.doc))
+        } else {
+            let var_types = infer_local_var_types(src);
+            spec_receiver_key(recv, &var_types)
+                .and_then(|key| {
+                    flow_api_spec::members_for_receiver(key)
+                        .into_iter()
+                        .find(|s| s.name == word)
+                })
+                .or_else(|| {
+                    flow_api_spec::API_SPECS
+                        .iter()
+                        .find(|s| s.receiver != "topic" && s.name == word)
+                })
+                .map(spec_hover_markdown)
+        }
+    } else if let Some(s) = flow_api_spec::API_SPECS
+        .iter()
+        .find(|s| s.receiver == "global" && s.name == word)
+    {
+        Some(spec_hover_markdown(s))
+    } else if let Some(e) = JS_BUILTIN_GLOBALS.iter().find(|e| e.name == word) {
         Some(format!("```ts\n{}\n```\n\n{}", e.signature, e.doc))
     } else if let Some(port) = node_ctx.inputs.iter().find(|p| p.id == word) {
         Some(format!(
@@ -2697,13 +2021,7 @@ pub fn compute_hover(
         var_types
             .get(word)
             .map(|ty| {
-                let name = match ty {
-                    InferredType::Field => "Field",
-                    InferredType::Schematic => "Schematic / Build",
-                    InferredType::Grid => "Grid",
-                    InferredType::Material => "Material",
-                    InferredType::Palette => "Palette",
-                };
+                let name = ty.label();
                 format!("```ts\nconst {word}: {name}\n```\n\nInferred native Nucleation `{name}` handle.")
             })
             .or_else(|| {
@@ -4375,20 +3693,31 @@ pub fn active_signature_hint(src: &str, cursor: usize) -> Option<String> {
             r_start -= 1;
         }
         let recv = &src[r_start..r_end];
+        if recv == "Math" {
+            if let Some(entry) = MATH_MEMBERS.iter().find(|e| e.name == fn_name) {
+                return Some(entry.signature.to_owned());
+            }
+        }
         let var_types = infer_local_var_types(src);
-        if let Some(entry) = members_for_receiver(recv, &var_types)
-            .and_then(|tbl| tbl.iter().find(|e| e.name == fn_name))
+        if let Some(spec) = spec_receiver_key(recv, &var_types)
+            .and_then(|key| {
+                flow_api_spec::members_for_receiver(key)
+                    .into_iter()
+                    .find(|s| s.name == fn_name)
+            })
             .or_else(|| {
-                all_api_tables()
+                flow_api_spec::API_SPECS
                     .iter()
-                    .flat_map(|(_, tbl)| tbl.iter())
-                    .find(|e| e.name == fn_name)
+                    .find(|s| s.receiver != "topic" && s.name == fn_name)
             })
         {
-            return Some(entry.signature.to_owned());
+            return Some(spec.signature.to_owned());
         }
-    } else if let Some(entry) = TOP_LEVEL_GLOBALS.iter().find(|e| e.name == fn_name) {
-        return Some(entry.signature.to_owned());
+    } else if let Some(spec) = flow_api_spec::API_SPECS
+        .iter()
+        .find(|s| s.receiver == "global" && s.name == fn_name)
+    {
+        return Some(spec.signature.to_owned());
     }
     None
 }

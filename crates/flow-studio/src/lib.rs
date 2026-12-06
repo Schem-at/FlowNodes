@@ -12,6 +12,7 @@ pub mod inline_values;
 pub mod node_focus;
 pub mod palette_composer;
 pub mod projection;
+pub mod reference_modal;
 pub mod runner;
 pub mod snippets;
 pub mod theme;
