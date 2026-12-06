@@ -1435,13 +1435,16 @@ fn classify_block_string(
         return None;
     }
 
-    // Split optional `[state=val,...]` / `{nbt}` suffix
+    // Split optional `[state=val,...]` and/or `{nbt}` suffix
     let (base_part, state_suffix) = if let Some(idx) = trimmed.find('[') {
-        if !trimmed.ends_with(']') {
+        if !(trimmed.ends_with(']') || trimmed.ends_with('}')) {
             return None;
         }
         (&trimmed[..idx], Some(trimmed[idx..].to_owned()))
     } else if let Some(idx) = trimmed.find('{') {
+        if !trimmed.ends_with('}') {
+            return None;
+        }
         (&trimmed[..idx], Some(trimmed[idx..].to_owned()))
     } else {
         (trimmed, None)
@@ -4420,6 +4423,17 @@ b.setItemFrame(3, 1, 0, 'minecraft:nether_star', { glowing: true });
         assert!(
             inline_items.contains(&"minecraft:diamond"),
             "expected inline item pill for minecraft:diamond, got {inline_items:?}"
+        );
+
+        // Brace shorthand on b.set() with both [state] and {signal=13} shows signal summary
+        let brace_script = "b.set(2, 1, 0, 'minecraft:barrel[facing=up]{signal=13}');";
+        let brace_found = scan_inline_values(brace_script);
+        assert!(
+            brace_found.iter().any(|o| matches!(
+                &o.kind,
+                InlineValueKind::Block { display_name, .. } if display_name.contains("sig 13")
+            )),
+            "expected brace shorthand inline pill with 'sig 13', got {brace_found:?}"
         );
     }
 }
