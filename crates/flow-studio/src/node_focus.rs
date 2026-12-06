@@ -396,9 +396,19 @@ pub fn summarize_trace_value(v: &Value) -> String {
                 .to_ascii_lowercase();
             match kind.as_str() {
                 "schematic" | "build" => {
-                    let w = obj.get("width").and_then(|x| x.as_u64());
-                    let h = obj.get("height").and_then(|x| x.as_u64());
-                    let l = obj.get("length").and_then(|x| x.as_u64());
+                    let dim_arr = obj.get("dimensions").and_then(|d| d.as_array());
+                    let w = obj
+                        .get("width")
+                        .and_then(|x| x.as_u64())
+                        .or_else(|| dim_arr.and_then(|a| a.first()).and_then(|x| x.as_u64()));
+                    let h = obj
+                        .get("height")
+                        .and_then(|x| x.as_u64())
+                        .or_else(|| dim_arr.and_then(|a| a.get(1)).and_then(|x| x.as_u64()));
+                    let l = obj
+                        .get("length")
+                        .and_then(|x| x.as_u64())
+                        .or_else(|| dim_arr.and_then(|a| a.get(2)).and_then(|x| x.as_u64()));
                     let blocks = obj
                         .get("blocks")
                         .or_else(|| obj.get("blockCount"))

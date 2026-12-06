@@ -1048,6 +1048,7 @@ impl FlowStudioView {
             &self.section_label_input,
             &self.add_node_search_input,
             &self.goto_line_input,
+            &self.inline_picker_input,
         ];
         self.code_input.focus_handle(cx).contains_focused(window, cx)
             || fields
