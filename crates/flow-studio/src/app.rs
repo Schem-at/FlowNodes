@@ -99,6 +99,7 @@ pub struct FlowStudioView {
     code_input: Entity<EditorState>,
     completion_popup: StudioCompletionState,
     last_code_snapshot: String,
+    _keystroke_interceptor: gpui::Subscription,
     editor_node_ctx: Arc<RwLock<EditorNodeContext>>,
     editor_diag_summary: ScriptDiagnosticsSummary,
     editor_diag_jump_ix: usize,
@@ -764,6 +765,19 @@ impl FlowStudioView {
         })
         .detach();
 
+        let studio_weak = cx.weak_entity();
+        let _keystroke_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
+            let Some(studio) = studio_weak.upgrade() else {
+                return;
+            };
+            let handled = studio.update(cx, |this, cx| {
+                this.intercept_code_editor_keystroke(&event.keystroke, window, cx)
+            });
+            if handled {
+                cx.stop_propagation();
+            }
+        });
+
         let mut studio = Self {
             flow,
             active_sample_id: initial.active_sample_id,
@@ -788,6 +802,7 @@ impl FlowStudioView {
             code_input,
             completion_popup: StudioCompletionState::new(),
             last_code_snapshot: String::new(),
+            _keystroke_interceptor,
             editor_node_ctx,
             editor_diag_summary: ScriptDiagnosticsSummary::default(),
             editor_diag_jump_ix: 0,
@@ -1493,6 +1508,96 @@ impl FlowStudioView {
         let query = extract_completion_query(&src, cursor);
         self.completion_popup.open_with(cursor, query, items);
         cx.notify();
+    }
+
+    /// Intercept code-editor completion and run keystrokes BEFORE GPUI dispatches
+    /// `Input` keybindings (`Enter`, `MoveUp`, `MoveDown`, `IndentInline`, `Escape`),
+    /// preventing browser `beforeinput`/`selectionchange` fallthrough on WASM.
+    fn intercept_code_editor_keystroke(
+        &mut self,
+        keystroke: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.code_input.focus_handle(cx).is_focused(window) {
+            return false;
+        }
+        let mods = &keystroke.modifiers;
+        let key = keystroke.key.as_str();
+        let no_mods = !mods.control && !mods.platform && !mods.alt && !mods.shift;
+
+        // Cmd+Enter / Ctrl+Enter always runs the flow immediately from the editor.
+        if (mods.platform || mods.control) && !mods.alt && key == "enter" {
+            if self.completion_popup.open {
+                self.completion_popup.close();
+            }
+            self.run_current_flow(window, cx);
+            return true;
+        }
+
+        // Explicit Ctrl+Space opens suggestions immediately on demand.
+        if mods.control
+            && !mods.platform
+            && !mods.alt
+            && !mods.shift
+            && (key == "space" || keystroke.key_char.as_deref() == Some(" "))
+        {
+            self.trigger_code_completions(true, cx);
+            return true;
+        }
+
+        if !self.completion_popup.open {
+            return false;
+        }
+
+        if no_mods {
+            match key {
+                "enter" | "tab" => {
+                    let ix = self.completion_popup.selected_index;
+                    self.accept_completion_at(ix, window, cx);
+                    return true;
+                }
+                "down" => {
+                    self.completion_popup.move_selection(1);
+                    cx.notify();
+                    return true;
+                }
+                "up" => {
+                    self.completion_popup.move_selection(-1);
+                    cx.notify();
+                    return true;
+                }
+                "pagedown" => {
+                    self.completion_popup.move_selection(6);
+                    cx.notify();
+                    return true;
+                }
+                "pageup" => {
+                    self.completion_popup.move_selection(-6);
+                    cx.notify();
+                    return true;
+                }
+                "escape" => {
+                    let cur = self.code_input.read(cx).cursor();
+                    self.completion_popup.dismiss(Some(cur));
+                    cx.notify();
+                    return true;
+                }
+                "left" | "right" | "home" | "end" => {
+                    self.completion_popup.close();
+                    cx.notify();
+                    return false;
+                }
+                _ => {}
+            }
+        } else if matches!(
+            key,
+            "enter" | "tab" | "up" | "down" | "left" | "right" | "home" | "end"
+        ) {
+            self.completion_popup.close();
+            cx.notify();
+        }
+        false
     }
 
     fn accept_completion_at(
@@ -6664,98 +6769,6 @@ impl FlowStudioView {
             .min_h(px(120.0))
             .w_full()
             .bg(rgba(bg_panel()))
-            .capture_key_down(cx.listener(
-                |this, event: &gpui::KeyDownEvent, window, cx| {
-                    if !this.code_input.focus_handle(cx).is_focused(window) {
-                        return;
-                    }
-                    let mods = &event.keystroke.modifiers;
-                    let key = event.keystroke.key.as_str();
-                    let no_mods = !mods.control && !mods.platform && !mods.alt && !mods.shift;
-
-                    // Cmd+Enter / Ctrl+Enter always runs the flow immediately from the editor.
-                    if (mods.platform || mods.control) && !mods.alt && key == "enter" {
-                        cx.stop_propagation();
-                        if this.completion_popup.open {
-                            this.completion_popup.close();
-                        }
-                        this.run_current_flow(window, cx);
-                        return;
-                    }
-
-                    // Explicit Ctrl+Space opens suggestions immediately on demand.
-                    if mods.control
-                        && !mods.platform
-                        && !mods.alt
-                        && !mods.shift
-                        && (key == "space" || event.keystroke.key_char.as_deref() == Some(" "))
-                    {
-                        cx.stop_propagation();
-                        this.trigger_code_completions(true, cx);
-                        return;
-                    }
-
-                    if !this.completion_popup.open {
-                        return;
-                    }
-
-                    if no_mods {
-                        match key {
-                            "enter" | "tab" => {
-                                cx.stop_propagation();
-                                let ix = this.completion_popup.selected_index;
-                                this.accept_completion_at(ix, window, cx);
-                                return;
-                            }
-                            "down" => {
-                                cx.stop_propagation();
-                                this.completion_popup.move_selection(1);
-                                cx.notify();
-                                return;
-                            }
-                            "up" => {
-                                cx.stop_propagation();
-                                this.completion_popup.move_selection(-1);
-                                cx.notify();
-                                return;
-                            }
-                            "pagedown" => {
-                                cx.stop_propagation();
-                                this.completion_popup.move_selection(6);
-                                cx.notify();
-                                return;
-                            }
-                            "pageup" => {
-                                cx.stop_propagation();
-                                this.completion_popup.move_selection(-6);
-                                cx.notify();
-                                return;
-                            }
-                            "escape" => {
-                                cx.stop_propagation();
-                                let cur = this.code_input.read(cx).cursor();
-                                this.completion_popup.dismiss(Some(cur));
-                                cx.notify();
-                                return;
-                            }
-                            "left" | "right" | "home" | "end" => {
-                                this.completion_popup.close();
-                                cx.notify();
-                                return;
-                            }
-                            _ => {}
-                        }
-                    } else if matches!(
-                        key,
-                        "enter" | "tab" | "up" | "down" | "left" | "right" | "home" | "end"
-                    ) {
-                        // Modified shortcuts (Cmd+Enter run, Alt+Up/Down move line, Shift+arrows,
-                        // Shift+Tab outdent) dismiss the menu and fall through normally.
-                        this.completion_popup.close();
-                        cx.notify();
-                    }
-                },
-            ))
             .on_key_down(cx.listener(
                 |this, event: &gpui::KeyDownEvent, window, cx| {
                     let mods = &event.keystroke.modifiers;
@@ -6790,10 +6803,7 @@ impl FlowStudioView {
                     if !cmd {
                         return;
                     }
-                    if key == "enter" {
-                        cx.stop_propagation();
-                        this.run_current_flow(window, cx);
-                    } else if key == "/" {
+                    if key == "/" {
                         cx.stop_propagation();
                         this.toggle_active_code_comments(window, cx);
                     } else if mods.shift && key.eq_ignore_ascii_case("f") {

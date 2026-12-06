@@ -39,7 +39,7 @@ const ROW_GAP: f32 = 2.0;
 const ROW_STRIDE: f32 = ROW_HEIGHT + ROW_GAP;
 const MAX_VISIBLE_ROWS: usize = 9;
 const MAX_LIST_HEIGHT: f32 = ROW_STRIDE * MAX_VISIBLE_ROWS as f32;
-const LIST_WIDTH: f32 = 340.0;
+const LIST_WIDTH: f32 = 380.0;
 const DOC_WIDTH: f32 = 252.0;
 const POPOVER_GAP: f32 = 6.0;
 const CARET_GAP: f32 = 4.0;
@@ -286,27 +286,28 @@ fn kind_badge(kind: Option<CompletionItemKind>) -> (&'static str, u32) {
     }
 }
 
-fn doc_plain_summary(doc: &Documentation) -> String {
+fn doc_plain_summary(doc: &Documentation, duplicate_sig: Option<&str>) -> Option<String> {
     let raw = match doc {
         Documentation::String(s) => s.as_str(),
         Documentation::MarkupContent(mc) => mc.value.as_str(),
     };
-    // Strip markdown code fences / bold markers into crisp, readable plain lines.
     let mut lines = Vec::new();
-    let mut in_fence = false;
     for line in raw.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if trimmed.is_empty() {
+        if trimmed.starts_with("```") || trimmed.is_empty() {
             continue;
         }
         let cleaned = trimmed.replace("**", "").replace('`', "");
+        if lines.is_empty() && duplicate_sig.is_some_and(|sig| sig.trim() == cleaned.trim()) {
+            continue;
+        }
         lines.push(cleaned);
     }
-    lines.join("\n")
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
 }
 
 /// Build the deferred, caret-anchored completion popover element to attach inside the
@@ -449,7 +450,7 @@ pub fn render_completion_popup(
                                     .when_some(detail_text, |this, detail| {
                                         this.child(
                                             div()
-                                                .max_w(px(136.0))
+                                                .max_w(px(124.0))
                                                 .text_size(px(10.5))
                                                 .font_family(FONT_SANS)
                                                 .text_color(rgba(text_muted()))
@@ -611,8 +612,11 @@ fn build_selected_preview_card(item: &CompletionItem) -> Option<AnyElement> {
         );
     }
 
-    let doc_text = item.documentation.as_ref().map(doc_plain_summary);
     let sig = item.detail.clone();
+    let doc_text = item
+        .documentation
+        .as_ref()
+        .and_then(|d| doc_plain_summary(d, sig.as_deref()));
     if doc_text.is_none() && sig.is_none() {
         return None;
     }
