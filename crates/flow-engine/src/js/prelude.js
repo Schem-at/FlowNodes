@@ -201,8 +201,16 @@ class Palette {
   static wood() { return new Palette(__nuc.palPreset("wood")); }
   static grayscale() { return new Palette(__nuc.palPreset("grayscale")); }
   static fromBlocks(blocks) { return new Palette(__nuc.palFromBlocks(JSON.stringify(blocks || []))); }
+  static gradient(from, to, steps = 5, family = "solid") {
+    const pal = new Palette(__nuc.palPreset(String(family || "solid")));
+    return pal.gradient(from, to, steps);
+  }
   forMaterial(transparent = false) { return new Palette(__flow.palForMaterial(this.id, Boolean(transparent))); }
   len() { return __flow.palLen(this.id); }
+  blocks() { return __flow.palBlocks(this.id); }
+  ids() { return __flow.palBlocks(this.id); }
+  sorted(by = "lightness") { return __flow.palSorted(this.id, String(by || "lightness")); }
+  gradient(from, to, steps = 5) { return __flow.palGradient(this.id, String(from || ""), String(to || ""), Number(steps) | 0); }
   closest(r, g, b) { return __nuc.palClosest(this.id, r | 0, g | 0, b | 0); }
   closestBlock(r, g, b) { return this.closest(r, g, b); }
   imageToSchematic(rgba, width, height, opts = {}) {

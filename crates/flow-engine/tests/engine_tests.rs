@@ -1245,3 +1245,55 @@ fn ffi_reuses_upstream_memo_cache_when_only_downstream_node_changes() {
     assert_eq!(r2["trace"]["up"]["cached"], Value::Bool(true));
     assert_eq!(r2["trace"]["down"]["cached"], Value::Bool(false));
 }
+
+#[test]
+fn palette_blocks_sorted_and_gradient_helpers() {
+    let script = r#"
+const wool = Palette.wool();
+const allWool = wool.blocks();
+const idsAlias = wool.ids();
+const darkToLight = wool.sorted('lightness');
+const lightToDark = wool.sorted('light_to_dark');
+const byHue = wool.sorted('hue');
+const blockGrad = Palette.gradient('minecraft:black_wool', 'minecraft:white_wool', 5, 'wool');
+const hexGrad = Palette.concrete().gradient('#0ea5e9', '#f59e0b', 6);
+return {
+  woolCount: allWool.length,
+  aliasMatch: allWool.length === idsAlias.length,
+  darkest: darkToLight[0],
+  lightest: darkToLight[darkToLight.length - 1],
+  reversedFirst: lightToDark[0],
+  hueCount: byHue.length,
+  blockGrad,
+  hexGradCount: hexGrad.length,
+};
+"#;
+    let doc = FlowDocument::from_json_str(
+        &json!({
+            "format": 3,
+            "nodes": [
+                { "id": "p", "type": "code", "data": { "code": script } }
+            ],
+            "edges": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut engine = FlowEngine::new().unwrap();
+    let res = engine.run(&doc, &Map::new()).expect("palette helpers run");
+    assert_eq!(res.outputs["woolCount"].as_f64(), Some(16.0));
+    assert_eq!(res.outputs["aliasMatch"].as_bool(), Some(true));
+    assert_eq!(res.outputs["darkest"].as_str(), Some("minecraft:black_wool"));
+    assert_eq!(res.outputs["lightest"].as_str(), Some("minecraft:white_wool"));
+    assert_eq!(
+        res.outputs["reversedFirst"].as_str(),
+        Some("minecraft:white_wool")
+    );
+    assert_eq!(res.outputs["hueCount"].as_f64(), Some(16.0));
+    let bg = res.outputs["blockGrad"].to_json_summary();
+    let arr = bg.as_array().expect("blockGrad array");
+    assert_eq!(arr.len(), 5);
+    assert_eq!(arr[0], json!("minecraft:black_wool"));
+    assert_eq!(arr[4], json!("minecraft:white_wool"));
+    assert_eq!(res.outputs["hexGradCount"].as_f64(), Some(6.0));
+}

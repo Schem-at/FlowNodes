@@ -9,7 +9,8 @@ use base64::Engine as _;
 use nucleation::animation::{presets as anim_presets, BuildAnimation};
 use nucleation::block_entity::BlockEntity;
 use nucleation::block_position::BlockPosition;
-use nucleation::blockpedia::ExtendedColorData;
+use nucleation::blockpedia::color::palettes::{GradientMethod, PaletteGenerator};
+use nucleation::blockpedia::{self, ExtendedColorData};
 use nucleation::building::{
     quantize_rgba_to_schematic, BlockPalette, GradientStop, ImageDither, ImageOrientation,
     InterpolationSpace,
@@ -244,9 +245,37 @@ fn parse_hex_rgb(hex: &str) -> [u8; 3] {
         let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(255);
         let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(255);
         [r, g, b]
+    } else if s.len() == 3 {
+        let r = u8::from_str_radix(&s[0..1], 16).unwrap_or(15) * 17;
+        let g = u8::from_str_radix(&s[1..2], 16).unwrap_or(15) * 17;
+        let b = u8::from_str_radix(&s[2..3], 16).unwrap_or(15) * 17;
+        [r, g, b]
     } else {
         [255, 255, 255]
     }
+}
+
+/// Resolve a `Palette.gradient` endpoint, which may be a hex colour (`#rrggbb` / `#rgb`)
+/// or a Minecraft block ID (`minecraft:deepslate` / `deepslate`).
+fn resolve_palette_endpoint(spec: &str) -> Option<(ExtendedColorData, Option<String>)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        if (hex.len() == 3 || hex.len() == 6 || hex.len() == 8)
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let [r, g, b] = parse_hex_rgb(trimmed);
+            return Some((ExtendedColorData::from_rgb(r, g, b), None));
+        }
+        return None;
+    }
+    let norm = normalize_block_id(trimmed);
+    let base = norm.split('[').next().unwrap_or(&norm);
+    let facts = blockpedia::get_block(base)?;
+    let col = facts.extras.color?.to_extended();
+    Some((col, Some(norm)))
 }
 
 /// Install `__nuc` and `__flow` native host objects onto `ctx.globals()`.
@@ -1835,6 +1864,152 @@ fn install_palette_sim_anim_bindings<'js>(
                 let pal = st.borrow().get_palette(&id).map_err(|e| js_err(&ctx, e))?;
                 Ok(pal.len() as u32)
             })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "palBlocks",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String| -> JsResult<Vec<String>> {
+                    let pal = st.borrow().get_palette(&id).map_err(|e| js_err(&ctx, e))?;
+                    Ok(pal.block_ids().map(|s| s.to_owned()).collect())
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "palSorted",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, by: String| -> JsResult<Vec<String>> {
+                    let pal = st.borrow().get_palette(&id).map_err(|e| js_err(&ctx, e))?;
+                    let mut items: Vec<(String, Option<ExtendedColorData>)> = pal
+                        .block_ids()
+                        .map(|bid| {
+                            let col = blockpedia::get_block(bid)
+                                .and_then(|f| f.extras.color)
+                                .map(|c| c.to_extended());
+                            (bid.to_owned(), col)
+                        })
+                        .collect();
+                    match by.trim().to_ascii_lowercase().as_str() {
+                        "light_to_dark" | "lightness_desc" | "desc" => {
+                            items.sort_by(|a, b| {
+                                let la = a.1.as_ref().map_or(0.5, |c| c.oklab[0]);
+                                let lb = b.1.as_ref().map_or(0.5, |c| c.oklab[0]);
+                                lb.total_cmp(&la).then_with(|| a.0.cmp(&b.0))
+                            });
+                        }
+                        "hue" => {
+                            items.sort_by(|a, b| {
+                                let key = |col: &Option<ExtendedColorData>| -> (u8, f32, f32) {
+                                    match col {
+                                        Some(c) => {
+                                            let chroma =
+                                                (c.oklab[1] * c.oklab[1] + c.oklab[2] * c.oklab[2])
+                                                    .sqrt();
+                                            if chroma < 0.025 {
+                                                // Group near-neutrals cleanly at the end by lightness
+                                                (1, c.oklab[0], 0.0)
+                                            } else {
+                                                let mut h = c.oklab[2].atan2(c.oklab[1]);
+                                                if h < 0.0 {
+                                                    h += std::f32::consts::TAU;
+                                                }
+                                                (0, h, c.oklab[0])
+                                            }
+                                        }
+                                        None => (2, 0.0, 0.0),
+                                    }
+                                };
+                                let ka = key(&a.1);
+                                let kb = key(&b.1);
+                                ka.0.cmp(&kb.0)
+                                    .then_with(|| ka.1.total_cmp(&kb.1))
+                                    .then_with(|| ka.2.total_cmp(&kb.2))
+                                    .then_with(|| a.0.cmp(&b.0))
+                            });
+                        }
+                        "name" | "alpha" => {
+                            items.sort_by(|a, b| a.0.cmp(&b.0));
+                        }
+                        _ => {
+                            // Default: perceptual dark-to-light by Oklab L*
+                            items.sort_by(|a, b| {
+                                let la = a.1.as_ref().map_or(0.5, |c| c.oklab[0]);
+                                let lb = b.1.as_ref().map_or(0.5, |c| c.oklab[0]);
+                                la.total_cmp(&lb).then_with(|| a.0.cmp(&b.0))
+                            });
+                        }
+                    }
+                    Ok(items.into_iter().map(|(id, _)| id).collect())
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "palGradient",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id: String,
+                      from_spec: String,
+                      to_spec: String,
+                      steps: i32|
+                      -> JsResult<Vec<String>> {
+                    let pal = st.borrow().get_palette(&id).map_err(|e| js_err(&ctx, e))?;
+                    let n = steps.clamp(2, 64) as usize;
+                    let (start_col, start_block) = resolve_palette_endpoint(&from_spec)
+                        .ok_or_else(|| {
+                            js_err(
+                                &ctx,
+                                format!("Unknown block or hex color '{from_spec}' in Palette.gradient"),
+                            )
+                        })?;
+                    let (end_col, end_block) = resolve_palette_endpoint(&to_spec).ok_or_else(
+                        || {
+                            js_err(
+                                &ctx,
+                                format!("Unknown block or hex color '{to_spec}' in Palette.gradient"),
+                            )
+                        },
+                    )?;
+                    let ramp = PaletteGenerator::generate_gradient_palette(
+                        start_col,
+                        end_col,
+                        n,
+                        GradientMethod::LinearOklab,
+                    );
+                    let mut out = Vec::with_capacity(n);
+                    for (idx, col) in ramp.iter().enumerate() {
+                        let picked = if idx == 0 {
+                            start_block.clone().unwrap_or_else(|| {
+                                pal.find_closest(col)
+                                    .unwrap_or_else(|| "minecraft:stone".to_owned())
+                            })
+                        } else if idx + 1 == n {
+                            end_block.clone().unwrap_or_else(|| {
+                                pal.find_closest(col)
+                                    .unwrap_or_else(|| "minecraft:stone".to_owned())
+                            })
+                        } else {
+                            pal.find_closest(col)
+                                .unwrap_or_else(|| "minecraft:stone".to_owned())
+                        };
+                        out.push(picked);
+                    }
+                    Ok(out)
+                },
+            )?,
         )?;
     }
 
