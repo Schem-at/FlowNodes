@@ -7,13 +7,23 @@
 use crate::doc::{detect_code_entry, CodeEntryKind};
 use crate::value::fnv_hash_str;
 use oxc_allocator::Allocator;
-use oxc_codegen::Codegen;
+use oxc_codegen::{Codegen, CodegenOptions};
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 use oxc_transformer::{TransformOptions, Transformer};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Compact source-map token mapping generated JS `(dst_line, dst_col)` (0-based)
+/// back to original user source `(src_line, src_col)` (0-based).
+#[derive(Clone, Copy, Debug)]
+pub struct SourceMapping {
+    pub dst_line: u32,
+    pub dst_col: u32,
+    pub src_line: u32,
+    pub src_col: u32,
+}
 
 /// Compiled JavaScript representation of a Format 3 `code` / `script` node.
 #[derive(Clone, Debug)]
@@ -24,6 +34,55 @@ pub struct CompiledNodeCode {
     /// True if the source uses non-deterministic APIs (`Math.random`, `Date.now`, `Schemati.`)
     /// and therefore must bypass per-node memoization.
     pub non_deterministic: bool,
+    /// Number of wrapper lines in `entry_js` before the `oxc_codegen` output begins.
+    pub wrapper_prefix_lines: u32,
+    /// Number of synthetic header lines prepended before `source` prior to TS parsing.
+    pub ts_header_lines: u32,
+    /// Compact sorted token list mapping generated JS positions back to TS source positions.
+    pub source_map: Vec<SourceMapping>,
+}
+
+impl CompiledNodeCode {
+    /// Map a 1-based `(line, col)` reported by QuickJS inside `script.js` back to a
+    /// 1-based `(line, col)` in the user's original script buffer.
+    pub fn map_generated_location(&self, gen_line_1: u32, gen_col_1: u32) -> Option<(u32, u32)> {
+        if gen_line_1 <= self.wrapper_prefix_lines {
+            return None;
+        }
+        let dst_line = gen_line_1 - self.wrapper_prefix_lines - 1;
+        let dst_col = gen_col_1.saturating_sub(1);
+
+        // Find the last mapping on `dst_line` whose `dst_col <= dst_col` (or first on `dst_line`).
+        let mut best: Option<SourceMapping> = None;
+        for &m in &self.source_map {
+            if m.dst_line < dst_line {
+                continue;
+            }
+            if m.dst_line > dst_line {
+                break;
+            }
+            if best.is_none() || m.dst_col <= dst_col {
+                best = Some(m);
+            } else {
+                break;
+            }
+        }
+        if let Some(m) = best {
+            if m.src_line < self.ts_header_lines {
+                return None;
+            }
+            let user_line = (m.src_line - self.ts_header_lines) + 1;
+            let user_col = m.src_col + 1;
+            return Some((user_line, user_col));
+        }
+
+        // Fallback if codegen emitted no token on this exact line: approximate via offset.
+        if dst_line >= self.ts_header_lines {
+            Some(((dst_line - self.ts_header_lines) + 1, gen_col_1.max(1)))
+        } else {
+            None
+        }
+    }
 }
 
 /// Hash-keyed compiler cache so repeated executions pay zero TS parse/transform cost.
@@ -51,19 +110,69 @@ impl TsCompilerCache {
     }
 }
 
+/// Convert a byte offset inside `src` into 1-based `(line, col)` (UTF-8 char columns).
+fn byte_offset_to_line_col(src: &str, byte_offset: usize) -> (usize, usize) {
+    let mut clamped = byte_offset.min(src.len());
+    while clamped > 0 && !src.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let prefix = &src[..clamped];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
+    let col = src[line_start..clamped].chars().count() + 1;
+    (line, col)
+}
+
+fn format_oxc_diagnostics(
+    kind: &str,
+    user_source: &str,
+    wrapper_prefix_bytes: usize,
+    items: impl Iterator<Item = (String, Option<usize>)>,
+) -> String {
+    let parts: Vec<String> = items
+        .take(3)
+        .map(|(msg, raw_off)| {
+            if let Some(off) = raw_off {
+                let user_off = off.saturating_sub(wrapper_prefix_bytes);
+                let (line, col) = byte_offset_to_line_col(user_source, user_off);
+                format!("at line {line}, col {col}: {msg}")
+            } else {
+                msg
+            }
+        })
+        .collect();
+    if parts.len() == 1 && parts[0].starts_with("at line ") {
+        format!("{kind} {}", parts[0])
+    } else {
+        format!("{kind}: {}", parts.join("; "))
+    }
+}
+
 /// Strip TypeScript syntax from arbitrary TS source and return clean ES2022 JavaScript.
 pub fn strip_typescript(ts_source: &str) -> Result<String, String> {
+    strip_typescript_with_map(ts_source, ts_source, 0).map(|(code, _)| code)
+}
+
+fn strip_typescript_with_map(
+    ts_source: &str,
+    user_source: &str,
+    wrapper_prefix_bytes: usize,
+) -> Result<(String, Vec<SourceMapping>), String> {
     let allocator = Allocator::default();
     let source_type = SourceType::ts();
     let ret = Parser::new(&allocator, ts_source, source_type).parse();
     if !ret.diagnostics.is_empty() {
-        let msg = ret
-            .diagnostics
-            .iter()
-            .map(|e| e.to_string())
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(format!("TypeScript parse error: {msg}"));
+        return Err(format_oxc_diagnostics(
+            "TypeScript parse error",
+            user_source,
+            wrapper_prefix_bytes,
+            ret.diagnostics.iter().map(|e| {
+                (
+                    e.message.to_string(),
+                    e.labels.first().map(|l| l.offset() as usize),
+                )
+            }),
+        ));
     }
 
     let mut program = ret.program;
@@ -76,17 +185,38 @@ pub fn strip_typescript(ts_source: &str) -> Result<String, String> {
     let trans = Transformer::new(&allocator, Path::new("node.ts"), &options)
         .build_with_scoping(scoping, &mut program);
     if !trans.diagnostics.is_empty() {
-        let msg = trans
-            .diagnostics
-            .iter()
-            .map(|e| e.to_string())
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(format!("TypeScript transform error: {msg}"));
+        return Err(format_oxc_diagnostics(
+            "TypeScript transform error",
+            user_source,
+            wrapper_prefix_bytes,
+            trans.diagnostics.iter().map(|e| {
+                (
+                    e.message.to_string(),
+                    e.labels.first().map(|l| l.offset() as usize),
+                )
+            }),
+        ));
     }
 
-    let printed = Codegen::new().build(&program);
-    Ok(printed.code)
+    let codegen_opts = CodegenOptions {
+        source_map_path: Some(PathBuf::from("node.ts")),
+        ..CodegenOptions::default()
+    };
+    let printed = Codegen::new().with_options(codegen_opts).build(&program);
+    let mappings: Vec<SourceMapping> = printed
+        .map
+        .map(|sm| {
+            sm.get_tokens()
+                .map(|t| SourceMapping {
+                    dst_line: t.get_dst_line(),
+                    dst_col: t.get_dst_col(),
+                    src_line: t.get_src_line(),
+                    src_col: t.get_src_col(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((printed.code, mappings))
 }
 
 /// Compile a Format 3 `code` / `script` node into a standalone JS entry wrapper function:
@@ -97,35 +227,37 @@ pub fn compile_node_source(source: &str) -> Result<CompiledNodeCode, String> {
         || source.contains("Schemati.");
     let entry_kind = detect_code_entry(source);
 
-    let entry_js = match &entry_kind {
+    let (entry_js, wrapper_prefix_lines, ts_header_lines, source_map) = match &entry_kind {
         CodeEntryKind::GenerateBag { .. } => {
-            let js = strip_typescript(source)?;
+            let (js, map) = strip_typescript_with_map(source, source, 0)?;
             let js = strip_export_keywords(&js);
-            format!(
+            let wrapped = format!(
                 "(async function(__rawInputs) {{\nconst __inputs = __rawInputs || {{}};\n{js}\nconst __res = await generate(__inputs);\nreturn __normalizeScriptReturn(__res);\n}})"
-            )
+            );
+            (wrapped, 2u32, 0u32, map)
         }
         CodeEntryKind::GeneratePositional { params, .. } => {
-            let js = strip_typescript(source)?;
+            let (js, map) = strip_typescript_with_map(source, source, 0)?;
             let js = strip_export_keywords(&js);
             let args = params
                 .iter()
                 .map(|p| format!("__inputs[{}]", serde_json::to_string(p).unwrap()))
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!(
+            let wrapped = format!(
                 "(async function(__rawInputs) {{\nconst __inputs = __rawInputs || {{}};\n{js}\nconst __res = await generate({args});\nreturn __normalizeScriptReturn(__res);\n}})"
-            )
+            );
+            (wrapped, 2u32, 0u32, map)
         }
         CodeEntryKind::SimpleScript => {
             // Wrap inside an async function BEFORE TS parsing so top-level `return` & `await` are legal TS!
-            let wrapped_ts = format!(
-                "async function __flow_script__(input: any, inputs: any) {{\n{source}\n}}"
-            );
-            let js = strip_typescript(&wrapped_ts)?;
-            format!(
+            const HEADER: &str = "async function __flow_script__(input: any, inputs: any) {\n";
+            let wrapped_ts = format!("{HEADER}{source}\n}}");
+            let (js, map) = strip_typescript_with_map(&wrapped_ts, source, HEADER.len())?;
+            let wrapped = format!(
                 "(async function(__rawInputs) {{\nconst __bag = __rawInputs || {{}};\nconst __inputApi = __makeInput(__bag);\n{js}\nconst __res = await __flow_script__(__inputApi, __bag);\nreturn __normalizeScriptReturn(__res);\n}})"
-            )
+            );
+            (wrapped, 3u32, 1u32, map)
         }
     };
 
@@ -133,6 +265,9 @@ pub fn compile_node_source(source: &str) -> Result<CompiledNodeCode, String> {
         entry_js,
         entry_kind,
         non_deterministic,
+        wrapper_prefix_lines,
+        ts_header_lines,
+        source_map,
     })
 }
 

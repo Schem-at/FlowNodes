@@ -50,6 +50,14 @@ pub struct EditorNodeContext {
     pub outputs: Vec<PortHint>,
 }
 
+/// Exact 0-based line + 1-based column + message for a parse or runtime error in the script.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptLineError {
+    pub line_0: usize,
+    pub col_1: usize,
+    pub message: String,
+}
+
 /// Summary counts returned by [`analyze_flow_script`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScriptDiagnosticsSummary {
@@ -57,6 +65,7 @@ pub struct ScriptDiagnosticsSummary {
     pub warnings: usize,
     pub hints: usize,
     pub positions: Vec<Position>,
+    pub line_errors: Vec<ScriptLineError>,
 }
 
 /// Configure a `gpui-component` [`EditorState`] with Flow syntax highlighting,
@@ -3608,18 +3617,29 @@ pub fn insert_line_above_edit(src: &str, cursor: usize) -> (Range<usize>, String
     (line_start..line_start, inserted, next_cursor)
 }
 
-/// Extract a 1-based line number from a QuickJS / TypeScript runtime error string
-/// (e.g., `at <eval>:42:7`, `line 18`, `node.ts:9:3`), if present.
-pub fn extract_error_line(error_msg: &str) -> Option<usize> {
+/// Extract a 1-based `(line, col)` location from a TypeScript parse or QuickJS runtime error string
+/// (e.g., `at line 4, col 49: ...`, `at script.js:17:5`, `at <eval>:42:7`, `line 18`), if present.
+pub fn extract_error_location(error_msg: &str) -> Option<(usize, usize)> {
     let bytes = error_msg.as_bytes();
     let lower = error_msg.to_ascii_lowercase();
     if let Some(pos) = lower.find("line ") {
         let rest = &lower[pos + 5..];
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(n) = digits.parse::<usize>()
-            && n > 0
+        if let Ok(ln) = digits.parse::<usize>()
+            && ln > 0
         {
-            return Some(n);
+            let after_ln = &rest[digits.len()..];
+            let col = after_ln
+                .strip_prefix(", col ")
+                .or_else(|| after_ln.strip_prefix(" col "))
+                .or_else(|| after_ln.strip_prefix(":"))
+                .and_then(|c_rest| {
+                    let cd: String = c_rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    cd.parse::<usize>().ok()
+                })
+                .filter(|&c| c > 0)
+                .unwrap_or(1);
+            return Some((ln, col));
         }
     }
     let mut i = 0usize;
@@ -3634,16 +3654,36 @@ pub fn extract_error_line(error_msg: &str) -> Option<usize> {
                 let next_ok = end == bytes.len()
                     || matches!(bytes[end], b':' | b')' | b' ' | b'\n' | b'\r' | b',');
                 if next_ok
-                    && let Ok(n) = error_msg[start..end].parse::<usize>()
-                    && n > 0
+                    && let Ok(ln) = error_msg[start..end].parse::<usize>()
+                    && ln > 0
                 {
-                    return Some(n);
+                    let col = if end < bytes.len() && bytes[end] == b':' {
+                        let c_start = end + 1;
+                        let mut c_end = c_start;
+                        while c_end < bytes.len() && bytes[c_end].is_ascii_digit() {
+                            c_end += 1;
+                        }
+                        error_msg[c_start..c_end]
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|&c| c > 0)
+                            .unwrap_or(1)
+                    } else {
+                        1
+                    };
+                    return Some((ln, col));
                 }
             }
         }
         i += 1;
     }
     None
+}
+
+/// Extract a 1-based line number from a QuickJS / TypeScript runtime error string
+/// (e.g., `at <eval>:42:7`, `line 18`, `node.ts:9:3`), if present.
+pub fn extract_error_line(error_msg: &str) -> Option<usize> {
+    extract_error_location(error_msg).map(|(ln, _)| ln)
 }
 
 #[derive(Clone, Debug)]
@@ -3848,6 +3888,11 @@ pub fn analyze_flow_script(
             let p0 = rope.offset_to_position(start);
             let p1 = rope.offset_to_position(end);
             let msg = err.message.to_string();
+            summary.line_errors.push(ScriptLineError {
+                line_0: p0.line as usize,
+                col_1: p0.character as usize + 1,
+                message: msg.clone(),
+            });
             diags.push(
                 Diagnostic::new(p0..p1, msg)
                     .with_severity(DiagnosticSeverity::Error)
@@ -4191,10 +4236,29 @@ return { schematic: field!.voxelize(mat) };"#;
         assert_eq!(dup, "const a = 1;\nconst b = 2;\nconst b = 2;\nconst c = 3;");
         assert_eq!(dup_cur, "const a = 1;\nconst b = 2;\n".len() + 2);
 
-        // Runtime error line extraction
+        // Runtime & parse error line + column extraction
         assert_eq!(extract_error_line("ReferenceError: x is not defined at <eval>:17:5"), Some(17));
+        assert_eq!(extract_error_location("ReferenceError: x is not defined at <eval>:17:5"), Some((17, 5)));
+        assert_eq!(
+            extract_error_location("Node 'Build pillar' (build): TypeScript parse error at line 4, col 49: Invalid assignment in object literal"),
+            Some((4, 49))
+        );
+        assert_eq!(
+            extract_error_location("Node 'Build pillar' (build): Build pillar: runtime: Signal strength must be between 0 and 15 (line 6, col 1)"),
+            Some((6, 1))
+        );
         assert_eq!(extract_error_line("SyntaxError on line 42: unexpected token"), Some(42));
         assert_eq!(extract_error_line("Script cancelled"), None);
+
+        // Editor live diagnostics capture exact line_errors for the user's broken brace line
+        let broken = "const b = Build.create('P');\nb.set(0, 1, 0, \"minecraft:barrel{signal=13}\"), {items=[diamond*64,emerald*12]};\nreturn { schematic: b };";
+        let broken_rope = Rope::from(broken);
+        let (_diags, sum) = analyze_flow_script(&broken_rope, &EditorNodeContext::default());
+        assert_eq!(sum.errors, 1);
+        assert_eq!(sum.line_errors.len(), 1);
+        assert_eq!(sum.line_errors[0].line_0, 1);
+        assert!(sum.line_errors[0].col_1 > 40);
+        assert!(sum.line_errors[0].message.contains("Invalid assignment"));
     }
 
     #[test]

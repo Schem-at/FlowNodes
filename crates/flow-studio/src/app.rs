@@ -24,10 +24,10 @@ use crate::bundle::load_flow_bytes;
 use crate::bundle::pack_flow_bundle;
 use crate::catalog::{PALETTE_PRESETS, PaletteChoice, canonical_block_id, catalog};
 use crate::code_editor::{
-    EditorNodeContext, PortHint, ScriptDiagnosticsSummary, active_signature_hint,
+    EditorNodeContext, PortHint, ScriptDiagnosticsSummary, ScriptLineError, active_signature_hint,
     analyze_flow_script, compute_completions_with_mode, compute_delete_lines, compute_line_cut,
     compute_line_paste_offset, configure_flow_editor, current_line_copy_text, duplicate_lines,
-    duplicate_lines_up, expand_line_selection, extract_error_line, input_snippet_for_port,
+    duplicate_lines_up, expand_line_selection, extract_error_location, input_snippet_for_port,
     insert_line_above_edit, is_popup_trigger_char, move_lines, next_occurrence_range,
     toggle_line_comments, try_format_flow_script, word_range_at,
 };
@@ -50,9 +50,9 @@ use crate::flow_doc::{
 use crate::host::{InitialContext, SampleEntry, is_web};
 use crate::icons::{StudioIcon, icon};
 use crate::inline_values::{
-    InlineInputAction, InlineInputControlInfo, InlineInputWidget, InlineValueCache,
-    InlineValueKind, InlineValueOccurrence, InlineValuePickerState, format_color_as,
-    parse_color_literal, render_color_swatch, render_inline_value_overlay,
+    InlineInputAction, InlineInputControlInfo, InlineInputWidget, InlineLineError,
+    InlineValueCache, InlineValueKind, InlineValueOccurrence, InlineValuePickerState,
+    format_color_as, parse_color_literal, render_color_swatch, render_inline_value_overlay,
     render_inline_value_picker,
 };
 use crate::node_focus::{
@@ -1368,10 +1368,46 @@ impl FlowStudioView {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
-        let (diags, summary) = {
+        let (mut diags, mut summary, total_lines) = {
             let state = self.code_input.read(cx);
-            analyze_flow_script(state.text(), &node_ctx)
+            let (d, s) = analyze_flow_script(state.text(), &node_ctx);
+            (d, s, state.value().lines().count().max(1))
         };
+
+        // Surface active runtime errors from the last run directly on the offending line too
+        // (so runtime errors like invalid brace shorthands or ReferenceError get the same red
+        // line marker, gutter bar, inline error pill, and diagnostic jump as syntax errors).
+        if let Some(active_id) = self.active_code_node_id()
+            && let Some(run) = self.last_run.as_ref()
+            && let Some(err_msg) = run
+                .trace
+                .get(&active_id)
+                .and_then(|t| t.error.as_deref())
+                .or_else(|| if !run.success { run.error.as_deref() } else { None })
+            && let Some((ln_1, col_1)) = extract_error_location(err_msg)
+        {
+            let line_0 = ln_1.clamp(1, total_lines) - 1;
+            let already_marked = summary.line_errors.iter().any(|e| e.line_0 == line_0);
+            if !already_marked {
+                let col_0 = col_1.saturating_sub(1);
+                let pos = gpui_component::input::Position::new(line_0 as u32, col_0 as u32);
+                let end_pos = gpui_component::input::Position::new(line_0 as u32, (col_0 + 1) as u32);
+                let short_msg = short_error_reason(err_msg);
+                summary.errors += 1;
+                summary.positions.push(pos);
+                summary.line_errors.push(ScriptLineError {
+                    line_0,
+                    col_1,
+                    message: short_msg.clone(),
+                });
+                diags.push(
+                    gpui_component::highlighter::Diagnostic::new(pos..end_pos, short_msg)
+                        .with_severity(gpui_component::highlighter::DiagnosticSeverity::Error)
+                        .with_source("runtime"),
+                );
+            }
+        }
+
         self.editor_diag_summary = summary;
         self.code_input.update(cx, |editor, cx| {
             let rope = editor.text().clone();
@@ -1852,24 +1888,41 @@ impl FlowStudioView {
         self.set_code_cursor_offset(next_cur, cx);
     }
 
+    fn jump_to_code_location(
+        &mut self,
+        one_based_line: usize,
+        one_based_col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let src = self.code_input.read(cx).value().to_string();
+        let lines: Vec<&str> = src.lines().collect();
+        let line_count = lines.len().max(1);
+        let clamped_ln = one_based_line.clamp(1, line_count);
+        let line_chars = lines
+            .get(clamped_ln - 1)
+            .map(|l| l.chars().count())
+            .unwrap_or(0);
+        let clamped_col = one_based_col.clamp(1, line_chars + 1);
+        let pos = gpui_component::input::Position {
+            line: (clamped_ln - 1) as u32,
+            character: (clamped_col - 1) as u32,
+        };
+        self.code_input.update(cx, |editor, cx| {
+            editor.focus(window, cx);
+            editor.set_cursor_position(pos, window, cx);
+        });
+        self.status = format!("Jumped to Ln {clamped_ln}, Col {clamped_col}");
+        cx.notify();
+    }
+
     fn jump_to_code_line(
         &mut self,
         one_based_line: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let line_count = self.code_input.read(cx).value().lines().count().max(1);
-        let clamped = one_based_line.clamp(1, line_count);
-        let pos = gpui_component::input::Position {
-            line: (clamped - 1) as u32,
-            character: 0,
-        };
-        self.code_input.update(cx, |editor, cx| {
-            editor.focus(window, cx);
-            editor.set_cursor_position(pos, window, cx);
-        });
-        self.status = format!("Jumped to line {clamped}");
-        cx.notify();
+        self.jump_to_code_location(one_based_line, 1, window, cx);
     }
 
     fn open_goto_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4450,6 +4503,7 @@ impl FlowStudioView {
             );
         }
         self.last_run = Some(result);
+        self.refresh_code_diagnostics(cx);
         self.sync_inspect_viewer(cx);
         self.reproject_canvas(false, cx);
         cx.notify();
@@ -7669,19 +7723,25 @@ impl FlowStudioView {
         let in_code_mode = self.active_preset == Some(WorkspacePreset::Code);
         let show_return_to_graph = in_code_mode && self.return_from_code_preset.is_some();
 
-        // Active runtime error for this node (if last run failed and wasn't dismissed)
-        let runtime_err: Option<(u64, String, Option<usize>)> = self.last_run.as_ref().and_then(|r| {
-            if self.dismissed_runtime_error_gen == Some(r.generation) {
-                return None;
-            }
-            let node_err = r
-                .trace
-                .get(&active_id)
-                .and_then(|t| t.error.clone())
-                .or_else(|| if !r.success { r.error.clone() } else { None })?;
-            let line = extract_error_line(&node_err);
-            Some((r.generation, node_err, line))
-        });
+        // Active runtime / parse error for this node (if last run failed and wasn't dismissed)
+        let runtime_err: Option<(u64, String, Option<(usize, usize)>)> =
+            self.last_run.as_ref().and_then(|r| {
+                if self.dismissed_runtime_error_gen == Some(r.generation) {
+                    return None;
+                }
+                let node_err = r
+                    .trace
+                    .get(&active_id)
+                    .and_then(|t| t.error.clone())
+                    .or_else(|| if !r.success { r.error.clone() } else { None })?;
+                let loc = extract_error_location(&node_err).or_else(|| {
+                    self.editor_diag_summary
+                        .line_errors
+                        .first()
+                        .map(|e| (e.line_0 + 1, e.col_1))
+                });
+                Some((r.generation, node_err, loc))
+            });
 
         // Script file tabs across all code nodes in the flow
         let script_tabs: Vec<gpui::AnyElement> = code_nodes
@@ -8684,8 +8744,8 @@ impl FlowStudioView {
                 )
         });
 
-        // Runtime error strip pinned inside the Code panel when the script failed
-        let error_strip = runtime_err.map(|(run_gen, msg, err_line)| {
+        // Runtime / parse error strip pinned inside the Code panel when the script failed
+        let error_strip = runtime_err.map(|(run_gen, msg, err_loc)| {
             div()
                 .px(px(12.0))
                 .py(px(6.0))
@@ -8699,11 +8759,18 @@ impl FlowStudioView {
                 .gap(px(8.0))
                 .child(
                     div()
+                        .id("code-err-msg-jump")
                         .flex()
                         .items_center()
                         .gap(px(7.0))
                         .min_w_0()
                         .flex_1()
+                        .when(err_loc.is_some(), |el| el.cursor_pointer())
+                        .when_some(err_loc, |el, (ln, col)| {
+                            el.on_click(cx.listener(move |this, _, window, cx| {
+                                this.jump_to_code_location(ln, col, window, cx);
+                            }))
+                        })
                         .child(
                             div()
                                 .w(px(6.0))
@@ -8729,7 +8796,7 @@ impl FlowStudioView {
                         .items_center()
                         .gap(px(6.0))
                         .flex_shrink_0()
-                        .children(err_line.map(|ln| {
+                        .children(err_loc.map(|(ln, col)| {
                             div()
                                 .id("code-err-jump-line")
                                 .px(px(6.0))
@@ -8742,11 +8809,12 @@ impl FlowStudioView {
                                 .hover(|s| s.bg(rgba(bg_surface_hover())))
                                 .text_size(px(10.5))
                                 .font_family(FONT_MONO)
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(rgba(semantic_err_text()))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.jump_to_code_line(ln, window, cx);
+                                    this.jump_to_code_location(ln, col, window, cx);
                                 }))
-                                .child(format!("Ln {ln}"))
+                                .child(format!("Ln {ln}:{col} ↗"))
                         }))
                         .child(
                             div()
@@ -8797,13 +8865,23 @@ impl FlowStudioView {
         );
 
         let live_inline_inputs = Arc::new(self.build_live_inline_inputs_map(cx));
+        let mut line_err_map: HashMap<usize, InlineLineError> = HashMap::new();
+        for e in &self.editor_diag_summary.line_errors {
+            line_err_map.entry(e.line_0).or_insert_with(|| InlineLineError {
+                col_1: e.col_1,
+                message: e.message.clone(),
+            });
+        }
+        let line_errors = Arc::new(line_err_map);
         let studio_for_inline_click = cx.entity().downgrade();
         let studio_for_inline_hover = cx.entity().downgrade();
         let studio_for_inline_input = cx.entity().downgrade();
+        let studio_for_inline_jump = cx.entity().downgrade();
         let inline_overlay = render_inline_value_overlay(
             self.code_input.downgrade(),
             self.inline_values.occurrences.clone(),
             live_inline_inputs.clone(),
+            line_errors,
             self.hovered_inline_range.clone(),
             Rc::new(move |occ, anchor, window, cx| {
                 if let Some(studio) = studio_for_inline_click.upgrade() {
@@ -8826,6 +8904,13 @@ impl FlowStudioView {
                 if let Some(studio) = studio_for_inline_input.upgrade() {
                     studio.update(cx, |this, cx| {
                         this.handle_inline_input_action(action, window, cx);
+                    });
+                }
+            }),
+            Rc::new(move |ln, col, window, cx| {
+                if let Some(studio) = studio_for_inline_jump.upgrade() {
+                    studio.update(cx, |this, cx| {
+                        this.jump_to_code_location(ln, col, window, cx);
                     });
                 }
             }),
@@ -11988,15 +12073,62 @@ impl FlowStudioView {
                         })),
                 )
                 .children(res.error.as_ref().map(|err| {
+                    let loc = extract_error_location(err).or_else(|| {
+                        self.editor_diag_summary
+                            .line_errors
+                            .first()
+                            .map(|e| (e.line_0 + 1, e.col_1))
+                    });
                     div()
+                        .id("run-panel-err-card")
                         .p(px(10.0))
                         .rounded(px(6.0))
                         .bg(rgba(semantic_err_bg()))
                         .border_1()
                         .border_color(rgba(semantic_err_border()))
-                        .text_size(px(12.0))
-                        .text_color(rgba(semantic_err_text()))
-                        .child(err.clone())
+                        .when(loc.is_some(), |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.border_color(rgba(semantic_err())))
+                        })
+                        .when_some(loc, |el, (ln, col)| {
+                            el.on_click(cx.listener(move |this, _, window, cx| {
+                                this.jump_to_code_location(ln, col, window, cx);
+                            }))
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_family(FONT_MONO)
+                                .text_color(rgba(semantic_err_text()))
+                                .child(err.clone()),
+                        )
+                        .when_some(loc, |el, (ln, col)| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(10.5))
+                                    .font_family(FONT_SANS)
+                                    .text_color(rgba(semantic_err_text()))
+                                    .child(format!("Click to jump to line {ln}, col {col}"))
+                                    .child(
+                                        div()
+                                            .px(px(5.5))
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .bg(rgba(bg_panel()))
+                                            .border_1()
+                                            .border_color(rgba(semantic_err_border()))
+                                            .font_family(FONT_MONO)
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(format!("Ln {ln}:{col} ↗")),
+                                    ),
+                            )
+                        })
                 }))
                 .child(dashed_rule(border_subtle()));
         }
@@ -12115,6 +12247,8 @@ impl FlowStudioView {
                 })
                 .collect();
 
+            let preview_is_stale =
+                (!res.success || res.error.is_some()) && self.viewer_panel.read(cx).has_data();
             container = container
                 .child(
                     div()
@@ -12127,19 +12261,42 @@ impl FlowStudioView {
                                 .pt(px(2.0))
                                 .flex()
                                 .items_center()
+                                .justify_between()
                                 .gap(px(6.0))
-                                .text_size(px(11.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgba(text_muted()))
-                                .child(outputs_heading)
                                 .child(
                                     div()
-                                        .font_weight(gpui::FontWeight::NORMAL)
-                                        .child(format!("{}", res.output_viewers.len())),
-                                ),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgba(text_muted()))
+                                        .child(outputs_heading)
+                                        .child(
+                                            div()
+                                                .font_weight(gpui::FontWeight::NORMAL)
+                                                .child(format!("{}", res.output_viewers.len())),
+                                        ),
+                                )
+                                .when(preview_is_stale, |el| {
+                                    el.child(render_stale_preview_chip())
+                                }),
                         )
+                        .when(preview_is_stale, |el| {
+                            el.child(render_stale_preview_banner())
+                        })
                         .child(div().flex().flex_wrap().gap(px(6.0)).children(output_pills))
-                        .child(div().flex_1().child(self.viewer_panel.clone())),
+                        .child(
+                            div()
+                                .flex_1()
+                                .when(preview_is_stale, |el| {
+                                    el.rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(rgba(semantic_warn()))
+                                        .p(px(2.0))
+                                })
+                                .child(self.viewer_panel.clone()),
+                        ),
                 )
                 .children((!res.logs.is_empty()).then(|| {
                     div()
@@ -12546,7 +12703,14 @@ impl FlowStudioView {
             .as_ref()
             .and_then(|r| r.error.as_ref())
             .map(|err| {
+                let loc = extract_error_location(err).or_else(|| {
+                    self.editor_diag_summary
+                        .line_errors
+                        .first()
+                        .map(|e| (e.line_0 + 1, e.col_1))
+                });
                 div()
+                    .id("code-live-err-card")
                     .mx(px(10.0))
                     .mt(px(8.0))
                     .p(px(9.0))
@@ -12555,11 +12719,56 @@ impl FlowStudioView {
                     .bg(rgba(semantic_err_bg()))
                     .border_1()
                     .border_color(rgba(semantic_err_border()))
-                    .text_size(px(11.5))
-                    .font_family(FONT_MONO)
-                    .text_color(rgba(semantic_err_text()))
-                    .child(err.clone())
+                    .when(loc.is_some(), |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.border_color(rgba(semantic_err())))
+                    })
+                    .when_some(loc, |el, (ln, col)| {
+                        el.on_click(cx.listener(move |this, _, window, cx| {
+                            this.jump_to_code_location(ln, col, window, cx);
+                        }))
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_family(FONT_MONO)
+                            .text_color(rgba(semantic_err_text()))
+                            .child(err.clone()),
+                    )
+                    .when_some(loc, |el, (ln, col)| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(10.5))
+                                .font_family(FONT_SANS)
+                                .text_color(rgba(semantic_err_text()))
+                                .child(format!("Click to jump to line {ln}, col {col}"))
+                                .child(
+                                    div()
+                                        .px(px(5.5))
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .bg(rgba(bg_panel()))
+                                        .border_1()
+                                        .border_color(rgba(semantic_err_border()))
+                                        .font_family(FONT_MONO)
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(format!("Ln {ln}:{col} ↗")),
+                                ),
+                        )
+                    })
             });
+
+        let preview_is_stale = self
+            .last_run
+            .as_ref()
+            .is_some_and(|r| !r.success || r.error.is_some())
+            && self.viewer_panel.read(cx).has_data();
 
         // Always-visible full-height live output area
         let viewer_area = if self.last_run.is_some() {
@@ -12570,8 +12779,23 @@ impl FlowStudioView {
                 .p(px(8.0))
                 .flex()
                 .flex_col()
+                .gap(px(6.0))
                 .overflow_hidden()
-                .child(div().flex_1().min_h_0().child(self.viewer_panel.clone()))
+                .when(preview_is_stale, |el| {
+                    el.child(render_stale_preview_banner())
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .when(preview_is_stale, |el| {
+                            el.rounded(px(6.0))
+                                .border_1()
+                                .border_color(rgba(semantic_warn()))
+                                .p(px(2.0))
+                        })
+                        .child(self.viewer_panel.clone()),
+                )
         } else {
             div()
                 .flex_1()
@@ -13062,6 +13286,12 @@ impl FlowStudioView {
 trait DivCondExt: Sized {
     fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
         if cond { f(self) } else { self }
+    }
+    fn when_some<T>(self, opt: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
+        match opt {
+            Some(v) => f(self, v),
+            None => self,
+        }
     }
 }
 impl DivCondExt for gpui::Div {}
@@ -13684,4 +13914,95 @@ fn infer_widget_from_input_call(
         }
         _ => None,
     }
+}
+
+/// Strip outer `"Node 'X' (id): runtime: "` and trailing `"(line N, col M)"` wrappers so
+/// inline error pills beside the offending code line show the crisp core message.
+fn short_error_reason(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("Node ")
+        && let Some((_, after)) = rest.split_once("): ")
+    {
+        s = after.trim();
+    }
+    if let Some(rest) = s
+        .strip_prefix("TypeScript parse error ")
+        .or_else(|| s.strip_prefix("TypeScript transform error "))
+        && let Some((_, after)) = rest.split_once(": ")
+    {
+        s = after.trim();
+    }
+    if let Some((_, after)) = s.split_once(": runtime: ") {
+        s = after.trim();
+    }
+    if let Some(idx) = s.rfind(" (line ")
+        && s.ends_with(')')
+    {
+        s = s[..idx].trim();
+    }
+    s.to_owned()
+}
+
+fn render_stale_preview_chip() -> gpui::AnyElement {
+    let warn = semantic_warn();
+    let warn_bg = (warn & 0xffff_ff00) | 0x22;
+    div()
+        .px(px(6.0))
+        .py(px(1.5))
+        .rounded(px(4.0))
+        .bg(rgba(warn_bg))
+        .border_1()
+        .border_color(rgba(warn))
+        .font_family(FONT_MONO)
+        .text_size(px(9.5))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(rgba(warn))
+        .child("STALE")
+        .into_any_element()
+}
+
+fn render_stale_preview_banner() -> gpui::AnyElement {
+    let warn = semantic_warn();
+    let warn_bg = (warn & 0xffff_ff00) | 0x1e;
+    let warn_border = (warn & 0xffff_ff00) | 0x88;
+    div()
+        .px(px(8.0))
+        .py(px(5.0))
+        .flex_shrink_0()
+        .rounded(px(5.0))
+        .bg(rgba(warn_bg))
+        .border_1()
+        .border_color(rgba(warn_border))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .min_w_0()
+                .child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(3.5))
+                        .bg(rgba(warn))
+                        .font_family(FONT_MONO)
+                        .text_size(px(9.5))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgba(0x1614_12ff))
+                        .child("STALE"),
+                )
+                .child(
+                    div()
+                        .font_family(FONT_SANS)
+                        .text_size(px(11.0))
+                        .text_color(rgba(text_primary()))
+                        .truncate()
+                        .child("Showing last good preview — fix error to refresh"),
+                ),
+        )
+        .into_any_element()
 }

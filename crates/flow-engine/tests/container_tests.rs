@@ -250,3 +250,70 @@ return { ok: true };
     let out = run_script(script, "ok");
     assert!(matches!(out, FlowValue::Bool(true)), "unexpected output: {out:?}");
 }
+
+#[test]
+fn parse_and_runtime_errors_report_accurate_user_line_and_column() {
+    let run_err = |code: &str| -> String {
+        let doc = json!({
+            "format": 3,
+            "nodes": [
+                { "id": "c", "type": "code", "data": { "label": "Build pillar", "code": code } },
+                { "id": "out", "type": "output", "data": { "label": "schematic" } }
+            ],
+            "edges": [{ "source": "c", "target": "out", "sourceHandle": "schematic" }]
+        });
+        let doc = FlowDocument::from_json_str(&doc.to_string()).expect("valid doc");
+        let mut engine = FlowEngine::new().expect("engine");
+        engine
+            .run(&doc, &Map::new())
+            .expect_err("expected script error")
+            .message
+    };
+
+    // 1. User's exact syntax error on line 4 (brace shorthand left outside string)
+    let parse_msg = run_err(
+        "const b = Build.create('Pillar');\n\
+         const x = 0, y = 1, z = 0;\n\
+         \n\
+         b.set(x, y, z, \"minecraft:barrel{signal=13}\"), {items=[diamond*64,emerald*12]};\n\
+         return { schematic: b };",
+    );
+    assert!(
+        parse_msg.contains("line 4, col"),
+        "expected line 4, col in parse error, got: {parse_msg}"
+    );
+    assert!(
+        parse_msg.contains("Invalid assignment in object literal"),
+        "expected parser reason in message, got: {parse_msg}"
+    );
+
+    // 2. Runtime host error inside b.set(...) on line 6 (after blank line + TS interface)
+    // Must point to user's line 6, NOT prelude.js!
+    let host_msg = run_err(
+        "interface Cfg { s: number }\n\
+         const cfg: Cfg = { s: 99 };\n\
+         \n\
+         const b = Build.create('Bad Signal');\n\
+         // Trigger host error on line 6:\n\
+         b.set(0, 1, 0, `minecraft:barrel{signal=${cfg.s}}`);\n\
+         return { schematic: b };",
+    );
+    assert!(
+        host_msg.contains("line 6, col"),
+        "expected exact user line 6 in runtime host error (not prelude.js), got: {host_msg}"
+    );
+
+    // 3. JS ReferenceError on line 5
+    let ref_msg = run_err(
+        "const b = Build.create('RefErr');\n\
+         \n\
+         const a = 1;\n\
+         const c = 2;\n\
+         const bad = missingIdentifier + a + c;\n\
+         return { schematic: b };",
+    );
+    assert!(
+        ref_msg.contains("line 5, col"),
+        "expected exact user line 5 in JS ReferenceError, got: {ref_msg}"
+    );
+}

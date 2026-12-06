@@ -10,6 +10,7 @@ use crate::value::{fnv_hash_str, Artifact, FlowValue, RgbaImage};
 use base64::Engine as _;
 use host::{install_host_bindings, HostStore};
 use indexmap::IndexMap;
+use rquickjs::context::EvalOptions;
 use rquickjs::{
     Array, CatchResultExt, CaughtError, Context, Ctx, Function, Object, Promise, Runtime,
     TypedArray, Value as JsValue,
@@ -75,10 +76,12 @@ impl JsRuntime {
         context.with(|ctx| -> Result<(), FlowError> {
             install_host_bindings(&ctx, Rc::clone(&store))
                 .catch(&ctx)
-                .map_err(|e| FlowError::script(format_caught_error("installing host bindings", e)))?;
-            ctx.eval::<(), _>(PRELUDE_JS)
+                .map_err(|e| FlowError::script(format_caught_error("installing host bindings", e, None)))?;
+            let mut prelude_opts = EvalOptions::default();
+            prelude_opts.filename = Some("prelude.js".to_owned());
+            ctx.eval_with_options::<(), _>(PRELUDE_JS, prelude_opts)
                 .catch(&ctx)
-                .map_err(|e| FlowError::script(format_caught_error("evaluating Flow prelude", e)))?;
+                .map_err(|e| FlowError::script(format_caught_error("evaluating Flow prelude", e, None)))?;
             Ok(())
         })?;
 
@@ -123,15 +126,17 @@ impl JsRuntime {
                 .globals()
                 .get("__flowFnCache")
                 .catch(&ctx)
-                .map_err(|e| self.classify_caught(&guard, node_label, e))?;
+                .map_err(|e| self.classify_caught(&guard, node_label, e, Some(compiled)))?;
 
             let entry_fn: Function<'_> = match cache.get::<_, JsValue<'_>>(&fn_key) {
                 Ok(v) if v.is_function() => v.into_function().unwrap(),
                 _ => {
+                    let mut script_opts = EvalOptions::default();
+                    script_opts.filename = Some("script.js".to_owned());
                     let f: Function<'_> = ctx
-                        .eval(compiled.entry_js.as_str())
+                        .eval_with_options(compiled.entry_js.as_str(), script_opts)
                         .catch(&ctx)
-                        .map_err(|e| self.classify_caught(&guard, node_label, e))?;
+                        .map_err(|e| self.classify_caught(&guard, node_label, e, Some(compiled)))?;
                     let _ = cache.set(&fn_key, f.clone());
                     f
                 }
@@ -139,24 +144,24 @@ impl JsRuntime {
 
             let js_inputs = Object::new(ctx.clone())
                 .catch(&ctx)
-                .map_err(|e| self.classify_caught(&guard, node_label, e))?;
+                .map_err(|e| self.classify_caught(&guard, node_label, e, Some(compiled)))?;
             for (k, v) in inputs {
                 let jv = flow_to_js(&ctx, v, &self.store)
                     .catch(&ctx)
-                    .map_err(|e| self.classify_caught(&guard, node_label, e))?;
+                    .map_err(|e| self.classify_caught(&guard, node_label, e, Some(compiled)))?;
                 js_inputs
                     .set(k.as_str(), jv)
                     .catch(&ctx)
-                    .map_err(|e| self.classify_caught(&guard, node_label, e))?;
+                    .map_err(|e| self.classify_caught(&guard, node_label, e, Some(compiled)))?;
             }
 
             let ret: JsValue<'_> = entry_fn
                 .call((js_inputs,))
                 .catch(&ctx)
-                .map_err(|e| self.classify_caught(&guard, node_label, e))?;
+                .map_err(|e| self.classify_caught(&guard, node_label, e, Some(compiled)))?;
 
             let resolved: JsValue<'_> = if let Some(promise) = ret.as_promise().cloned() {
-                drive_promise(&ctx, promise)
+                drive_promise(&ctx, promise, Some(compiled))
                     .map_err(|e| self.classify_msg(&guard, node_label, e))?
             } else {
                 ret
@@ -164,7 +169,7 @@ impl JsRuntime {
 
             let out_val = js_to_flow(&resolved, &self.store)
                 .catch(&ctx)
-                .map_err(|e| self.classify_caught(&guard, node_label, e))?;
+                .map_err(|e| self.classify_caught(&guard, node_label, e, Some(compiled)))?;
 
             match out_val {
                 FlowValue::Object(map) => Ok(map),
@@ -193,11 +198,17 @@ impl JsRuntime {
         result
     }
 
-    fn classify_caught(&self, guard: &RunGuard, node_label: &str, err: CaughtError<'_>) -> FlowError {
+    fn classify_caught(
+        &self,
+        guard: &RunGuard,
+        node_label: &str,
+        err: CaughtError<'_>,
+        compiled: Option<&CompiledNodeCode>,
+    ) -> FlowError {
         if let Some(tripped) = guard.take_tripped() {
             return tripped;
         }
-        let msg = format_caught_error(node_label, err);
+        let msg = format_caught_error(node_label, err, compiled);
         classify_message_error(msg)
     }
 
@@ -220,24 +231,71 @@ fn classify_message_error(msg: String) -> FlowError {
     }
 }
 
-fn drive_promise<'js>(ctx: &Ctx<'js>, promise: Promise<'js>) -> Result<JsValue<'js>, String> {
+fn drive_promise<'js>(
+    ctx: &Ctx<'js>,
+    promise: Promise<'js>,
+    compiled: Option<&CompiledNodeCode>,
+) -> Result<JsValue<'js>, String> {
     promise
         .finish::<JsValue<'js>>()
         .catch(ctx)
-        .map_err(|e| format_caught_error("async", e))
+        .map_err(|e| format_caught_error("runtime", e, compiled))
 }
 
-fn format_caught_error(context_label: &str, err: CaughtError<'_>) -> String {
+/// Extract `(line, col)` from a QuickJS stack frame mentioning `script.js:LINE:COL`.
+fn extract_script_frame_location(stack: &str) -> Option<(u32, u32)> {
+    for line in stack.lines() {
+        let Some(idx) = line.find("script.js:") else {
+            continue;
+        };
+        let rest = &line[idx + "script.js:".len()..];
+        let mut parts = rest.split(':');
+        let line_digits: String = parts
+            .next()?
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let ln = line_digits.parse::<u32>().ok()?;
+        let col = parts
+            .next()
+            .map(|c| {
+                c.chars()
+                    .take_while(|ch| ch.is_ascii_digit())
+                    .collect::<String>()
+            })
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1);
+        if ln > 0 {
+            return Some((ln, col.max(1)));
+        }
+    }
+    None
+}
+
+fn format_caught_error(
+    context_label: &str,
+    err: CaughtError<'_>,
+    compiled: Option<&CompiledNodeCode>,
+) -> String {
     match err {
         CaughtError::Error(e) => format!("{context_label}: {e}"),
         CaughtError::Exception(ex) => {
-            let msg = ex
-                .message()
-                .unwrap_or_else(|| format!("{ex:?}"));
-            if let Some(stack) = ex.stack()
-                && let Some(first_frame) = stack.lines().next().filter(|l| !l.trim().is_empty()) {
+            let msg = ex.message().unwrap_or_else(|| format!("{ex:?}"));
+            if let Some(stack) = ex.stack() {
+                if let Some((gen_line, gen_col)) = extract_script_frame_location(&stack) {
+                    if let Some((user_line, user_col)) =
+                        compiled.and_then(|c| c.map_generated_location(gen_line, gen_col))
+                    {
+                        return format!(
+                            "{context_label}: {msg} (line {user_line}, col {user_col})"
+                        );
+                    }
+                    return format!("{context_label}: {msg} (line {gen_line}, col {gen_col})");
+                }
+                if let Some(first_frame) = stack.lines().next().filter(|l| !l.trim().is_empty()) {
                     return format!("{context_label}: {msg} ({})", first_frame.trim());
                 }
+            }
             format!("{context_label}: {msg}")
         }
         CaughtError::Value(v) => {

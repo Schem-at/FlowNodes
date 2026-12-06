@@ -39,7 +39,8 @@ use crate::item_icons::{
 use crate::theme::{
     FONT_MONO, FONT_SANS, accent, accent_ink, accent_invert_bg, accent_invert_text, accent_soft,
     bg_app, bg_inset, bg_overlay, bg_panel, bg_surface, bg_surface_hover, border_active,
-    border_control, border_strong, border_subtle, semantic_run_bg, semantic_run_hover,
+    border_control, border_strong, border_subtle, semantic_err, semantic_err_bg,
+    semantic_err_border, semantic_err_text, semantic_run_bg, semantic_run_hover,
     semantic_run_text, text_muted, text_primary, text_secondary,
 };
 
@@ -1917,22 +1918,34 @@ pub struct InlineValuePickerState {
     pub custom_color_text: String,
 }
 
+/// Parse or runtime error anchored to a 0-based editor line, rendered in place of
+/// normal inline value pills so broken lines are unmistakably marked in the editor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineLineError {
+    pub col_1: usize,
+    pub message: String,
+}
+
 pub type OnInlineValueClick = Rc<dyn Fn(InlineValueOccurrence, Point<Pixels>, &mut Window, &mut App)>;
 pub type OnInlineValueHover = Rc<dyn Fn(Option<Range<usize>>, &mut Window, &mut App)>;
 pub type OnInlineInputAction = Rc<dyn Fn(InlineInputAction, &mut Window, &mut App)>;
+pub type OnJumpToLocation = Rc<dyn Fn(usize, usize, &mut Window, &mut App)>;
 
 /// Render the non-overlapping inline block picture, colour swatch, block-array palette,
-/// and live interactive input control overlay over `Editor`.
+/// live interactive input control, and error-line overlay over `Editor`.
+#[allow(clippy::too_many_arguments)]
 pub fn render_inline_value_overlay(
     editor_state: WeakEntity<EditorState>,
     occurrences: Arc<Vec<InlineValueOccurrence>>,
     live_inputs: Arc<HashMap<String, InlineInputControlInfo>>,
+    line_errors: Arc<HashMap<usize, InlineLineError>>,
     hovered_range: Option<Range<usize>>,
     on_click: OnInlineValueClick,
     on_hover: OnInlineValueHover,
     on_input_action: OnInlineInputAction,
+    on_jump_error: OnJumpToLocation,
 ) -> Option<AnyElement> {
-    if occurrences.is_empty() {
+    if occurrences.is_empty() && line_errors.is_empty() {
         return None;
     }
     Some(
@@ -1940,10 +1953,12 @@ pub fn render_inline_value_overlay(
             editor_state,
             occurrences,
             live_inputs,
+            line_errors,
             hovered_range,
             on_click,
             on_hover,
             on_input_action,
+            on_jump_error,
         })
         .with_priority(1)
         .into_any_element(),
@@ -1957,6 +1972,7 @@ struct PlacedPillStrip {
 
 struct InlineValueOverlayPrepaint {
     clip_bounds: Option<Bounds<Pixels>>,
+    error_highlights: Vec<(Bounds<Pixels>, Bounds<Pixels>)>,
     underlines: Vec<(Bounds<Pixels>, Hsla)>,
     hover_frame: Option<Bounds<Pixels>>,
     strips: Vec<PlacedPillStrip>,
@@ -1966,10 +1982,12 @@ struct InlineValueOverlayElement {
     editor_state: WeakEntity<EditorState>,
     occurrences: Arc<Vec<InlineValueOccurrence>>,
     live_inputs: Arc<HashMap<String, InlineInputControlInfo>>,
+    line_errors: Arc<HashMap<usize, InlineLineError>>,
     hovered_range: Option<Range<usize>>,
     on_click: OnInlineValueClick,
     on_hover: OnInlineValueHover,
     on_input_action: OnInlineInputAction,
+    on_jump_error: OnJumpToLocation,
 }
 
 impl Element for InlineValueOverlayElement {
@@ -2009,6 +2027,7 @@ impl Element for InlineValueOverlayElement {
         let Some(editor_entity) = self.editor_state.upgrade() else {
             return InlineValueOverlayPrepaint {
                 clip_bounds: None,
+                error_highlights: Vec::new(),
                 underlines: Vec::new(),
                 hover_frame: None,
                 strips: Vec::new(),
@@ -2026,6 +2045,7 @@ impl Element for InlineValueOverlayElement {
         let Some(vis_rows) = vis_rows else {
             return InlineValueOverlayPrepaint {
                 clip_bounds: None,
+                error_highlights: Vec::new(),
                 underlines: Vec::new(),
                 hover_frame: None,
                 strips: Vec::new(),
@@ -2038,15 +2058,24 @@ impl Element for InlineValueOverlayElement {
 
         // O(log N) jump to the first visible line so 500-line scripts only inspect visible rows.
         let first_idx = self.occurrences.partition_point(|o| o.line < vis_start);
-        if first_idx >= self.occurrences.len() || self.occurrences[first_idx].line >= vis_end {
+        let has_visible_occ =
+            first_idx < self.occurrences.len() && self.occurrences[first_idx].line < vis_end;
+        let has_visible_err = self
+            .line_errors
+            .keys()
+            .any(|&ln| ln >= vis_start && ln < vis_end);
+        if !has_visible_occ && !has_visible_err {
             return InlineValueOverlayPrepaint {
                 clip_bounds: Some(clip_bounds),
+                error_highlights: Vec::new(),
                 underlines: Vec::new(),
                 hover_frame: None,
                 strips: Vec::new(),
             };
         }
 
+        let mut error_highlights: Vec<(Bounds<Pixels>, Bounds<Pixels>)> = Vec::new();
+        let mut pending_err_pills: Vec<(usize, InlineLineError, Point<Pixels>)> = Vec::new();
         let mut underlines = Vec::new();
         let mut hover_frame = None;
         let mut pending_strips: Vec<(usize, usize, usize, bool, bool, Point<Pixels>)> = Vec::new();
@@ -2059,12 +2088,56 @@ impl Element for InlineValueOverlayElement {
                 hover_frame = Some(hb);
             }
 
+            // Paint red line highlight + left bar + inline error chip on any visible error line.
+            for (&err_line, err_info) in self.line_errors.iter() {
+                if err_line < vis_start || err_line >= vis_end {
+                    continue;
+                }
+                let line_end_byte = rope.line_end_offset(err_line);
+                let tail_bounds = editor_read
+                    .range_to_bounds(&(line_end_byte..line_end_byte))
+                    .or_else(|| {
+                        let start_b = rope.line_start_offset(err_line);
+                        editor_read.range_to_bounds(&(start_b..start_b))
+                    });
+                let Some(tb) = tail_bounds else {
+                    continue;
+                };
+                let anchor_y = tb.origin.y;
+                if anchor_y + line_height < clip_bounds.top() || anchor_y > clip_bounds.bottom() {
+                    continue;
+                }
+                let row_bg = Bounds {
+                    origin: point(clip_bounds.left(), anchor_y),
+                    size: size(clip_bounds.size.width, line_height),
+                };
+                let left_bar = Bounds {
+                    origin: point(clip_bounds.left(), anchor_y),
+                    size: size(px(3.0), line_height),
+                };
+                error_highlights.push((row_bg, left_bar));
+
+                let short_len = err_info.message.len().min(42) + 12;
+                let est_w = (26.0 + short_len as f32 * 6.0).min(300.0);
+                let desired_x = tb.right() + px(LINE_TAIL_GAP);
+                let max_x = (clip_bounds.right() - px(est_w + VIEWPORT_RIGHT_PAD))
+                    .max(clip_bounds.left() + px(8.0));
+                let pill_x = desired_x.min(max_x);
+                let pill_y = anchor_y + ((line_height - px(PILL_HEIGHT)) * 0.5).max(px(0.0));
+                pending_err_pills.push((err_line, err_info.clone(), point(pill_x, pill_y)));
+            }
+
             let mut idx = first_idx;
             while idx < self.occurrences.len() && self.occurrences[idx].line < vis_end {
                 let line = self.occurrences[idx].line;
                 let group_start = idx;
                 while idx < self.occurrences.len() && self.occurrences[idx].line == line {
                     idx += 1;
+                }
+                // Suppress normal value pills (e.g. `Barrel · sig 13`) on lines with a parse/runtime
+                // error so a broken line is never decorated as if it parsed cleanly.
+                if self.line_errors.contains_key(&line) {
+                    continue;
                 }
                 let group = &self.occurrences[group_start..idx];
 
@@ -2172,11 +2245,63 @@ impl Element for InlineValueOverlayElement {
             }
         }
 
-        let mut strips = Vec::with_capacity(pending_strips.len());
+        let mut strips = Vec::with_capacity(pending_strips.len() + pending_err_pills.len());
         let avail_space = Size {
             width: AvailableSpace::MinContent,
             height: AvailableSpace::Definite(px(PILL_HEIGHT)),
         };
+        for (err_line, err_info, err_origin) in pending_err_pills {
+            let short_msg = if err_info.message.len() > 44 {
+                format!("{}…", &err_info.message[..43])
+            } else {
+                err_info.message.clone()
+            };
+            let ln_1 = err_line + 1;
+            let col_1 = err_info.col_1.max(1);
+            let on_jump = self.on_jump_error.clone();
+            let mut err_el = div()
+                .id(SharedString::from(format!("inl-err-{err_line}")))
+                .h(px(PILL_HEIGHT))
+                .max_w(px(300.0))
+                .px(px(6.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .bg(rgba(semantic_err_bg()))
+                .border_1()
+                .border_color(rgba(semantic_err_border()))
+                .hover(|s| s.border_color(rgba(semantic_err())))
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_jump(ln_1, col_1, window, cx);
+                })
+                .child(
+                    div()
+                        .w(px(5.0))
+                        .h(px(5.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(rgba(semantic_err())),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_family(FONT_MONO)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgba(semantic_err_text()))
+                        .truncate()
+                        .child(format!("Col {col_1}: {short_msg}")),
+                )
+                .into_any_element();
+            err_el.layout_as_root(avail_space, window, cx);
+            err_el.prepaint_at(err_origin, window, cx);
+            strips.push(PlacedPillStrip {
+                origin: err_origin,
+                element: err_el,
+            });
+        }
         for (line, group_start, group_end, can_show_label, docked, strip_origin) in pending_strips {
             let group = &self.occurrences[group_start..group_end];
             let shown_count = group.len().min(MAX_PILLS_PER_LINE);
@@ -2203,6 +2328,7 @@ impl Element for InlineValueOverlayElement {
 
         InlineValueOverlayPrepaint {
             clip_bounds: Some(clip_bounds),
+            error_highlights,
             underlines,
             hover_frame,
             strips,
@@ -2223,6 +2349,16 @@ impl Element for InlineValueOverlayElement {
             return;
         };
         window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
+            // 0. Error line highlight tint + 3px left error bar for broken lines
+            if !prepaint.error_highlights.is_empty() {
+                let mut row_tint: Hsla = rgba(semantic_err()).into();
+                row_tint.a = 0.12;
+                let bar_col: Hsla = rgba(semantic_err()).into();
+                for (row_bg, left_bar) in &prepaint.error_highlights {
+                    window.paint_quad(fill(*row_bg, row_tint));
+                    window.paint_quad(fill(*left_bar, bar_col));
+                }
+            }
             // 1. Subtle 2px underline beneath colour literals
             for (u_bounds, col) in &prepaint.underlines {
                 window.paint_quad(fill(*u_bounds, *col));

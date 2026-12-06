@@ -153,6 +153,10 @@ impl ViewerPanelView {
         }
     }
 
+    pub fn has_data(&self) -> bool {
+        self.data.is_some()
+    }
+
     pub fn has_schematic(&self) -> bool {
         matches!(self.data, Some(ViewerData::Schematic(_)))
     }
