@@ -2069,6 +2069,11 @@ pub fn compute_completions_with_mode(
     let before = &src[..safe_offset];
     let bytes = before.as_bytes();
 
+    // Never pop suggestions inside `// ...` or `/* ... */` comments
+    if is_inside_comment(before) {
+        return Vec::new();
+    }
+
     // Case A: Inside a string literal on the current line (e.g. `input.field('fi` or `'stone_`)
     let line_start = before.rfind('\n').map_or(0, |idx| idx + 1);
     let line_before = &before[line_start..];
@@ -2330,6 +2335,15 @@ pub fn compute_completions_with_mode(
     if prefix.is_empty() && !explicit {
         return Vec::new();
     }
+    // Never auto-pop symbol/snippet suggestions while typing a numeric literal (e.g. `1`, `42`).
+    if !explicit
+        && prefix
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_digit())
+    {
+        return Vec::new();
+    }
 
     let mut items = Vec::new();
 
@@ -2449,6 +2463,62 @@ pub fn compute_completions_with_mode(
             .cmp(b.sort_text.as_deref().unwrap_or(&b.label))
     });
     items
+}
+
+fn is_inside_comment(before: &str) -> bool {
+    let bytes = before.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    while i < len {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < len {
+            if bytes[i + 1] == b'/' {
+                in_line_comment = true;
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+        }
+        i += 1;
+    }
+    in_line_comment || in_block_comment
 }
 
 fn find_open_string_quote(line: &str) -> Option<(usize, u8)> {
@@ -4564,6 +4634,25 @@ return { schematic: field!.voxelize(mat) };"#;
         let blank_rope = Rope::from("");
         let top = compute_completions_with_mode("", &blank_rope, 0, &ctx, true);
         assert!(top.iter().any(|i| i.label == "Field"));
+
+        // Never auto-pop completions inside `//` comments, `/* */` comments, or while typing numbers
+        let comment_src = "// pad line 1";
+        assert!(
+            compute_completions(comment_src, &Rope::from(comment_src), comment_src.len(), &ctx)
+                .is_empty()
+        );
+        let block_comment_src = "/* sphere ";
+        assert!(
+            compute_completions(
+                block_comment_src,
+                &Rope::from(block_comment_src),
+                block_comment_src.len(),
+                &ctx
+            )
+            .is_empty()
+        );
+        let num_src = "const x = 1";
+        assert!(compute_completions(num_src, &Rope::from(num_src), num_src.len(), &ctx).is_empty());
     }
 
     #[test]
