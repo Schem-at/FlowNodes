@@ -7335,6 +7335,7 @@ impl FlowStudioView {
                 div()
                     .id("inspect-btn-open-code")
                     .h(px(34.0))
+                    .flex_shrink_0()
                     .px(px(12.0))
                     .rounded(px(6.0))
                     .cursor_pointer()
