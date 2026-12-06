@@ -59,6 +59,11 @@ use crate::node_focus::{
     NodeInputSlot, RunScope, apply_port_overrides_to_flow, build_node_focused_flow,
     format_upstream_port_summary, inspect_node_inputs, is_multi_node_flow,
 };
+use crate::container_composer::{
+    ContainerComposerAction, ContainerComposerState, ContainerKind, apply_container_mutation,
+    render_container_composer,
+};
+use crate::item_icons::{ItemCategory, render_item_thumbnail, search_items};
 use crate::palette_composer::{
     BlockCategory, PaletteComposerAction, PaletteComposerState, browse_blocks,
     dedup_preserving_order, generate_oklab_block_gradient, preset_block_list,
@@ -125,6 +130,8 @@ pub struct FlowStudioView {
     inline_picker_input: Entity<InputState>,
     palette_composer: Option<PaletteComposerState>,
     palette_composer_input: Entity<InputState>,
+    container_composer: Option<ContainerComposerState>,
+    container_composer_input: Entity<InputState>,
     reference_modal: Option<ReferenceModalState>,
     reference_search_input: Entity<InputState>,
     doc_image_cache: HashMap<String, DocImageEntry>,
@@ -353,6 +360,10 @@ impl FlowStudioView {
             InputState::new(window, cx)
                 .placeholder("Search blocks to add (Enter adds first match)...")
         });
+        let container_composer_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search items (diamond, redstone, disc, planks)...")
+        });
         let reference_search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Search API, guides, or intent (e.g. hollow, gradient, erode)...")
@@ -485,6 +496,7 @@ impl FlowStudioView {
                 }
                 this.inline_picker = None;
                 this.palette_composer = None;
+                this.container_composer = None;
                 this.hovered_inline_range = None;
                 let line_count = updated.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
                 if line_count <= 120 {
@@ -506,11 +518,14 @@ impl FlowStudioView {
                     let q = input.read(cx).value().to_string();
                     if let Some(picker) = this.inline_picker.as_mut() {
                         match &picker.occurrence.kind {
-                            InlineValueKind::Block { .. } | InlineValueKind::InputBinding { .. } => {
+                            InlineValueKind::Block { .. }
+                            | InlineValueKind::Item { .. }
+                            | InlineValueKind::InputBinding { .. } => {
                                 picker.search_query = q;
                             }
                             InlineValueKind::Color { .. } => picker.custom_color_text = q,
-                            InlineValueKind::BlockArray { .. } => {}
+                            InlineValueKind::BlockArray { .. }
+                            | InlineValueKind::ContainerCall { .. } => {}
                         }
                         cx.notify();
                     }
@@ -543,6 +558,35 @@ impl FlowStudioView {
                         let bid = first.id.to_owned();
                         this.handle_palette_composer_action(
                             PaletteComposerAction::AppendBlock(bid),
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &container_composer_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let q = input.read(cx).value().to_string();
+                    if let Some(comp) = this.container_composer.as_mut() {
+                        comp.search_query = q;
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    let (cat, q) = match this.container_composer.as_ref() {
+                        Some(c) => (c.category, c.search_query.clone()),
+                        None => return,
+                    };
+                    if let Some(first) = search_items(cat, &q, 1).into_iter().next() {
+                        this.handle_container_composer_action(
+                            ContainerComposerAction::AddItem(first.id),
                             window,
                             cx,
                         );
@@ -948,6 +992,8 @@ impl FlowStudioView {
             inline_picker_input,
             palette_composer: None,
             palette_composer_input,
+            container_composer: None,
+            container_composer_input,
             reference_modal: None,
             reference_search_input,
             doc_image_cache: HashMap::new(),
@@ -1129,6 +1175,7 @@ impl FlowStudioView {
             &self.goto_line_input,
             &self.inline_picker_input,
             &self.palette_composer_input,
+            &self.container_composer_input,
             &self.reference_search_input,
         ];
         self.code_input.focus_handle(cx).contains_focused(window, cx)
@@ -1976,6 +2023,18 @@ impl FlowStudioView {
             }
         }
 
+        if self.container_composer.is_some()
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.platform
+            && !keystroke.modifiers.alt
+            && keystroke.key.as_str() == "escape"
+        {
+            self.container_composer = None;
+            self.hovered_inline_range = None;
+            self.code_input.update(cx, |ed, cx| ed.focus(window, cx));
+            cx.notify();
+            return true;
+        }
         if self.palette_composer.is_some()
             && !keystroke.modifiers.control
             && !keystroke.modifiers.platform
@@ -2299,16 +2358,71 @@ impl FlowStudioView {
             cx.notify();
             return;
         }
+        if let InlineValueKind::ContainerCall {
+            receiver,
+            method,
+            container_block,
+            coords,
+            facing,
+            custom_name,
+            color,
+            items,
+            line_indent,
+            editable_in_composer,
+            ..
+        } = occ.kind
+        {
+            self.inline_picker = None;
+            self.palette_composer = None;
+            if editable_in_composer {
+                let kind = ContainerKind::from_method_or_block(&method, &container_block);
+                let container_right = Some(self.code_input.read(cx).input_bounds().right());
+                self.container_composer = Some(ContainerComposerState {
+                    replace_range: Some(occ.range),
+                    anchor,
+                    container_right,
+                    receiver,
+                    kind,
+                    coords,
+                    facing: facing.unwrap_or_else(|| kind.default_facing().to_owned()),
+                    custom_name,
+                    color,
+                    items,
+                    category: ItemCategory::All,
+                    search_query: String::new(),
+                    line_indent,
+                });
+                self.container_composer_input.update(cx, |inp, cx| {
+                    inp.set_value(String::new(), window, cx);
+                    inp.focus(window, cx);
+                });
+                cx.notify();
+            } else {
+                let target_offset = occ.range.start;
+                self.code_input.update(cx, |ed, cx| {
+                    let clamped = target_offset.min(ed.value().len());
+                    ed.set_selected_range(clamped..clamped, cx);
+                    ed.focus(window, cx);
+                });
+            }
+            return;
+        }
         self.palette_composer = None;
+        self.container_composer = None;
         let live_inputs = self.build_live_inline_inputs_map(cx);
         let (initial_input, placeholder) = match &occ.kind {
             InlineValueKind::Block { .. } => {
                 (String::new(), "Search blocks (Enter to swap)...")
             }
+            InlineValueKind::Item { .. } => {
+                (String::new(), "Search items (Enter to swap)...")
+            }
             InlineValueKind::Color { rgba, format, .. } => {
                 (format_color_as(*rgba, *format), "#rrggbb or rgb(r, g, b)...")
             }
-            InlineValueKind::BlockArray { .. } => (String::new(), "Search blocks..."),
+            InlineValueKind::BlockArray { .. } | InlineValueKind::ContainerCall { .. } => {
+                (String::new(), "Search blocks...")
+            }
             InlineValueKind::InputBinding { name, .. } => match live_inputs.get(name) {
                 Some(info) => match &info.widget {
                     InlineInputWidget::Number { value, integer, .. } => {
@@ -2559,10 +2673,110 @@ impl FlowStudioView {
         }
     }
 
+    fn open_container_composer_at_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.completion_popup.close();
+        self.inline_picker = None;
+        self.palette_composer = None;
+        let (src, cursor, anchor) = {
+            let ed = self.code_input.read(cx);
+            let cur = ed.cursor();
+            let cb = ed
+                .range_to_bounds(&(cur..cur))
+                .unwrap_or_else(|| ed.input_bounds());
+            let anchor = gpui::point(cb.origin.x, cb.bottom() + px(4.0));
+            (ed.value().to_string(), cur, anchor)
+        };
+        self.inline_values.update(&src);
+        if let Some(occ) = self
+            .inline_values
+            .occurrences
+            .iter()
+            .find(|o| {
+                matches!(
+                    o.kind,
+                    InlineValueKind::ContainerCall {
+                        editable_in_composer: true,
+                        ..
+                    }
+                ) && o.range.start <= cursor
+                    && cursor <= o.range.end
+            })
+            .cloned()
+        {
+            self.open_inline_value_picker(occ, anchor, window, cx);
+            return;
+        }
+        let (line_start, _) = crate::code_editor::line_bounds_at(&src, cursor);
+        let line_indent: String = src[line_start..cursor.min(src.len())]
+            .chars()
+            .take_while(|&c| c == ' ' || c == '\t')
+            .collect();
+        let container_right = Some(self.code_input.read(cx).input_bounds().right());
+        self.container_composer = Some(ContainerComposerState {
+            replace_range: None,
+            anchor,
+            container_right,
+            receiver: "b".to_owned(),
+            kind: ContainerKind::Chest,
+            coords: "0, 1, 0".to_owned(),
+            facing: "south".to_owned(),
+            custom_name: None,
+            color: None,
+            items: vec![
+                ("minecraft:diamond".to_owned(), 16),
+                ("minecraft:oak_planks".to_owned(), 64),
+            ],
+            category: ItemCategory::All,
+            search_query: String::new(),
+            line_indent,
+        });
+        self.container_composer_input.update(cx, |inp, cx| {
+            inp.set_value(String::new(), window, cx);
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn handle_container_composer_action(
+        &mut self,
+        action: ContainerComposerAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ContainerComposerAction::Dismiss => {
+                self.container_composer = None;
+                self.hovered_inline_range = None;
+                self.code_input.update(cx, |ed, cx| ed.focus(window, cx));
+                cx.notify();
+            }
+            ContainerComposerAction::Apply => {
+                let Some(comp) = self.container_composer.take() else {
+                    return;
+                };
+                self.hovered_inline_range = None;
+                let js = comp.format_js();
+                let range = comp.replace_range.unwrap_or_else(|| {
+                    let cur = self.code_input.read(cx).cursor();
+                    cur..cur
+                });
+                self.replace_code_inner_range(range, js, window, cx);
+            }
+            other => {
+                if let Some(comp) = self.container_composer.as_mut()
+                    && apply_container_mutation(comp, &other)
+                {
+                    cx.notify();
+                }
+            }
+        }
+    }
+
     fn open_reference_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.completion_popup.close();
         self.inline_picker = None;
         self.palette_composer = None;
+        self.container_composer = None;
         self.add_menu = None;
         self.examples_menu_open = false;
 
@@ -2743,6 +2957,11 @@ impl FlowStudioView {
                     self.apply_inline_block_pick(bid, window, cx);
                 }
             }
+            Some(InlineValueKind::Item { .. }) => {
+                if let Some(first) = search_items(ItemCategory::All, &q, 1).into_iter().next() {
+                    self.apply_inline_block_pick(first.id, window, cx);
+                }
+            }
             Some(InlineValueKind::Color { .. }) => {
                 if let Some((col, _)) = parse_color_literal(&q) {
                     self.apply_inline_color_pick(col, window, cx);
@@ -2817,7 +3036,8 @@ impl FlowStudioView {
                     }
                 }
             }
-            Some(InlineValueKind::BlockArray { .. }) | None => {}
+            Some(InlineValueKind::BlockArray { .. } | InlineValueKind::ContainerCall { .. })
+            | None => {}
         }
     }
 
@@ -3074,7 +3294,11 @@ impl FlowStudioView {
             return;
         };
         self.hovered_inline_range = None;
-        if let Some(replacement) = picker.occurrence.format_block_replacement(&canonical_id) {
+        if let Some(replacement) = picker
+            .occurrence
+            .format_block_replacement(&canonical_id)
+            .or_else(|| picker.occurrence.format_item_replacement(&canonical_id))
+        {
             self.replace_code_inner_range(picker.occurrence.inner_range, replacement, window, cx);
         }
     }
@@ -7843,6 +8067,50 @@ impl FlowStudioView {
                     )
                     .child(
                         div()
+                            .id("code-btn-container")
+                            .h(px(24.0))
+                            .px(px(7.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .bg(rgba(if self.container_composer.is_some() {
+                                accent_soft()
+                            } else {
+                                bg_panel()
+                            }))
+                            .border_1()
+                            .border_color(rgba(if self.container_composer.is_some() {
+                                border_active()
+                            } else {
+                                border_subtle()
+                            }))
+                            .hover(|s| {
+                                s.bg(rgba(bg_surface_hover()))
+                                    .border_color(rgba(border_strong()))
+                            })
+                            .active(|s| s.opacity(0.8))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.0))
+                            .text_color(rgba(if self.container_composer.is_some() {
+                                accent_ink()
+                            } else {
+                                text_secondary()
+                            }))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.container_composer.is_some() {
+                                    this.container_composer = None;
+                                    this.code_input.update(cx, |ed, cx| ed.focus(window, cx));
+                                    cx.notify();
+                                } else {
+                                    this.open_container_composer_at_cursor(window, cx);
+                                }
+                            }))
+                            .child(render_item_thumbnail("minecraft:chest", 12.0))
+                            .child("Chest"),
+                    )
+                    .child(
+                        div()
                             .id("code-btn-format")
                             .h(px(24.0))
                             .px(px(7.0))
@@ -8622,6 +8890,21 @@ impl FlowStudioView {
             )
         });
 
+        let studio_for_container = cx.entity().downgrade();
+        let container_composer_overlay = self.container_composer.as_ref().map(|comp| {
+            render_container_composer(
+                comp,
+                &self.container_composer_input,
+                Rc::new(move |action, window, cx| {
+                    if let Some(studio) = studio_for_container.upgrade() {
+                        studio.update(cx, |this, cx| {
+                            this.handle_container_composer_action(action, window, cx);
+                        });
+                    }
+                }),
+            )
+        });
+
         let editor_surface = div()
             .flex_1()
             .min_h(px(120.0))
@@ -8700,7 +8983,8 @@ impl FlowStudioView {
             .children(inline_overlay)
             .children(completion_overlay)
             .children(inline_picker_overlay)
-            .children(palette_composer_overlay);
+            .children(palette_composer_overlay)
+            .children(container_composer_overlay);
 
         // Rich IDE footer
         let footer = div()

@@ -1158,7 +1158,7 @@ fn enclosing_options_spec(before: &str) -> Option<&'static [flow_api_spec::Optio
         }
     }
     let brace_idx = open_brace?;
-    let lookback_start = brace_idx.saturating_sub(200);
+    let lookback_start = brace_idx.saturating_sub(500);
     let prefix_ctx = &before[lookback_start..brace_idx];
     let trimmed_pre = prefix_ctx.trim_end();
     if trimmed_pre.ends_with("return")
@@ -1170,6 +1170,32 @@ fn enclosing_options_spec(before: &str) -> Option<&'static [flow_api_spec::Optio
     }
     let spec_id = if prefix_ctx.contains("oklabGradient(") {
         "Material.oklabGradient"
+    } else if prefix_ctx.contains(".setContainer(") {
+        "Build#.setContainer"
+    } else if prefix_ctx.contains(".setChest(") {
+        "Build#.setChest"
+    } else if prefix_ctx.contains(".setBarrel(") {
+        "Build#.setBarrel"
+    } else if prefix_ctx.contains(".setHopper(") {
+        "Build#.setHopper"
+    } else if prefix_ctx.contains(".setShulker(") {
+        "Build#.setShulker"
+    } else if prefix_ctx.contains(".setDispenser(") {
+        "Build#.setDispenser"
+    } else if prefix_ctx.contains(".setDropper(") {
+        "Build#.setDropper"
+    } else if prefix_ctx.contains(".setFurnace(") {
+        "Build#.setFurnace"
+    } else if prefix_ctx.contains(".setBrewingStand(") {
+        "Build#.setBrewingStand"
+    } else if prefix_ctx.contains(".setContainerSignal(") {
+        "Build#.setContainerSignal"
+    } else if prefix_ctx.contains(".setLectern(") {
+        "Build#.setLectern"
+    } else if prefix_ctx.contains(".setSign(") {
+        "Build#.setSign"
+    } else if prefix_ctx.contains(".setItemFrame(") {
+        "Build#.setItemFrame"
     } else if prefix_ctx.contains(".voxelize(") {
         "Field#.voxelize"
     } else if prefix_ctx.contains("Grid.fromField(") {
@@ -1443,6 +1469,204 @@ pub fn compute_completions_with_mode(
                     )
                 })
                 .collect();
+        }
+
+        if before_quote.ends_with("facing:") {
+            let dirs = [
+                ("north", "Facing north (-Z)"),
+                ("south", "Facing south (+Z)"),
+                ("east", "Facing east (+X)"),
+                ("west", "Facing west (-X)"),
+                ("up", "Facing up (+Y)"),
+                ("down", "Facing down (-Y)"),
+            ];
+            return dirs
+                .iter()
+                .enumerate()
+                .filter(|(_, (d, _))| typed.is_empty() || d.starts_with(&typed.to_ascii_lowercase()))
+                .map(|(idx, (d, desc))| {
+                    make_completion_item(
+                        rope,
+                        str_start..safe_offset,
+                        (*d).to_owned(),
+                        (*d).to_owned(),
+                        CompletionItemKind::ENUM_MEMBER,
+                        Some((*desc).to_owned()),
+                        None,
+                        &format!("0{idx}"),
+                    )
+                })
+                .collect();
+        }
+        if before_quote.ends_with("color:") {
+            let colors = [
+                "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
+                "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
+            ];
+            return colors
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| typed.is_empty() || c.contains(&typed.to_ascii_lowercase()))
+                .map(|(idx, c)| {
+                    make_completion_item(
+                        rope,
+                        str_start..safe_offset,
+                        (*c).to_owned(),
+                        (*c).to_owned(),
+                        CompletionItemKind::ENUM_MEMBER,
+                        Some("Minecraft dye color".to_owned()),
+                        None,
+                        &format!("0{idx:02}"),
+                    )
+                })
+                .collect();
+        }
+        if before_quote.ends_with("wood:") {
+            let woods = [
+                "oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry",
+                "bamboo", "crimson", "warped", "pale_oak",
+            ];
+            return woods
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| typed.is_empty() || w.contains(&typed.to_ascii_lowercase()))
+                .map(|(idx, w)| {
+                    make_completion_item(
+                        rope,
+                        str_start..safe_offset,
+                        (*w).to_owned(),
+                        (*w).to_owned(),
+                        CompletionItemKind::ENUM_MEMBER,
+                        Some("Sign wood species".to_owned()),
+                        None,
+                        &format!("0{idx:02}"),
+                    )
+                })
+                .collect();
+        }
+        if before_quote.ends_with("kind:") {
+            let kinds = [
+                ("furnace", "Standard furnace"),
+                ("blast_furnace", "Blast furnace (ores)"),
+                ("smoker", "Smoker (food)"),
+            ];
+            return kinds
+                .iter()
+                .enumerate()
+                .filter(|(_, (k, _))| typed.is_empty() || k.contains(&typed.to_ascii_lowercase()))
+                .map(|(idx, (k, desc))| {
+                    make_completion_item(
+                        rope,
+                        str_start..safe_offset,
+                        (*k).to_owned(),
+                        (*k).to_owned(),
+                        CompletionItemKind::ENUM_MEMBER,
+                        Some((*desc).to_owned()),
+                        None,
+                        &format!("0{idx}"),
+                    )
+                })
+                .collect();
+        }
+
+        // A1c: Music disc completions inside `.setJukebox(...)`
+        let stmt_lookback_start = str_start.saturating_sub(420);
+        let stmt_ctx_raw = &src[stmt_lookback_start..str_start];
+        let stmt_ctx = stmt_ctx_raw
+            .rsplit(';')
+            .next()
+            .unwrap_or(stmt_ctx_raw);
+        if stmt_ctx.contains(".setJukebox(") {
+            let clean_q = typed
+                .strip_prefix("minecraft:")
+                .unwrap_or(typed)
+                .strip_prefix("music_disc_")
+                .unwrap_or(typed)
+                .to_ascii_lowercase();
+            let has_ns = typed.starts_with("minecraft:");
+            let items: Vec<CompletionItem> = crate::item_icons::MUSIC_DISCS
+                .iter()
+                .enumerate()
+                .filter(|(_, (short, full))| {
+                    clean_q.is_empty() || short.contains(&clean_q) || full.contains(&clean_q)
+                })
+                .map(|(idx, (short, full))| {
+                    let label = if has_ns { (*full).to_owned() } else { (*short).to_owned() };
+                    let insert = label.clone();
+                    let mut item = make_completion_item(
+                        rope,
+                        str_start..safe_offset,
+                        label,
+                        insert,
+                        CompletionItemKind::VALUE,
+                        Some(format!("Music disc ({short})")),
+                        Some(format!("Minecraft music disc **`{full}`**")),
+                        &format!("0{idx:02}"),
+                    );
+                    item.data = Some(serde_json::json!({ "itemId": full }));
+                    item
+                })
+                .collect();
+            if !items.is_empty() {
+                return items;
+            }
+        }
+
+        // A1d: Minecraft item IDs with item pictures inside container / item-frame contexts
+        let looks_like_item_ctx = stmt_ctx.contains(".setChest(")
+            || stmt_ctx.contains(".setBarrel(")
+            || stmt_ctx.contains(".setHopper(")
+            || stmt_ctx.contains(".setShulker(")
+            || stmt_ctx.contains(".setDispenser(")
+            || stmt_ctx.contains(".setDropper(")
+            || stmt_ctx.contains(".setFurnace(")
+            || stmt_ctx.contains(".setBrewingStand(")
+            || stmt_ctx.contains(".setItemFrame(")
+            || (stmt_ctx.contains(".setContainer(") && stmt_ctx.contains('['))
+            || before_quote.ends_with("signalItem:")
+            || before_quote.ends_with("ingredient:")
+            || before_quote.ends_with("fuel:")
+            || before_quote.ends_with("bottles:")
+            || (before_quote.ends_with("id:") && stmt_ctx.contains("set"));
+
+        if looks_like_item_ctx && (explicit || typed.len() >= 1 || typed.starts_with("minecraft:")) {
+            let has_ns = typed.starts_with("minecraft:");
+            let clean_q = typed.strip_prefix("minecraft:").unwrap_or(typed);
+            let matches = crate::item_icons::search_items(
+                crate::item_icons::ItemCategory::All,
+                clean_q,
+                32,
+            );
+            if !matches.is_empty() {
+                return matches
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, entry)| {
+                        let short = entry
+                            .id
+                            .strip_prefix("minecraft:")
+                            .unwrap_or(&entry.id)
+                            .to_owned();
+                        let label = if has_ns { entry.id.clone() } else { short.clone() };
+                        let insert = if has_ns { entry.id.clone() } else { short };
+                        let mut item = make_completion_item(
+                            rope,
+                            str_start..safe_offset,
+                            label,
+                            insert,
+                            CompletionItemKind::VALUE,
+                            Some(format!("{} · max {}", entry.label, entry.max_stack)),
+                            Some(format!(
+                                "Minecraft item **`{}`** ({}, max stack {})",
+                                entry.id, entry.label, entry.max_stack
+                            )),
+                            &format!("0{idx:02}"),
+                        );
+                        item.data = Some(serde_json::json!({ "itemId": entry.id }));
+                        item
+                    })
+                    .collect();
+            }
         }
 
         // A2: Minecraft block IDs from Blockpedia catalog when in block context or typing a block prefix
@@ -4204,5 +4428,33 @@ return { schematic: b };
             }
             assert!(checked_nodes >= 20, "expected >= 20 example code nodes, checked {checked_nodes}");
         }
+    }
+
+    #[test]
+    fn completes_items_and_music_discs_with_item_id_metadata() {
+        let chest_src = "const b = Build.create('S');\nb.setChest(0, 1, 0, [['dia";
+        let rope = Rope::from(chest_src);
+        let ctx = EditorNodeContext::default();
+        let items = compute_completions(chest_src, &rope, chest_src.len(), &ctx);
+        let diamond = items
+            .iter()
+            .find(|i| crate::completion_popup::completion_item_id(i) == Some("minecraft:diamond"));
+        assert!(
+            diamond.is_some(),
+            "expected minecraft:diamond completion with itemId metadata; got {:?}",
+            items.iter().map(|i| &i.label).collect::<Vec<_>>()
+        );
+
+        let juke_src = "const b = Build.create('J');\nb.setJukebox(0, 1, 0, 'pig";
+        let jrope = Rope::from(juke_src);
+        let discs = compute_completions(juke_src, &jrope, juke_src.len(), &ctx);
+        let pigstep = discs.iter().find(|i| {
+            crate::completion_popup::completion_item_id(i) == Some("minecraft:music_disc_pigstep")
+        });
+        assert!(
+            pigstep.is_some(),
+            "expected pigstep disc completion with itemId metadata; got {:?}",
+            discs.iter().map(|i| &i.label).collect::<Vec<_>>()
+        );
     }
 }

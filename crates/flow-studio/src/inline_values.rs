@@ -32,6 +32,10 @@ use gpui_component::input::{EditorState, Input, InputState, RopeExt as _};
 
 use crate::block_icons::render_block_thumbnail;
 use crate::catalog::{BlockEntry, PALETTE_PRESETS, catalog};
+use crate::item_icons::{
+    ItemCategory, MUSIC_DISCS, canonical_item_id, comparator_signal_for_slots, is_known_item_id,
+    pretty_item_label, render_item_thumbnail, search_items,
+};
 use crate::theme::{
     FONT_MONO, FONT_SANS, accent, accent_ink, accent_invert_bg, accent_invert_text, accent_soft,
     bg_app, bg_inset, bg_overlay, bg_panel, bg_surface, bg_surface_hover, border_active,
@@ -84,6 +88,29 @@ pub enum InlineValueKind {
     InputBinding {
         name: String,
         method: String,
+    },
+    /// Minecraft item string literal (`'minecraft:diamond'`, `'minecraft:music_disc_pigstep'`, …).
+    Item {
+        canonical_id: String,
+        display_name: String,
+        has_namespace: bool,
+        quote: char,
+    },
+    /// Container / block-data builder call (`b.setChest(...)`, `b.setHopper(...)`, `b.setJukebox(...)`, …).
+    ContainerCall {
+        receiver: String,
+        method: String,
+        container_block: String,
+        slots: usize,
+        coords: String,
+        facing: Option<String>,
+        custom_name: Option<String>,
+        color: Option<String>,
+        items: Vec<(String, u32)>,
+        signal: u8,
+        summary: String,
+        line_indent: String,
+        editable_in_composer: bool,
     },
 }
 
@@ -200,6 +227,21 @@ impl InlineValueOccurrence {
         })
     }
 
+    pub fn format_item_replacement(&self, new_canonical_id: &str) -> Option<String> {
+        let InlineValueKind::Item { has_namespace, .. } = &self.kind else {
+            return None;
+        };
+        let canon = canonical_item_id(new_canonical_id);
+        Some(if *has_namespace {
+            canon
+        } else {
+            canon
+                .strip_prefix("minecraft:")
+                .unwrap_or(&canon)
+                .to_owned()
+        })
+    }
+
     pub fn format_color_replacement(&self, rgba: [u8; 4]) -> Option<String> {
         let InlineValueKind::Color { format, .. } = self.kind else {
             return None;
@@ -296,7 +338,10 @@ impl InlineValueCache {
                         }
                     }
                 }
-                InlineValueKind::Color { .. } | InlineValueKind::InputBinding { .. } => {}
+                InlineValueKind::Color { .. }
+                | InlineValueKind::InputBinding { .. }
+                | InlineValueKind::Item { .. }
+                | InlineValueKind::ContainerCall { .. } => {}
             }
         }
         self.occurrences = Arc::new(scanned);
@@ -436,6 +481,13 @@ pub fn scan_inline_values(src: &str) -> Vec<InlineValueOccurrence> {
                         inner_range: content_start..content_end,
                         kind,
                     });
+                } else if let Some(kind) = classify_item_string(src, start, raw, quote) {
+                    out.push(InlineValueOccurrence {
+                        line: start_line,
+                        range: start..end,
+                        inner_range: content_start..content_end,
+                        kind,
+                    });
                 }
             }
             i = end;
@@ -493,6 +545,26 @@ pub fn scan_inline_values(src: &str) -> Vec<InlineValueOccurrence> {
                             i = prop_end;
                             continue;
                         }
+                    }
+                }
+                if i < len && bytes[i] == b'.' {
+                    if let Some((call_end, end_line, open_paren, kind)) =
+                        scan_container_call(src, word_start, word, i + 1, line)
+                    {
+                        let single_line = end_line == line;
+                        out.push(InlineValueOccurrence {
+                            line,
+                            range: word_start..call_end,
+                            inner_range: word_start..call_end,
+                            kind,
+                        });
+                        if single_line {
+                            i = call_end;
+                        } else {
+                            // Multi-line call: continue scanning inside so inner item lines still get inline pictures.
+                            i = open_paren + 1;
+                        }
+                        continue;
                     }
                 }
                 if matches!(word, "rgb" | "rgba" | "hsl" | "hsla") && i < len && bytes[i] == b'(' {
@@ -554,6 +626,522 @@ fn find_call_close(bytes: &[u8], open_paren: usize) -> Option<usize> {
             b'\n' | b'(' | b';' => return None,
             _ => j += 1,
         }
+    }
+    None
+}
+
+/// Scan `b.setChest(...)` / `b.setBarrel(...)` / `b.setHopper(...)` / `b.setJukebox(...)` / etc.
+fn scan_container_call(
+    src: &str,
+    word_start: usize,
+    receiver: &str,
+    method_start: usize,
+    start_line: usize,
+) -> Option<(usize, usize, usize, InlineValueKind)> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    if word_start > 0 && bytes[word_start - 1] == b'.' {
+        return None;
+    }
+    let mut j = method_start;
+    while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+        j += 1;
+    }
+    let method = &src[method_start..j];
+    let (default_block, default_slots, editable_in_composer) = match method {
+        "setChest" => ("minecraft:chest", 27usize, true),
+        "setBarrel" => ("minecraft:barrel", 27, true),
+        "setHopper" => ("minecraft:hopper", 5, true),
+        "setShulker" => ("minecraft:shulker_box", 27, true),
+        "setDispenser" => ("minecraft:dispenser", 9, true),
+        "setDropper" => ("minecraft:dropper", 9, true),
+        "setContainer" => ("minecraft:chest", 27, true),
+        "setContainerSignal" => ("minecraft:barrel", 27, true),
+        "setFurnace" => ("minecraft:furnace", 3, true),
+        "setBrewingStand" => ("minecraft:brewing_stand", 5, true),
+        "setJukebox" => ("minecraft:jukebox", 1, false),
+        "setLectern" => ("minecraft:lectern", 1, false),
+        "setSign" => ("minecraft:oak_sign", 0, false),
+        "setItemFrame" => ("minecraft:item_frame", 1, false),
+        _ => return None,
+    };
+
+    while j < len && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if j >= len || bytes[j] != b'(' {
+        return None;
+    }
+    let open_paren = j;
+    let scan_limit = (open_paren + 4096).min(len);
+    let mut depth = 1i32;
+    let mut k = open_paren + 1;
+    let mut end_line = start_line;
+    while k < scan_limit && depth > 0 {
+        let c = bytes[k];
+        if c == b'\n' {
+            end_line += 1;
+            k += 1;
+            continue;
+        }
+        if c == b'\'' || c == b'"' || c == b'`' {
+            let q = c;
+            k += 1;
+            while k < scan_limit {
+                if bytes[k] == b'\\' {
+                    k = (k + 2).min(scan_limit);
+                    continue;
+                }
+                if bytes[k] == b'\n' {
+                    end_line += 1;
+                }
+                if bytes[k] == q {
+                    k += 1;
+                    break;
+                }
+                k += 1;
+            }
+            continue;
+        }
+        if c == b'/' && k + 1 < scan_limit && bytes[k + 1] == b'/' {
+            k += 2;
+            while k < scan_limit && bytes[k] != b'\n' {
+                k += 1;
+            }
+            continue;
+        }
+        match c {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        k += 1;
+    }
+    if depth != 0 {
+        return None;
+    }
+    let call_end = k;
+    let args_src = &src[open_paren + 1..call_end - 1];
+    let args = split_top_level_args(args_src);
+    if args.len() < 3 {
+        return None;
+    }
+    let coords = format!(
+        "{}, {}, {}",
+        args[0].trim(),
+        args[1].trim(),
+        args[2].trim()
+    );
+
+    let mut ls = word_start;
+    while ls > 0 && bytes[ls - 1] != b'\n' {
+        ls -= 1;
+    }
+    let line_indent: String = src[ls..word_start]
+        .chars()
+        .take_while(|&c| c == ' ' || c == '\t')
+        .collect();
+
+    let mut container_block = default_block.to_owned();
+    let mut slots = default_slots;
+    let mut items: Vec<(String, u32)> = Vec::new();
+    let mut facing: Option<String> = None;
+    let mut custom_name: Option<String> = None;
+    let mut color: Option<String> = None;
+    let mut explicit_signal: Option<u8> = None;
+
+    // Extract options bag from the last `{ ... }` argument (if any).
+    let opts_arg = args
+        .iter()
+        .skip(3)
+        .rev()
+        .find(|a| a.trim_start().starts_with('{'))
+        .map(|s| s.trim());
+    if let Some(opts) = opts_arg {
+        facing = extract_js_string_prop(opts, "facing");
+        custom_name = extract_js_string_prop(opts, "name");
+        color = extract_js_string_prop(opts, "color");
+        if let Some(sig) = extract_js_number_prop(opts, "signal") {
+            explicit_signal = Some(sig.min(15) as u8);
+        }
+    }
+
+    match method {
+        "setShulker" => {
+            if let Some(ref c) = color {
+                container_block = format!("minecraft:{c}_shulker_box");
+            }
+            if let Some(items_arg) = args.get(3) {
+                items = parse_js_items_preview(items_arg);
+            }
+        }
+        "setContainer" => {
+            if let Some(blk_arg) = args.get(3).and_then(|s| unquote_js_str(s.trim())) {
+                let canon = canonical_item_id(&blk_arg);
+                slots = container_slots_for_block(&canon);
+                container_block = canon;
+            }
+            if let Some(items_arg) = args.get(4) {
+                items = parse_js_items_preview(items_arg);
+            }
+        }
+        "setContainerSignal" => {
+            if let Some(blk_arg) = args.get(3).and_then(|s| unquote_js_str(s.trim())) {
+                let canon = canonical_item_id(&blk_arg);
+                slots = container_slots_for_block(&canon);
+                container_block = canon;
+            }
+            if let Some(sig) = args.get(4).and_then(|s| s.trim().parse::<u8>().ok()) {
+                explicit_signal = Some(sig.min(15));
+                let filler = opts_arg
+                    .and_then(|o| extract_js_string_prop(o, "signalItem"))
+                    .unwrap_or_else(|| "minecraft:redstone".to_owned());
+                items = crate::item_icons::items_for_signal(slots, sig, &filler);
+            }
+        }
+        "setFurnace" => {
+            if let Some(opts) = opts_arg {
+                if let Some(knd) = extract_js_string_prop(opts, "kind") {
+                    container_block = canonical_item_id(&knd);
+                }
+                for key in ["input", "fuel", "output"] {
+                    if let Some(spec) = extract_js_prop_raw(opts, key) {
+                        items.extend(parse_js_items_preview(&spec));
+                    }
+                }
+            }
+        }
+        "setBrewingStand" => {
+            if let Some(opts) = opts_arg {
+                for key in ["bottles", "ingredient", "fuel"] {
+                    if let Some(spec) = extract_js_prop_raw(opts, key) {
+                        items.extend(parse_js_items_preview(&spec));
+                    }
+                }
+            }
+        }
+        "setJukebox" => {
+            if let Some(disc) = args.get(3).and_then(|s| unquote_js_str(s.trim())) {
+                let disc_id = normalize_disc_id(&disc);
+                items.push((disc_id, 1));
+            }
+        }
+        "setItemFrame" => {
+            if opts_arg.is_some_and(|o| o.contains("glowing") && o.contains("true")) {
+                container_block = "minecraft:glow_item_frame".to_owned();
+            }
+            if let Some(item_str) = args.get(3).and_then(|s| unquote_js_str(s.trim())) {
+                items.push((canonical_item_id(&item_str), 1));
+            }
+        }
+        "setLectern" => {
+            items.push(("minecraft:written_book".to_owned(), 1));
+        }
+        "setSign" => {
+            if let Some(wood) = opts_arg.and_then(|o| extract_js_string_prop(o, "wood")) {
+                container_block = format!("minecraft:{wood}_sign");
+            }
+        }
+        _ => {
+            if let Some(items_arg) = args.get(3) {
+                items = parse_js_items_preview(items_arg);
+            }
+        }
+    }
+
+    let signal = explicit_signal.unwrap_or_else(|| {
+        if method == "setJukebox" {
+            if items.is_empty() { 0 } else { 15 }
+        } else {
+            comparator_signal_for_slots(slots, &items)
+        }
+    });
+
+    let summary = match method {
+        "setJukebox" => items
+            .first()
+            .map(|(id, _)| {
+                id.strip_prefix("minecraft:music_disc_")
+                    .unwrap_or(id)
+                    .to_owned()
+            })
+            .unwrap_or_else(|| "Empty".to_owned()),
+        "setLectern" => {
+            let title = opts_arg.and_then(|o| extract_js_string_prop(o, "title"));
+            match title {
+                Some(t) => format!("Book \"{t}\""),
+                None => "Book".to_owned(),
+            }
+        }
+        "setSign" => {
+            let first_line = args
+                .get(3)
+                .and_then(|a| extract_first_quoted_string(a))
+                .unwrap_or_default();
+            if first_line.is_empty() {
+                "Sign".to_owned()
+            } else if first_line.len() > 14 {
+                format!("\"{}…\"", &first_line[..13])
+            } else {
+                format!("\"{first_line}\"")
+            }
+        }
+        "setItemFrame" => items
+            .first()
+            .map(|(id, _)| pretty_item_label(id))
+            .unwrap_or_else(|| "Empty frame".to_owned()),
+        _ => {
+            if items.is_empty() && signal == 0 {
+                "Empty".to_owned()
+            } else if items.is_empty() {
+                format!("sig {signal}")
+            } else {
+                format!("{} stack{} · sig {signal}", items.len(), if items.len() == 1 { "" } else { "s" })
+            }
+        }
+    };
+
+    Some((
+        call_end,
+        end_line,
+        open_paren,
+        InlineValueKind::ContainerCall {
+            receiver: receiver.to_owned(),
+            method: method.to_owned(),
+            container_block,
+            slots,
+            coords,
+            facing,
+            custom_name,
+            color,
+            items,
+            signal,
+            summary,
+            line_indent,
+            editable_in_composer,
+        },
+    ))
+}
+
+fn container_slots_for_block(canon: &str) -> usize {
+    let s = canon.strip_prefix("minecraft:").unwrap_or(canon);
+    if s == "hopper" || s == "brewing_stand" {
+        5
+    } else if s == "dispenser" || s == "dropper" || s == "crafter" {
+        9
+    } else if s == "furnace" || s == "blast_furnace" || s == "smoker" {
+        3
+    } else if s == "jukebox" || s == "lectern" {
+        1
+    } else {
+        27
+    }
+}
+
+fn normalize_disc_id(raw: &str) -> String {
+    let t = raw.trim();
+    if t.contains(':') {
+        t.to_owned()
+    } else if t.starts_with("music_disc_") {
+        format!("minecraft:{t}")
+    } else {
+        format!("minecraft:music_disc_{t}")
+    }
+}
+
+fn split_top_level_args(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'\'' || c == b'"' || c == b'`' {
+            let q = c;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        match c {
+            b'(' => paren += 1,
+            b')' => paren -= 1,
+            b'[' => bracket += 1,
+            b']' => bracket -= 1,
+            b'{' => brace += 1,
+            b'}' => brace -= 1,
+            b',' if paren == 0 && bracket == 0 && brace == 0 => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start < s.len() && !s[start..].trim().is_empty() {
+        parts.push(&s[start..]);
+    }
+    parts
+}
+
+fn unquote_js_str(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.len() >= 2
+        && ((t.starts_with('\'') && t.ends_with('\''))
+            || (t.starts_with('"') && t.ends_with('"')))
+    {
+        Some(t[1..t.len() - 1].to_owned())
+    } else {
+        None
+    }
+}
+
+fn extract_first_quoted_string(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            let q = bytes[i];
+            let start = i + 1;
+            i += 1;
+            while i < bytes.len() && bytes[i] != q {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                i += 1;
+            }
+            if i < bytes.len() {
+                return Some(s[start..i].to_owned());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_js_prop_raw(obj_src: &str, key: &str) -> Option<String> {
+    let inner = obj_src.trim().strip_prefix('{')?.strip_suffix('}')?;
+    for entry in split_top_level_args(inner) {
+        let Some((k, v)) = entry.split_once(':') else {
+            continue;
+        };
+        let k_clean = k.trim().trim_matches(|c| c == '\'' || c == '"');
+        if k_clean == key {
+            return Some(v.trim().to_owned());
+        }
+    }
+    None
+}
+
+fn extract_js_string_prop(obj_src: &str, key: &str) -> Option<String> {
+    extract_js_prop_raw(obj_src, key).and_then(|v| unquote_js_str(&v))
+}
+
+fn extract_js_number_prop(obj_src: &str, key: &str) -> Option<u32> {
+    extract_js_prop_raw(obj_src, key).and_then(|v| v.trim().parse::<u32>().ok())
+}
+
+fn parse_js_items_preview(raw: &str) -> Vec<(String, u32)> {
+    let t = raw.trim();
+    if let Some(single) = unquote_js_str(t) {
+        if !single.is_empty() {
+            return vec![(canonical_item_id(&single), 1)];
+        }
+        return Vec::new();
+    }
+    if t.starts_with('{') && t.ends_with('}') {
+        if let Some(id) = extract_js_string_prop(t, "id") {
+            let count = extract_js_number_prop(t, "count").unwrap_or(1).max(1);
+            return vec![(canonical_item_id(&id), count)];
+        }
+        return Vec::new();
+    }
+    let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return Vec::new();
+    };
+    let parts = split_top_level_args(inner);
+    // Single pair `['minecraft:diamond', 12]`
+    if parts.len() == 2
+        && let Some(id) = unquote_js_str(parts[0].trim())
+        && let Ok(cnt) = parts[1].trim().parse::<u32>()
+    {
+        return vec![(canonical_item_id(&id), cnt.max(1))];
+    }
+    let mut out = Vec::new();
+    for part in parts {
+        let p = part.trim();
+        if p.is_empty() || p == "null" || p == "undefined" {
+            continue;
+        }
+        if let Some(id) = unquote_js_str(p) {
+            out.push((canonical_item_id(&id), 1));
+        } else if let Some(pair_inner) = p.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let pair = split_top_level_args(pair_inner);
+            if let Some(id) = pair.first().and_then(|s| unquote_js_str(s.trim())) {
+                let cnt = pair
+                    .get(1)
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(1)
+                    .max(1);
+                out.push((canonical_item_id(&id), cnt));
+            }
+        } else if p.starts_with('{') && p.ends_with('}') {
+            if let Some(id) = extract_js_string_prop(p, "id") {
+                let cnt = extract_js_number_prop(p, "count").unwrap_or(1).max(1);
+                out.push((canonical_item_id(&id), cnt));
+            }
+        }
+    }
+    out
+}
+
+fn classify_item_string(
+    src: &str,
+    quote_start: usize,
+    raw: &str,
+    quote: char,
+) -> Option<InlineValueKind> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 80 || trimmed.contains(' ') {
+        return None;
+    }
+    let has_ns = trimmed.starts_with("minecraft:");
+    let canon = canonical_item_id(trimmed);
+    if has_ns && is_known_item_id(&canon) {
+        return Some(InlineValueKind::Item {
+            display_name: pretty_item_label(&canon),
+            canonical_id: canon,
+            has_namespace: true,
+            quote,
+        });
+    }
+    // Check un-namespaced disc name inside `.setJukebox(...)`
+    let lookback_start = quote_start.saturating_sub(180);
+    let ctx = &src[lookback_start..quote_start];
+    if ctx.contains(".setJukebox(")
+        && let Some((_, full_disc)) = MUSIC_DISCS
+            .iter()
+            .find(|(short, _)| short.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(InlineValueKind::Item {
+            display_name: pretty_item_label(full_disc),
+            canonical_id: (*full_disc).to_owned(),
+            has_namespace: false,
+            quote,
+        });
     }
     None
 }
@@ -889,6 +1477,10 @@ fn classify_block_string(
     }
 
     let entry = cat.get(&canonical_id);
+    if entry.is_none() && state_suffix.is_none() && is_known_item_id(&canonical_id) {
+        // Non-block Minecraft item (diamond, music_disc_*, arrow, potion, …): let `classify_item_string` handle it.
+        return None;
+    }
     if !has_namespace {
         // Un-namespaced string must be a real known Minecraft block in the catalog.
         entry?;
@@ -907,9 +1499,31 @@ fn classify_block_string(
         }
     }
 
-    let display_name = entry
+    let mut display_name = entry
         .map(|e| e.display_name.clone())
         .unwrap_or_else(|| humanize_block_id(&canonical_id));
+
+    if let Some(ref suf) = state_suffix
+        && let Some(brace_idx) = suf.find('{')
+    {
+        let brace = &suf[brace_idx + 1..].trim_end_matches('}');
+        if let Some(rest) = brace.split("signal=").nth(1) {
+            let sig: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !sig.is_empty() {
+                display_name = format!("{display_name} · sig {sig}");
+            }
+        } else if let Some(rest) = brace.split("record=").nth(1) {
+            let rec: String = rest
+                .chars()
+                .take_while(|c| *c != ',' && *c != '}')
+                .collect();
+            if !rec.is_empty() {
+                display_name = format!("{display_name} · {}", rec.trim());
+            }
+        } else if brace.contains("items=") {
+            display_name = format!("{display_name} · items");
+        }
+    }
 
     Some(InlineValueKind::Block {
         canonical_id,
@@ -1508,6 +2122,10 @@ impl Element for InlineValueOverlayElement {
                             icons * 2 + 12
                         }
                         InlineValueKind::InputBinding { name, .. } => name.len().min(16) + 12,
+                        InlineValueKind::Item { display_name, .. } => display_name.len().min(20),
+                        InlineValueKind::ContainerCall { summary, items, .. } => {
+                            items.len().min(4) * 2 + summary.len().min(22) + 8
+                        }
                     };
                     est_w = match &group[0].kind {
                         InlineValueKind::BlockArray { blocks, .. } => {
@@ -1515,6 +2133,10 @@ impl Element for InlineValueOverlayElement {
                             24.0 + icons as f32 * 14.0 + 78.0
                         }
                         InlineValueKind::InputBinding { .. } => 148.0,
+                        InlineValueKind::ContainerCall { items, summary, .. } => {
+                            let icons = items.len().min(4);
+                            34.0 + icons as f32 * 14.0 + summary.len().min(24) as f32 * 5.8 + 44.0
+                        }
                         _ => 24.0 + lbl_len as f32 * 6.2,
                     };
                     let avail = f32::from(clip_bounds.right() - tail_x)
@@ -1794,6 +2416,114 @@ fn build_line_pill_strip(
                         } else {
                             format!("{} · Edit", blocks.len())
                         }),
+                )
+            }
+            InlineValueKind::Item {
+                canonical_id,
+                display_name,
+                ..
+            } => {
+                let short_lbl = if display_name.len() > 20 {
+                    format!("{}…", &display_name[..19])
+                } else {
+                    display_name.clone()
+                };
+                div()
+                    .id(SharedString::from(format!("inl-val-{line}-{idx}")))
+                    .h(px(PILL_HEIGHT))
+                    .px(if show_label { px(4.0) } else { px(2.0) })
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .bg(rgba(bg_inset()))
+                    .border_1()
+                    .border_color(rgba(border_subtle()))
+                    .hover(|s| {
+                        s.bg(rgba(bg_surface_hover()))
+                            .border_color(rgba(border_strong()))
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .on_hover(move |hovered, window, cx| {
+                        on_hover_cb(hovered.then(|| hover_range.clone()), window, cx);
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_click_cb(occ_click.clone(), chip_anchor, window, cx);
+                    })
+                    .child(render_item_thumbnail(canonical_id, 13.0))
+                    .when(show_label, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_family(FONT_SANS)
+                                .text_color(rgba(text_muted()))
+                                .child(short_lbl),
+                        )
+                    })
+            }
+            InlineValueKind::ContainerCall {
+                container_block,
+                items,
+                summary,
+                editable_in_composer,
+                ..
+            } => {
+                let preview_count = items.len().min(4);
+                let extra = items.len().saturating_sub(preview_count);
+                let mut strip = div()
+                    .id(SharedString::from(format!("inl-val-{line}-{idx}")))
+                    .h(px(PILL_HEIGHT))
+                    .px(px(5.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .bg(rgba(accent_soft()))
+                    .border_1()
+                    .border_color(rgba(border_active()))
+                    .hover(|s| {
+                        s.bg(rgba(bg_surface_hover()))
+                            .border_color(rgba(border_strong()))
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .on_hover(move |hovered, window, cx| {
+                        on_hover_cb(hovered.then(|| hover_range.clone()), window, cx);
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_click_cb(occ_click.clone(), chip_anchor, window, cx);
+                    })
+                    .child(render_item_thumbnail(container_block, 13.0));
+                for (iid, _) in items.iter().take(preview_count) {
+                    strip = strip.child(render_item_thumbnail(iid, 13.0));
+                }
+                if extra > 0 {
+                    strip = strip.child(
+                        div()
+                            .text_size(px(9.0))
+                            .font_family(FONT_MONO)
+                            .text_color(rgba(accent_ink()))
+                            .child(format!("+{extra}")),
+                    );
+                }
+                let label_text = if *editable_in_composer {
+                    if show_label {
+                        format!("{summary} · Edit")
+                    } else {
+                        "Edit".to_owned()
+                    }
+                } else {
+                    summary.clone()
+                };
+                strip.child(
+                    div()
+                        .pl(px(2.0))
+                        .text_size(px(10.0))
+                        .font_family(FONT_SANS)
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgba(accent_ink()))
+                        .child(label_text),
                 )
             }
             InlineValueKind::InputBinding { name, method } => {
@@ -2201,8 +2931,10 @@ pub fn render_inline_value_picker(
     let popup_w = 308.0f32;
     let popup_h = match &picker.occurrence.kind {
         InlineValueKind::Block { .. } => 318.0f32,
+        InlineValueKind::Item { .. } => 318.0f32,
         InlineValueKind::Color { .. } => 272.0f32,
         InlineValueKind::BlockArray { .. } => 272.0f32,
+        InlineValueKind::ContainerCall { .. } => 272.0f32,
         InlineValueKind::InputBinding { .. } => 318.0f32,
     };
 
@@ -2441,7 +3173,159 @@ pub fn render_inline_value_picker(
                 )
                 .into_any_element()
         }
-        InlineValueKind::BlockArray { .. } => div().into_any_element(),
+        InlineValueKind::Item {
+            canonical_id,
+            display_name,
+            ..
+        } => {
+            let query = picker.search_query.trim();
+            let results = search_items(ItemCategory::All, query, 48);
+            let current_id = canonical_id.clone();
+
+            let rows: Vec<AnyElement> = results
+                .into_iter()
+                .enumerate()
+                .map(|(ix, entry)| {
+                    let is_cur = entry.id == current_id;
+                    let iid = entry.id.clone();
+                    let cb = on_pick_block.clone();
+                    div()
+                        .id(SharedString::from(format!("inl-pk-itm-{ix}")))
+                        .h(px(28.0))
+                        .flex_shrink_0()
+                        .px(px(7.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .bg(if is_cur {
+                            rgba(bg_surface_hover())
+                        } else {
+                            rgba(0x000000_00)
+                        })
+                        .hover(|s| s.bg(rgba(bg_surface_hover())))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            cb(iid.clone(), window, cx);
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .min_w_0()
+                                .flex_1()
+                                .child(render_item_thumbnail(&entry.id, 18.0))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .text_size(px(11.5))
+                                        .font_family(FONT_SANS)
+                                        .text_color(rgba(text_primary()))
+                                        .truncate()
+                                        .child(entry.label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_family(FONT_MONO)
+                                .text_color(rgba(text_muted()))
+                                .child(format!("×{}", entry.max_stack)),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            let dismiss_x = on_dismiss.clone();
+            div()
+                .id("inl-pk-itm-card")
+                .occlude()
+                .w(px(popup_w))
+                .max_h(px(popup_h))
+                .rounded(px(8.0))
+                .bg(rgba(bg_overlay()))
+                .border_1()
+                .border_color(rgba(border_strong()))
+                .shadow_lg()
+                .p(px(8.0))
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_scroll(|_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w_0()
+                                .child(render_item_thumbnail(canonical_id, 18.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgba(text_primary()))
+                                        .truncate()
+                                        .child(format!("Swap {display_name}")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("inl-pk-itm-close")
+                                .px(px(4.0))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgba(text_muted()))
+                                .hover(|s| s.text_color(rgba(text_primary())))
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    dismiss_x(window, cx);
+                                })
+                                .child("×"),
+                        ),
+                )
+                .child(div().w_full().child(Input::new(search_input)))
+                .child(
+                    div()
+                        .id("inl-pk-itm-list")
+                        .flex_1()
+                        .min_h(px(120.0))
+                        .max_h(px(210.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.5))
+                        .when(rows.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .py(px(14.0))
+                                    .text_center()
+                                    .text_size(px(11.0))
+                                    .text_color(rgba(text_muted()))
+                                    .child("No matching items"),
+                            )
+                        })
+                        .children(rows),
+                )
+                .into_any_element()
+        }
+        InlineValueKind::BlockArray { .. } | InlineValueKind::ContainerCall { .. } => {
+            div().into_any_element()
+        }
         InlineValueKind::InputBinding { name, .. } => render_inline_input_editor_card(
             popup_w,
             popup_h,
@@ -3489,5 +4373,53 @@ function generate(inputs) {
             .collect();
         // Deduplicated: `inputs.radius` appears twice in code -> emitted once!
         assert_eq!(multi_inputs, vec!["radius", "material"]);
+    }
+
+    #[test]
+    fn detects_container_calls_and_inline_item_literals() {
+        let script = r#"
+const b = Build.create('Storage');
+b.setChest(0, 1, 0, [
+  ['minecraft:diamond', 12],
+  ['minecraft:oak_planks', 64],
+], { facing: 'south', name: 'Loot' });
+b.setJukebox(1, 1, 0, 'pigstep');
+b.setSign(2, 1, 0, ['Hello World'], { wood: 'spruce', glowing: true });
+b.setItemFrame(3, 1, 0, 'minecraft:nether_star', { glowing: true });
+"#;
+        let found = scan_inline_values(script);
+        let containers: Vec<(&str, usize, u8)> = found
+            .iter()
+            .filter_map(|o| match &o.kind {
+                InlineValueKind::ContainerCall {
+                    method,
+                    items,
+                    signal,
+                    ..
+                } => Some((method.as_str(), items.len(), *signal)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(containers.len(), 4, "expected 4 container/block-data calls: {containers:?}");
+        assert_eq!(containers[0].0, "setChest");
+        assert_eq!(containers[0].1, 2);
+        assert!(containers[0].2 >= 1);
+        assert_eq!(containers[1].0, "setJukebox");
+        assert_eq!(containers[1].2, 15);
+        assert_eq!(containers[2].0, "setSign");
+        assert_eq!(containers[3].0, "setItemFrame");
+
+        // Multi-line chest call still exposes inline item pill for inner `'minecraft:diamond'`
+        let inline_items: Vec<&str> = found
+            .iter()
+            .filter_map(|o| match &o.kind {
+                InlineValueKind::Item { canonical_id, .. } => Some(canonical_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            inline_items.contains(&"minecraft:diamond"),
+            "expected inline item pill for minecraft:diamond, got {inline_items:?}"
+        );
     }
 }

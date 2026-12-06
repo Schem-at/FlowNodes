@@ -28,6 +28,7 @@ use lsp_types::{CompletionItem, CompletionItemKind, Documentation};
 
 use crate::block_icons::render_block_thumbnail;
 use crate::catalog::catalog;
+use crate::item_icons::{max_stack_size, pretty_item_label, render_item_thumbnail};
 use crate::theme::{
     FONT_MONO, FONT_SANS, accent, accent_ink, bg_app, bg_overlay, bg_panel, bg_surface,
     bg_surface_active, bg_surface_hover, border_strong, border_subtle, current_palette,
@@ -50,6 +51,14 @@ pub fn completion_block_id(item: &CompletionItem) -> Option<&str> {
     item.data
         .as_ref()
         .and_then(|v| v.get("blockId"))
+        .and_then(|v| v.as_str())
+}
+
+/// Extract the canonical Minecraft item ID from an item completion item's LSP `data` payload.
+pub fn completion_item_id(item: &CompletionItem) -> Option<&str> {
+    item.data
+        .as_ref()
+        .and_then(|v| v.get("itemId"))
         .and_then(|v| v.as_str())
 }
 
@@ -345,6 +354,7 @@ pub fn render_completion_popup(
                     .map(|(ix, item)| {
                         let is_selected = ix == selected_index;
                         let block_id = completion_block_id(item);
+                        let item_id = completion_item_id(item);
                         let highlights: Vec<(Range<usize>, HighlightStyle)> =
                             match_highlight_ranges(&query, &item.label)
                                 .into_iter()
@@ -360,7 +370,9 @@ pub fn render_completion_popup(
                                 })
                                 .collect();
 
-                        let leading: AnyElement = if let Some(bid) = block_id {
+                        let leading: AnyElement = if let Some(iid) = item_id {
+                            render_item_thumbnail(iid, 20.0)
+                        } else if let Some(bid) = block_id {
                             render_block_thumbnail(bid, 20.0)
                         } else {
                             let (glyph, col) = kind_badge(item.kind);
@@ -535,6 +547,73 @@ pub fn render_completion_popup(
 }
 
 fn build_selected_preview_card(item: &CompletionItem) -> Option<AnyElement> {
+    if let Some(item_id) = completion_item_id(item) {
+        let display_name = pretty_item_label(item_id);
+        let stack_meta = format!("Max stack: {}", max_stack_size(item_id));
+        return Some(
+            div()
+                .id("studio-completion-item-card")
+                .occlude()
+                .w(px(DOC_WIDTH))
+                .p(px(10.0))
+                .rounded(px(6.0))
+                .bg(rgba(bg_overlay()))
+                .border_1()
+                .border_color(rgba(border_strong()))
+                .shadow_lg()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .w(px(40.0))
+                        .h(px(40.0))
+                        .flex_shrink_0()
+                        .rounded(px(6.0))
+                        .bg(rgba(bg_panel()))
+                        .border_1()
+                        .border_color(rgba(border_subtle()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(render_item_thumbnail(item_id, 32.0)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .font_family(FONT_SANS)
+                                .text_size(px(12.0))
+                                .text_color(rgba(text_primary()))
+                                .truncate()
+                                .child(display_name),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.5))
+                                .text_color(rgba(accent_ink()))
+                                .truncate()
+                                .child(item_id.to_owned()),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_SANS)
+                                .text_size(px(10.0))
+                                .text_color(rgba(text_muted()))
+                                .truncate()
+                                .child(stack_meta),
+                        ),
+                )
+                .into_any_element(),
+        );
+    }
+
     if let Some(block_id) = completion_block_id(item) {
         let entry = catalog().get(block_id);
         let display_name = entry
