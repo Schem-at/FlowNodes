@@ -68,6 +68,8 @@ pub struct NodeTraceEntry {
     pub ms: f64,
     #[serde(default)]
     pub status: String,
+    #[serde(default)]
+    pub cached: bool,
     #[allow(dead_code)]
     #[serde(default)]
     pub error: Option<String>,
@@ -83,6 +85,9 @@ pub struct FlowRunResult {
     pub outputs_pretty: String,
     pub logs: Vec<String>,
     pub error: Option<String>,
+    /// Which scope produced this run (`Node` vs `Flow`) and which node was focused, if any.
+    pub run_scope: crate::node_focus::RunScope,
+    pub focused_node_id: Option<String>,
     /// Decoded typed viewers keyed by output key (`"schematic"`, `"definition"`, etc.).
     pub output_viewers: IndexMap<String, ViewerData>,
     /// Decoded viewers mapped to canvas node IDs (matching output/preview nodes & traced nodes).
@@ -347,6 +352,8 @@ fn execute_command(mut cmd: Command, label: &str, generation: u64) -> FlowRunRes
             output_viewers,
             node_viewers: HashMap::new(),
             trace: payload.trace,
+            run_scope: crate::node_focus::RunScope::Flow,
+            focused_node_id: None,
             out_dir: None,
         };
     }

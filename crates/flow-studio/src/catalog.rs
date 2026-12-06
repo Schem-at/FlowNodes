@@ -198,6 +198,10 @@ impl BlockCatalog {
         self.entries.is_empty()
     }
 
+    pub fn all(&self) -> &[BlockEntry] {
+        &self.entries
+    }
+
     pub fn get(&self, id: &str) -> Option<&BlockEntry> {
         let canon = canonical_block_id(id);
         self.by_id.get(canon.as_str()).map(|&i| &self.entries[i])

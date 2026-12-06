@@ -3755,12 +3755,13 @@ struct FlowDocumentColorProvider;
 impl DocumentColorProvider for FlowDocumentColorProvider {
     fn document_colors(
         &self,
-        text: &Rope,
+        _text: &Rope,
         _window: &mut Window,
         _cx: &mut App,
     ) -> Task<Result<Vec<ColorInformation>>> {
-        let src = text.to_string();
-        Task::ready(Ok(extract_hex_colors(&src, text)))
+        // Inline colour swatches and underlines are rendered by `crate::inline_values`
+        // so text is never obscured by opaque background fills.
+        Task::ready(Ok(Vec::new()))
     }
 }
 

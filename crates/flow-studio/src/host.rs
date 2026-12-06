@@ -689,6 +689,8 @@ mod web_bridge {
             outputs_pretty,
             logs,
             error,
+            run_scope: crate::node_focus::RunScope::Flow,
+            focused_node_id: None,
             output_viewers,
             node_viewers: HashMap::new(),
             trace,

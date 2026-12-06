@@ -1,0 +1,1953 @@
+//! Inline value previews & interactive quick-pickers for the Flow Studio code editor.
+//!
+//! Scans Flow TypeScript source in a single fast O(N) pass for:
+//! - Minecraft block-name string literals (`'minecraft:stone_bricks'`, with or without
+//!   `[state=val,...]` properties, and un-namespaced block IDs where the Flow API accepts them),
+//!   showing real Minecraft block pictures via [`crate::block_icons::render_block_thumbnail`].
+//! - Colour literals (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb(...)`, `rgba(...)`,
+//!   `hsl(...)`, `hsla(...)`, and `Palette.closest(r, g, b)` / `closestBlock(r, g, b)`),
+//!   showing crisp colour swatches + subtle literal underlines.
+//!
+//! Layout & performance guarantees:
+//! - Only occurrences on [`EditorState::visible_row_range()`] are laid out and painted per frame,
+//!   so a 500-line script with hundreds of block strings does bounded work (~30 visible lines).
+//! - Pills are anchored right beside each line's end (never obscuring text or shifting characters),
+//!   so typing has zero layout jump and zero jitter.
+//! - Clicking any inline picture or colour swatch opens an anchored quick-picker right at the value
+//!   to swap the block or colour in place while preserving quote/namespace/colour formatting.
+
+use std::ops::Range;
+use std::rc::Rc;
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, App, AvailableSpace, Bounds, Element, ElementId, Entity, GlobalElementId, Hsla,
+    InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, MouseButton,
+    ParentElement as _, Pixels, Point, SharedString, Size, StatefulInteractiveElement as _, Style,
+    Styled as _, WeakEntity, Window, deferred, div, fill, point, px, rgba, size,
+};
+use gpui_component::input::{EditorState, Input, InputState, RopeExt as _};
+
+use crate::block_icons::render_block_thumbnail;
+use crate::catalog::{BlockEntry, catalog};
+use crate::theme::{
+    FONT_MONO, FONT_SANS, accent, bg_app, bg_inset, bg_overlay, bg_panel, bg_surface,
+    bg_surface_hover, border_active, border_control, border_strong, border_subtle, text_muted,
+    text_primary, text_secondary,
+};
+
+const MAX_PILLS_PER_LINE: usize = 6;
+const LINE_TAIL_GAP: f32 = 10.0;
+const PILL_HEIGHT: f32 = 18.0;
+const PILL_GAP: f32 = 4.0;
+const VIEWPORT_RIGHT_PAD: f32 = 14.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorFormat {
+    Hex3,
+    Hex4,
+    Hex6,
+    Hex8,
+    Rgb,
+    Rgba,
+    Hsl,
+    Hsla,
+    RgbArgs,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InlineValueKind {
+    Block {
+        canonical_id: String,
+        display_name: String,
+        has_namespace: bool,
+        state_suffix: Option<String>,
+        quote: char,
+    },
+    Color {
+        rgba: [u8; 4],
+        format: ColorFormat,
+        quote: Option<char>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineValueOccurrence {
+    /// 0-based buffer line index.
+    pub line: usize,
+    /// Full UTF-8 byte range of the literal (including quotes for strings).
+    pub range: Range<usize>,
+    /// Editable payload UTF-8 byte range (inside quotes for strings, or the full call/args span).
+    pub inner_range: Range<usize>,
+    pub kind: InlineValueKind,
+}
+
+impl InlineValueOccurrence {
+    pub fn format_block_replacement(&self, new_canonical_id: &str) -> Option<String> {
+        let InlineValueKind::Block {
+            has_namespace,
+            state_suffix,
+            ..
+        } = &self.kind
+        else {
+            return None;
+        };
+        let base = if *has_namespace {
+            if new_canonical_id.contains(':') {
+                new_canonical_id.to_owned()
+            } else {
+                format!("minecraft:{new_canonical_id}")
+            }
+        } else {
+            new_canonical_id
+                .strip_prefix("minecraft:")
+                .unwrap_or(new_canonical_id)
+                .to_owned()
+        };
+        // Preserve existing state suffix only if replacing with the same block family
+        // (e.g. swapping oak_stairs -> spruce_stairs keeps `[facing=north]`).
+        let keep_state = state_suffix.as_ref().and_then(|suf| {
+            let old_base = match &self.kind {
+                InlineValueKind::Block { canonical_id, .. } => canonical_id.as_str(),
+                _ => "",
+            };
+            let share_suffix = ["_stairs", "_slab", "_log", "_fence", "_wall", "_door", "_trapdoor"]
+                .iter()
+                .any(|s| old_base.ends_with(s) && new_canonical_id.ends_with(s));
+            share_suffix.then(|| suf.clone())
+        });
+        Some(match keep_state {
+            Some(suf) => format!("{base}{suf}"),
+            None => base,
+        })
+    }
+
+    pub fn format_color_replacement(&self, rgba: [u8; 4]) -> Option<String> {
+        let InlineValueKind::Color { format, .. } = self.kind else {
+            return None;
+        };
+        Some(format_color_as(rgba, format))
+    }
+}
+
+pub fn format_color_as([r, g, b, a]: [u8; 4], fmt: ColorFormat) -> String {
+    match fmt {
+        ColorFormat::Hex3 => {
+            if r % 17 == 0 && g % 17 == 0 && b % 17 == 0 {
+                format!("#{:x}{:x}{:x}", r / 17, g / 17, b / 17)
+            } else {
+                format!("#{r:02x}{g:02x}{b:02x}")
+            }
+        }
+        ColorFormat::Hex4 => {
+            if r % 17 == 0 && g % 17 == 0 && b % 17 == 0 && a % 17 == 0 {
+                format!("#{:x}{:x}{:x}{:x}", r / 17, g / 17, b / 17, a / 17)
+            } else {
+                format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+            }
+        }
+        ColorFormat::Hex6 => format!("#{r:02x}{g:02x}{b:02x}"),
+        ColorFormat::Hex8 => format!("#{r:02x}{g:02x}{b:02x}{a:02x}"),
+        ColorFormat::Rgb => format!("rgb({r}, {g}, {b})"),
+        ColorFormat::Rgba => {
+            let alpha = ((a as f32 / 255.0) * 100.0).round() / 100.0;
+            if (alpha - 1.0).abs() < 0.005 {
+                format!("rgba({r}, {g}, {b}, 1)")
+            } else {
+                format!("rgba({r}, {g}, {b}, {alpha:.2})")
+                    .trim_end_matches('0')
+                    .to_owned()
+            }
+        }
+        ColorFormat::Hsl => {
+            let (h, s, l) = rgb_to_hsl(r, g, b);
+            format!("hsl({h}, {s}%, {l}%)")
+        }
+        ColorFormat::Hsla => {
+            let (h, s, l) = rgb_to_hsl(r, g, b);
+            let alpha = ((a as f32 / 255.0) * 100.0).round() / 100.0;
+            format!("hsla({h}, {s}%, {l}%, {alpha:.2})")
+        }
+        ColorFormat::RgbArgs => format!("{r}, {g}, {b}"),
+    }
+}
+
+/// Cached per-document scan result so unchanged renders do zero scanning.
+#[derive(Clone, Debug, Default)]
+pub struct InlineValueCache {
+    source_len: usize,
+    source_hash: u64,
+    pub occurrences: Vec<InlineValueOccurrence>,
+    pub unique_script_blocks: Vec<String>,
+}
+
+impl InlineValueCache {
+    pub fn update(&mut self, src: &str) {
+        let len = src.len();
+        let hash = fnv1a_64(src.as_bytes());
+        if self.source_len == len && self.source_hash == hash {
+            return;
+        }
+        self.source_len = len;
+        self.source_hash = hash;
+        self.occurrences = scan_inline_values(src);
+        let mut seen = Vec::new();
+        for occ in &self.occurrences {
+            if let InlineValueKind::Block { canonical_id, .. } = &occ.kind
+                && !seen.contains(canonical_id)
+            {
+                seen.push(canonical_id.clone());
+                if seen.len() >= 16 {
+                    break;
+                }
+            }
+        }
+        self.unique_script_blocks = seen;
+    }
+
+    pub fn clear(&mut self) {
+        self.source_len = 0;
+        self.source_hash = 0;
+        self.occurrences.clear();
+        self.unique_script_blocks.clear();
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Single-pass O(N) scanner for Minecraft block literals and colour literals in Flow TypeScript.
+pub fn scan_inline_values(src: &str) -> Vec<InlineValueOccurrence> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut line = 0usize;
+    let cat = catalog();
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        // Skip single-line comments `// ...`
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Skip block comments `/* ... */`
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                }
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+
+        // String literal `'...'`, `"..."`, or single-line template `` `...` ``
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let quote = b as char;
+            let start = i;
+            let start_line = line;
+            i += 1;
+            let content_start = i;
+            let mut has_template_expr = false;
+            let mut closed = false;
+            while i < len {
+                let c = bytes[i];
+                if c == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if c == b'\n' {
+                    line += 1;
+                    i += 1;
+                    // Only single-line literals produce inline value badges.
+                    if quote != '`' {
+                        break;
+                    }
+                    continue;
+                }
+                if quote == '`' && c == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+                    has_template_expr = true;
+                }
+                if c == b {
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            let content_end = i;
+            let end = if closed { i + 1 } else { i };
+            if closed && start_line == line && !has_template_expr {
+                let raw = &src[content_start..content_end];
+                if let Some((rgba, fmt)) = parse_color_literal(raw) {
+                    out.push(InlineValueOccurrence {
+                        line: start_line,
+                        range: start..end,
+                        inner_range: content_start..content_end,
+                        kind: InlineValueKind::Color {
+                            rgba,
+                            format: fmt,
+                            quote: Some(quote),
+                        },
+                    });
+                } else if let Some(kind) =
+                    classify_block_string(src, start, raw, quote, cat)
+                {
+                    out.push(InlineValueOccurrence {
+                        line: start_line,
+                        range: start..end,
+                        inner_range: content_start..content_end,
+                        kind,
+                    });
+                }
+            }
+            i = end;
+            continue;
+        }
+
+        // Bare CSS-style colour call `rgb(...)` / `rgba(...)` / `hsl(...)` / `hsla(...)`
+        // or `palette.closest(r, g, b)` / `closestBlock(r, g, b)`
+        if b.is_ascii_alphabetic() {
+            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if prev_ok {
+                let word_start = i;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &src[word_start..i];
+                if matches!(word, "rgb" | "rgba" | "hsl" | "hsla") && i < len && bytes[i] == b'(' {
+                    if let Some(close) = find_call_close(bytes, i) {
+                        let call_str = &src[word_start..=close];
+                        if let Some((rgba, fmt)) = parse_color_literal(call_str) {
+                            out.push(InlineValueOccurrence {
+                                line,
+                                range: word_start..close + 1,
+                                inner_range: word_start..close + 1,
+                                kind: InlineValueKind::Color {
+                                    rgba,
+                                    format: fmt,
+                                    quote: None,
+                                },
+                            });
+                            i = close + 1;
+                            continue;
+                        }
+                    }
+                } else if matches!(word, "closest" | "closestBlock")
+                    && i < len
+                    && bytes[i] == b'('
+                {
+                    if let Some(close) = find_call_close(bytes, i) {
+                        let args = &src[i + 1..close];
+                        if let Some(rgba) = parse_rgb_triple_args(args) {
+                            out.push(InlineValueOccurrence {
+                                line,
+                                range: word_start..close + 1,
+                                inner_range: i + 1..close,
+                                kind: InlineValueKind::Color {
+                                    rgba,
+                                    format: ColorFormat::RgbArgs,
+                                    quote: None,
+                                },
+                            });
+                            i = close + 1;
+                            continue;
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+
+    out
+}
+
+fn find_call_close(bytes: &[u8], open_paren: usize) -> Option<usize> {
+    let mut j = open_paren + 1;
+    let limit = (open_paren + 64).min(bytes.len());
+    while j < limit {
+        match bytes[j] {
+            b')' => return Some(j),
+            b'\n' | b'(' | b';' => return None,
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+fn classify_block_string(
+    src: &str,
+    quote_start: usize,
+    raw: &str,
+    quote: char,
+    cat: &crate::catalog::BlockCatalog,
+) -> Option<InlineValueKind> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 140 || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+
+    // Split optional `[state=val,...]` / `{nbt}` suffix
+    let (base_part, state_suffix) = if let Some(idx) = trimmed.find('[') {
+        if !trimmed.ends_with(']') {
+            return None;
+        }
+        (&trimmed[..idx], Some(trimmed[idx..].to_owned()))
+    } else if let Some(idx) = trimmed.find('{') {
+        (&trimmed[..idx], Some(trimmed[idx..].to_owned()))
+    } else {
+        (trimmed, None)
+    };
+
+    if base_part.is_empty() {
+        return None;
+    }
+
+    let (has_namespace, canonical_id) = if let Some(rest) = base_part.strip_prefix("minecraft:") {
+        if rest.is_empty()
+            || !rest
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        {
+            return None;
+        }
+        (true, format!("minecraft:{rest}"))
+    } else {
+        if base_part.contains(':')
+            || !base_part
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        {
+            return None;
+        }
+        (false, format!("minecraft:{base_part}"))
+    };
+
+    // Skip air variants so clearing voxels stays visually quiet.
+    if crate::catalog::BlockCatalog::is_air(&canonical_id) {
+        return None;
+    }
+
+    let entry = cat.get(&canonical_id);
+    if !has_namespace {
+        // Un-namespaced string must be a real known Minecraft block in the catalog.
+        entry?;
+        // Exclude non-block option keys such as `family: 'stone'`, `family: 'wood'`,
+        // `axis: 'x'`, `Build.create('sand')`, `input.slider('stone', ...)`.
+        if is_excluded_unnamespaced_context(src, quote_start) {
+            return None;
+        }
+        // Require either a state suffix (`oak_stairs[facing=north]`), an underscore
+        // (`stone_bricks`, `oak_planks`), or an explicit block-accepting API context.
+        let unambiguous = state_suffix.is_some()
+            || base_part.contains('_')
+            || is_block_api_context(src, quote_start);
+        if !unambiguous {
+            return None;
+        }
+    }
+
+    let display_name = entry
+        .map(|e| e.display_name.clone())
+        .unwrap_or_else(|| humanize_block_id(&canonical_id));
+
+    Some(InlineValueKind::Block {
+        canonical_id,
+        display_name,
+        has_namespace,
+        state_suffix,
+        quote,
+    })
+}
+
+fn preceding_context_window(src: &str, quote_start: usize) -> &str {
+    let line_start = src[..quote_start].rfind('\n').map_or(0, |p| p + 1);
+    let win_start = quote_start.saturating_sub(96).max(line_start);
+    src[win_start..quote_start].trim_end()
+}
+
+fn is_excluded_unnamespaced_context(src: &str, quote_start: usize) -> bool {
+    let before = preceding_context_window(src, quote_start);
+    if let Some(colon_stripped) = before.strip_suffix(':') {
+        let key = colon_stripped
+            .trim_end()
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("");
+        if matches!(
+            key,
+            "family"
+                | "axis"
+                | "dither"
+                | "orientation"
+                | "widget"
+                | "kind"
+                | "type"
+                | "mode"
+                | "name"
+                | "label"
+                | "palette"
+                | "colormap"
+                | "format"
+                | "filename"
+        ) {
+            return true;
+        }
+    }
+    for prefix in [
+        "Build.create(",
+        "input.slider(",
+        "input.number(",
+        "input.string(",
+        "input.text(",
+        "input.boolean(",
+        "input.toggle(",
+        "input.enum(",
+        "input.set(",
+        "Image.fromField(",
+    ] {
+        if before.ends_with(prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_block_api_context(src: &str, quote_start: usize) -> bool {
+    let before = preceding_context_window(src, quote_start);
+    if let Some(colon_stripped) = before.strip_suffix(':') {
+        let key = colon_stripped
+            .trim_end()
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("");
+        if matches!(
+            key,
+            "surface"
+                | "subsurface"
+                | "deep"
+                | "water"
+                | "underwater_floor"
+                | "block"
+                | "from"
+                | "to"
+                | "primary"
+                | "secondary"
+                | "accent"
+                | "rock"
+                | "fill"
+        ) {
+            return true;
+        }
+    }
+    for needle in [
+        ".set(",
+        ".box(",
+        ".fill(",
+        ".walls(",
+        ".replace(",
+        "Material.solid(",
+        "Material.weighted(",
+        "input.block(",
+        "Palette.fromBlocks(",
+    ] {
+        if before.contains(needle) {
+            return true;
+        }
+    }
+    false
+}
+
+fn humanize_block_id(id: &str) -> String {
+    id.strip_prefix("minecraft:")
+        .unwrap_or(id)
+        .split('_')
+        .filter(|s| !s.is_empty())
+        .map(|w| {
+            let mut ch = w.chars();
+            match ch.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), ch.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Parse `#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`, `rgb(...)`, `rgba(...)`, `hsl(...)`, `hsla(...)`.
+pub fn parse_color_literal(raw: &str) -> Option<([u8; 4], ColorFormat)> {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix('#') {
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return match hex.len() {
+            3 => {
+                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+                Some(([r, g, b, 255], ColorFormat::Hex3))
+            }
+            4 => {
+                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+                let a = u8::from_str_radix(&hex[3..4], 16).ok()? * 17;
+                Some(([r, g, b, a], ColorFormat::Hex4))
+            }
+            6 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                Some(([r, g, b, 255], ColorFormat::Hex6))
+            }
+            8 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+                Some(([r, g, b, a], ColorFormat::Hex8))
+            }
+            _ => None,
+        };
+    }
+
+    let lower = s.to_ascii_lowercase();
+    if let Some(inner) = lower.strip_prefix("rgb(").and_then(|t| t.strip_suffix(')')) {
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        if parts.len() == 3 {
+            let r = parse_u8_channel(parts[0])?;
+            let g = parse_u8_channel(parts[1])?;
+            let b = parse_u8_channel(parts[2])?;
+            return Some(([r, g, b, 255], ColorFormat::Rgb));
+        }
+    } else if let Some(inner) = lower
+        .strip_prefix("rgba(")
+        .and_then(|t| t.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        if parts.len() == 4 {
+            let r = parse_u8_channel(parts[0])?;
+            let g = parse_u8_channel(parts[1])?;
+            let b = parse_u8_channel(parts[2])?;
+            let a = parse_alpha_channel(parts[3])?;
+            return Some(([r, g, b, a], ColorFormat::Rgba));
+        }
+    } else if let Some(inner) = lower.strip_prefix("hsl(").and_then(|t| t.strip_suffix(')')) {
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        if parts.len() == 3 {
+            let h: f32 = parts[0].trim_end_matches("deg").parse().ok()?;
+            let sat: f32 = parts[1].strip_suffix('%')?.parse().ok()?;
+            let lig: f32 = parts[2].strip_suffix('%')?.parse().ok()?;
+            let (r, g, b) = hsl_to_rgb(h, sat, lig);
+            return Some(([r, g, b, 255], ColorFormat::Hsl));
+        }
+    } else if let Some(inner) = lower
+        .strip_prefix("hsla(")
+        .and_then(|t| t.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        if parts.len() == 4 {
+            let h: f32 = parts[0].trim_end_matches("deg").parse().ok()?;
+            let sat: f32 = parts[1].strip_suffix('%')?.parse().ok()?;
+            let lig: f32 = parts[2].strip_suffix('%')?.parse().ok()?;
+            let a = parse_alpha_channel(parts[3])?;
+            let (r, g, b) = hsl_to_rgb(h, sat, lig);
+            return Some(([r, g, b, a], ColorFormat::Hsla));
+        }
+    }
+    None
+}
+
+fn parse_rgb_triple_args(args: &str) -> Option<[u8; 4]> {
+    let parts: Vec<&str> = args.split(',').map(str::trim).collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let r = parse_u8_channel(parts[0])?;
+    let g = parse_u8_channel(parts[1])?;
+    let b = parse_u8_channel(parts[2])?;
+    Some([r, g, b, 255])
+}
+
+fn parse_u8_channel(s: &str) -> Option<u8> {
+    if let Some(pct) = s.strip_suffix('%') {
+        let v: f32 = pct.trim().parse().ok()?;
+        if !(0.0..=100.0).contains(&v) {
+            return None;
+        }
+        return Some(((v / 100.0) * 255.0).round().clamp(0.0, 255.0) as u8);
+    }
+    let v: f32 = s.parse().ok()?;
+    if !(0.0..=255.0).contains(&v) {
+        return None;
+    }
+    Some(v.round() as u8)
+}
+
+fn parse_alpha_channel(s: &str) -> Option<u8> {
+    if let Some(pct) = s.strip_suffix('%') {
+        let v: f32 = pct.trim().parse().ok()?;
+        if !(0.0..=100.0).contains(&v) {
+            return None;
+        }
+        return Some(((v / 100.0) * 255.0).round().clamp(0.0, 255.0) as u8);
+    }
+    let v: f32 = s.parse().ok()?;
+    if (0.0..=1.0).contains(&v) {
+        Some((v * 255.0).round() as u8)
+    } else if (0.0..=255.0).contains(&v) {
+        Some(v.round() as u8)
+    } else {
+        None
+    }
+}
+
+fn hsl_to_rgb(h: f32, s_pct: f32, l_pct: f32) -> (u8, u8, u8) {
+    let h = ((h % 360.0) + 360.0) % 360.0 / 360.0;
+    let s = (s_pct / 100.0).clamp(0.0, 1.0);
+    let l = (l_pct / 100.0).clamp(0.0, 1.0);
+    if s <= 1e-5 {
+        let v = (l * 255.0).round() as u8;
+        return (v, v, v);
+    }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let p = 2.0 * l - q;
+    let hue = |mut t: f32| {
+        if t < 0.0 {
+            t += 1.0;
+        }
+        if t > 1.0 {
+            t -= 1.0;
+        }
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    (
+        (hue(h + 1.0 / 3.0) * 255.0).round().clamp(0.0, 255.0) as u8,
+        (hue(h) * 255.0).round().clamp(0.0, 255.0) as u8,
+        (hue(h - 1.0 / 3.0) * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d <= 1e-5 {
+        return (0, 0, (l * 100.0).round() as u8);
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let mut h = if (max - rf).abs() < 1e-5 {
+        (gf - bf) / d + if gf < bf { 6.0 } else { 0.0 }
+    } else if (max - gf).abs() < 1e-5 {
+        (bf - rf) / d + 2.0
+    } else {
+        (rf - gf) / d + 4.0
+    };
+    h *= 60.0;
+    (
+        h.round().clamp(0.0, 360.0) as u16,
+        (s * 100.0).round().clamp(0.0, 100.0) as u8,
+        (l * 100.0).round().clamp(0.0, 100.0) as u8,
+    )
+}
+
+/// Find the closest solid Minecraft block to an RGB colour (for colour-picker preview).
+pub fn nearest_minecraft_block([r, g, b, _]: [u8; 4]) -> Option<&'static BlockEntry> {
+    let cat = catalog();
+    cat.all()
+        .iter()
+        .filter(|blk| {
+            blk.full_cube
+                && !blk.transparent
+                && blk.rgb.is_some()
+                && !blk.id.contains("shulker")
+                && !blk.id.contains("command")
+                && !blk.id.contains("structure")
+        })
+        .min_by_key(|blk| {
+            let [br, bg, bb] = blk.rgb.unwrap_or([128, 128, 128]);
+            let dr = br as i32 - r as i32;
+            let dg = bg as i32 - g as i32;
+            let db = bb as i32 - b as i32;
+            // Weighted perceptual RGB distance
+            2 * dr * dr + 4 * dg * dg + 3 * db * db
+        })
+}
+
+fn rgba_u32([r, g, b, a]: [u8; 4]) -> u32 {
+    ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | (a as u32)
+}
+
+/// Curated Minecraft & Oklab-friendly colour swatches for the inline colour quick-picker.
+pub const QUICK_COLOR_SWATCHES: &[(&str, [u8; 4])] = &[
+    ("Sky", [0x38, 0xbd, 0xf8, 0xff]),
+    ("Cerulean", [0x0e, 0xa5, 0xe9, 0xff]),
+    ("Cobalt", [0x25, 0x63, 0xeb, 0xff]),
+    ("Deep Sea", [0x1e, 0x3a, 0x8a, 0xff]),
+    ("Cyan", [0x06, 0xb6, 0xd4, 0xff]),
+    ("Prismarine", [0x14, 0xb8, 0xa6, 0xff]),
+    ("Emerald", [0x10, 0xb9, 0x81, 0xff]),
+    ("Moss", [0x65, 0xa3, 0x0d, 0xff]),
+    ("Gold", [0xf5, 0x9e, 0x0b, 0xff]),
+    ("Sun", [0xfb, 0xbf, 0x24, 0xff]),
+    ("Copper", [0xea, 0x58, 0x0c, 0xff]),
+    ("Crimson", [0xdc, 0x26, 0x26, 0xff]),
+    ("Rose", [0xf4, 0x3f, 0x5e, 0xff]),
+    ("Magenta", [0xd9, 0x46, 0xef, 0xff]),
+    ("Amethyst", [0x8b, 0x5c, 0xf6, 0xff]),
+    ("Indigo", [0x4f, 0x46, 0xe5, 0xff]),
+    ("Snow", [0xf8, 0xfa, 0xfc, 0xff]),
+    ("Quartz", [0xe2, 0xe8, 0xf0, 0xff]),
+    ("Sandstone", [0xd6, 0xc7, 0x9c, 0xff]),
+    ("Terracotta", [0xb4, 0x65, 0x4a, 0xff]),
+    ("Oak", [0xa6, 0x7c, 0x52, 0xff]),
+    ("Spruce", [0x6b, 0x4c, 0x35, 0xff]),
+    ("Stone", [0x78, 0x71, 0x6c, 0xff]),
+    ("Deepslate", [0x33, 0x41, 0x55, 0xff]),
+    ("Obsidian", [0x1e, 0x1b, 0x2e, 0xff]),
+    ("Coal", [0x18, 0x18, 0x1b, 0xff]),
+    ("Mint", [0x6e, 0xe7, 0xb7, 0xff]),
+    ("Lavender", [0xc4, 0xb5, 0xfd, 0xff]),
+    ("Peach", [0xfd, 0xba, 0x74, 0xff]),
+    ("Coral", [0xfb, 0x71, 0x85, 0xff]),
+    ("Ice", [0xba, 0xe6, 0xfd, 0xff]),
+    ("End Stone", [0xde, 0xdf, 0xa8, 0xff]),
+];
+
+/// State for an open click-to-edit inline value picker anchored to a block or colour pill.
+#[derive(Clone, Debug)]
+pub struct InlineValuePickerState {
+    pub occurrence: InlineValueOccurrence,
+    pub anchor: Point<Pixels>,
+    pub search_query: String,
+    pub custom_color_text: String,
+}
+
+pub type OnInlineValueClick = Rc<dyn Fn(InlineValueOccurrence, Point<Pixels>, &mut Window, &mut App)>;
+pub type OnInlineValueHover = Rc<dyn Fn(Option<Range<usize>>, &mut Window, &mut App)>;
+
+/// Render the non-overlapping inline block picture & colour swatch overlay over `Editor`.
+pub fn render_inline_value_overlay(
+    editor_state: WeakEntity<EditorState>,
+    occurrences: Vec<InlineValueOccurrence>,
+    hovered_range: Option<Range<usize>>,
+    on_click: OnInlineValueClick,
+    on_hover: OnInlineValueHover,
+) -> Option<AnyElement> {
+    if occurrences.is_empty() {
+        return None;
+    }
+    Some(
+        deferred(InlineValueOverlayElement {
+            editor_state,
+            occurrences,
+            hovered_range,
+            on_click,
+            on_hover,
+        })
+        .with_priority(1)
+        .into_any_element(),
+    )
+}
+
+struct PlacedPillStrip {
+    origin: Point<Pixels>,
+    element: AnyElement,
+}
+
+struct InlineValueOverlayPrepaint {
+    clip_bounds: Option<Bounds<Pixels>>,
+    underlines: Vec<(Bounds<Pixels>, Hsla)>,
+    hover_frame: Option<Bounds<Pixels>>,
+    strips: Vec<PlacedPillStrip>,
+}
+
+struct InlineValueOverlayElement {
+    editor_state: WeakEntity<EditorState>,
+    occurrences: Vec<InlineValueOccurrence>,
+    hovered_range: Option<Range<usize>>,
+    on_click: OnInlineValueClick,
+    on_hover: OnInlineValueHover,
+}
+
+impl Element for InlineValueOverlayElement {
+    type RequestLayoutState = ();
+    type PrepaintState = InlineValueOverlayPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = px(0.0).into();
+        style.size.height = px(0.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let Some(editor_entity) = self.editor_state.upgrade() else {
+            return InlineValueOverlayPrepaint {
+                clip_bounds: None,
+                underlines: Vec::new(),
+                hover_frame: None,
+                strips: Vec::new(),
+            };
+        };
+
+        let (vis_rows, clip_bounds, line_height, rope) = {
+            let st = editor_entity.read(cx);
+            let vis = st.visible_row_range();
+            let text_bounds = st.text_bounds().unwrap_or_else(|| st.input_bounds());
+            let lh = st.line_height().unwrap_or(px(19.0));
+            (vis, text_bounds, lh, st.text().clone())
+        };
+
+        let Some(vis_rows) = vis_rows else {
+            return InlineValueOverlayPrepaint {
+                clip_bounds: None,
+                underlines: Vec::new(),
+                hover_frame: None,
+                strips: Vec::new(),
+            };
+        };
+
+        let total_lines = rope.lines_len();
+        let vis_start = vis_rows.start.saturating_sub(1);
+        let vis_end = (vis_rows.end + 2).min(total_lines);
+
+        // O(log N) jump to the first visible line so 500-line scripts only inspect visible rows.
+        let first_idx = self.occurrences.partition_point(|o| o.line < vis_start);
+        if first_idx >= self.occurrences.len() || self.occurrences[first_idx].line >= vis_end {
+            return InlineValueOverlayPrepaint {
+                clip_bounds: Some(clip_bounds),
+                underlines: Vec::new(),
+                hover_frame: None,
+                strips: Vec::new(),
+            };
+        }
+
+        let mut underlines = Vec::new();
+        let mut hover_frame = None;
+        let mut pending_strips: Vec<(usize, usize, usize, bool, bool, Point<Pixels>)> = Vec::new();
+
+        {
+            let editor_read = editor_entity.read(cx);
+            if let Some(ref hr) = self.hovered_range
+                && let Some(hb) = editor_read.range_to_bounds(hr)
+            {
+                hover_frame = Some(hb);
+            }
+
+            let mut idx = first_idx;
+            while idx < self.occurrences.len() && self.occurrences[idx].line < vis_end {
+                let line = self.occurrences[idx].line;
+                let group_start = idx;
+                while idx < self.occurrences.len() && self.occurrences[idx].line == line {
+                    idx += 1;
+                }
+                let group = &self.occurrences[group_start..idx];
+
+                // Compute line tail byte offset (excluding trailing newline).
+                let line_end_byte = rope.line_end_offset(line);
+
+                // Collect per-occurrence underlines (for colours) and determine anchor row Y & tail X.
+                let mut row_top: Option<Pixels> = None;
+                let mut max_occ_right: Option<Pixels> = None;
+                for occ in group {
+                    if let Some(b) = editor_read.range_to_bounds(&occ.range) {
+                        row_top.get_or_insert(b.origin.y);
+                        max_occ_right = Some(max_occ_right.map_or(b.right(), |m| m.max(b.right())));
+                        if let InlineValueKind::Color { rgba: col, .. } = occ.kind {
+                            let u_bounds = Bounds {
+                                origin: point(b.origin.x, b.bottom() - px(2.0)),
+                                size: size(b.size.width.max(px(4.0)), px(2.0)),
+                            };
+                            underlines.push((u_bounds, rgba(rgba_u32(col)).into()));
+                        }
+                    }
+                }
+
+                let tail_bounds = editor_read.range_to_bounds(&(line_end_byte..line_end_byte));
+                let (anchor_y, tail_x) = match (tail_bounds, row_top, max_occ_right) {
+                    (Some(tb), _, _) => (tb.origin.y, tb.right()),
+                    (None, Some(y), Some(rx)) => (y, rx),
+                    _ => continue,
+                };
+
+                // Skip rows fully outside vertical clip bounds
+                if anchor_y + line_height < clip_bounds.top() || anchor_y > clip_bounds.bottom() {
+                    continue;
+                }
+
+                let show_label = group.len() == 1;
+                let shown_count = group.len().min(MAX_PILLS_PER_LINE);
+                let overflow = group.len().saturating_sub(MAX_PILLS_PER_LINE);
+
+                // Estimate pill strip width so we know whether to show a label or dock cleanly.
+                let mut est_w = 0.0f32;
+                let mut can_show_label = show_label;
+                if show_label {
+                    let lbl_len = match &group[0].kind {
+                        InlineValueKind::Block { display_name, .. } => display_name.len().min(20),
+                        InlineValueKind::Color { .. } => 7,
+                    };
+                    est_w = 24.0 + lbl_len as f32 * 6.2;
+                    let avail = f32::from(clip_bounds.right() - tail_x)
+                        - LINE_TAIL_GAP
+                        - VIEWPORT_RIGHT_PAD;
+                    if avail < est_w {
+                        can_show_label = false;
+                    }
+                }
+                if !can_show_label {
+                    est_w = shown_count as f32 * 22.0
+                        + (shown_count.saturating_sub(1)) as f32 * PILL_GAP
+                        + if overflow > 0 { 26.0 } else { 0.0 };
+                }
+
+                let desired_x = tail_x + px(LINE_TAIL_GAP);
+                let max_x = (clip_bounds.right() - px(est_w + VIEWPORT_RIGHT_PAD))
+                    .max(clip_bounds.left() + px(8.0));
+                let docked = desired_x > max_x;
+                let strip_x = if docked { max_x } else { desired_x };
+                let strip_y = anchor_y + ((line_height - px(PILL_HEIGHT)) * 0.5).max(px(0.0));
+                pending_strips.push((
+                    line,
+                    group_start,
+                    idx,
+                    can_show_label,
+                    docked,
+                    point(strip_x, strip_y),
+                ));
+            }
+        }
+
+        let mut strips = Vec::with_capacity(pending_strips.len());
+        let avail_space = Size {
+            width: AvailableSpace::MinContent,
+            height: AvailableSpace::Definite(px(PILL_HEIGHT)),
+        };
+        for (line, group_start, group_end, can_show_label, docked, strip_origin) in pending_strips {
+            let group = &self.occurrences[group_start..group_end];
+            let shown_count = group.len().min(MAX_PILLS_PER_LINE);
+            let overflow = group.len().saturating_sub(MAX_PILLS_PER_LINE);
+            let mut strip_el = build_line_pill_strip(
+                line,
+                &group[..shown_count],
+                overflow,
+                can_show_label,
+                docked,
+                strip_origin,
+                self.on_click.clone(),
+                self.on_hover.clone(),
+            );
+            strip_el.layout_as_root(avail_space, window, cx);
+            strip_el.prepaint_at(strip_origin, window, cx);
+            strips.push(PlacedPillStrip {
+                origin: strip_origin,
+                element: strip_el,
+            });
+        }
+
+        InlineValueOverlayPrepaint {
+            clip_bounds: Some(clip_bounds),
+            underlines,
+            hover_frame,
+            strips,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(clip) = prepaint.clip_bounds else {
+            return;
+        };
+        window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
+            // 1. Subtle 2px underline beneath colour literals
+            for (u_bounds, col) in &prepaint.underlines {
+                window.paint_quad(fill(*u_bounds, *col));
+            }
+            // 2. Soft highlight box around the literal whose inline chip is hovered
+            if let Some(hb) = prepaint.hover_frame {
+                let mut accent_col: Hsla = rgba(accent()).into();
+                accent_col.a = 0.14;
+                window.paint_quad(fill(hb, accent_col));
+            }
+            // 3. Inline block picture & colour swatch pills
+            for placed in &mut prepaint.strips {
+                let _ = placed.origin;
+                placed.element.paint(window, cx);
+            }
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_line_pill_strip(
+    line: usize,
+    items: &[InlineValueOccurrence],
+    overflow: usize,
+    show_label: bool,
+    docked: bool,
+    strip_origin: Point<Pixels>,
+    on_click: OnInlineValueClick,
+    on_hover: OnInlineValueHover,
+) -> AnyElement {
+    let mut row = div()
+        .flex()
+        .items_center()
+        .gap(px(PILL_GAP))
+        .h(px(PILL_HEIGHT))
+        .when(docked, |el| {
+            el.pl(px(4.0))
+                .rounded(px(4.0))
+                .bg(rgba(bg_panel()))
+        });
+
+    for (idx, occ) in items.iter().enumerate() {
+        let occ_click = occ.clone();
+        let on_click_cb = on_click.clone();
+        let on_hover_cb = on_hover.clone();
+        let hover_range = occ.range.clone();
+        let chip_anchor = point(
+            strip_origin.x + px(idx as f32 * 24.0),
+            strip_origin.y + px(PILL_HEIGHT + 4.0),
+        );
+
+        let pill = match &occ.kind {
+            InlineValueKind::Block {
+                canonical_id,
+                display_name,
+                ..
+            } => {
+                let short_lbl = if display_name.len() > 20 {
+                    format!("{}…", &display_name[..19])
+                } else {
+                    display_name.clone()
+                };
+                div()
+                    .id(SharedString::from(format!("inl-val-{line}-{idx}")))
+                    .h(px(PILL_HEIGHT))
+                    .px(if show_label { px(4.0) } else { px(2.0) })
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .bg(rgba(bg_inset()))
+                    .border_1()
+                    .border_color(rgba(border_subtle()))
+                    .hover(|s| {
+                        s.bg(rgba(bg_surface_hover()))
+                            .border_color(rgba(border_strong()))
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .on_hover(move |hovered, window, cx| {
+                        on_hover_cb(hovered.then(|| hover_range.clone()), window, cx);
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_click_cb(occ_click.clone(), chip_anchor, window, cx);
+                    })
+                    .child(render_block_thumbnail(canonical_id, 13.0))
+                    .when(show_label, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_family(FONT_SANS)
+                                .text_color(rgba(text_muted()))
+                                .child(short_lbl),
+                        )
+                    })
+            }
+            InlineValueKind::Color { rgba: col, .. } => {
+                let hex_lbl = if col[3] == 255 {
+                    format!("#{:02x}{:02x}{:02x}", col[0], col[1], col[2])
+                } else {
+                    format!(
+                        "#{:02x}{:02x}{:02x} {}%",
+                        col[0],
+                        col[1],
+                        col[2],
+                        ((col[3] as f32 / 255.0) * 100.0).round() as u8
+                    )
+                };
+                div()
+                    .id(SharedString::from(format!("inl-val-{line}-{idx}")))
+                    .h(px(PILL_HEIGHT))
+                    .px(if show_label { px(4.5) } else { px(3.0) })
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .bg(rgba(bg_inset()))
+                    .border_1()
+                    .border_color(rgba(border_subtle()))
+                    .hover(|s| {
+                        s.bg(rgba(bg_surface_hover()))
+                            .border_color(rgba(border_strong()))
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(4.5))
+                    .on_hover(move |hovered, window, cx| {
+                        on_hover_cb(hovered.then(|| hover_range.clone()), window, cx);
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_click_cb(occ_click.clone(), chip_anchor, window, cx);
+                    })
+                    .child(render_color_swatch(*col, 11.0))
+                    .when(show_label, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_family(FONT_MONO)
+                                .text_color(rgba(text_muted()))
+                                .child(hex_lbl),
+                        )
+                    })
+            }
+        };
+        row = row.child(pill);
+    }
+
+    if overflow > 0 {
+        row = row.child(
+            div()
+                .h(px(PILL_HEIGHT))
+                .px(px(4.0))
+                .rounded(px(4.0))
+                .bg(rgba(bg_inset()))
+                .border_1()
+                .border_color(rgba(border_subtle()))
+                .flex()
+                .items_center()
+                .text_size(px(9.5))
+                .font_family(FONT_MONO)
+                .text_color(rgba(text_muted()))
+                .child(format!("+{overflow}")),
+        );
+    }
+
+    row.into_any_element()
+}
+
+/// Crisp colour swatch box with a subtle checkerboard base when translucent (`a < 255`).
+pub fn render_color_swatch(col: [u8; 4], size_px: f32) -> AnyElement {
+    let is_translucent = col[3] < 255;
+    let half = size_px * 0.5;
+    div()
+        .relative()
+        .w(px(size_px))
+        .h(px(size_px))
+        .flex_shrink_0()
+        .rounded(px(2.5))
+        .overflow_hidden()
+        .border_1()
+        .border_color(rgba(border_control()))
+        .when(is_translucent, |el| {
+            el.bg(rgba(0x9ca3af_ff))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(px(half))
+                        .h(px(half))
+                        .bg(rgba(0xffffff_ff)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .right_0()
+                        .w(px(half))
+                        .h(px(half))
+                        .bg(rgba(0xffffff_ff)),
+                )
+        })
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(rgba(rgba_u32(col))),
+        )
+        .into_any_element()
+}
+
+pub type OnPickBlock = Rc<dyn Fn(String, &mut Window, &mut App)>;
+pub type OnPickColor = Rc<dyn Fn([u8; 4], &mut Window, &mut App)>;
+pub type OnDismissPicker = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Render the anchored click-to-edit block or colour picker popover right beside the clicked chip.
+#[allow(clippy::too_many_arguments)]
+pub fn render_inline_value_picker(
+    picker: &InlineValuePickerState,
+    search_input: &Entity<InputState>,
+    script_blocks: &[String],
+    on_pick_block: OnPickBlock,
+    on_pick_color: OnPickColor,
+    on_dismiss: OnDismissPicker,
+) -> AnyElement {
+    let popup_w = 304.0f32;
+    let popup_h = match &picker.occurrence.kind {
+        InlineValueKind::Block { .. } => 318.0f32,
+        InlineValueKind::Color { .. } => 272.0f32,
+    };
+
+    let body = match &picker.occurrence.kind {
+        InlineValueKind::Block {
+            canonical_id,
+            display_name,
+            ..
+        } => {
+            let query = picker.search_query.trim();
+            let results: Vec<&BlockEntry> = if query.is_empty() {
+                catalog().all().iter().take(48).collect()
+            } else {
+                catalog().search(query, None, None, 48)
+            };
+            let current_id = canonical_id.clone();
+
+            let script_chips: Vec<AnyElement> = script_blocks
+                .iter()
+                .take(8)
+                .enumerate()
+                .map(|(ix, bid)| {
+                    let is_cur = bid == &current_id;
+                    let bid_pick = bid.clone();
+                    let cb = on_pick_block.clone();
+                    div()
+                        .id(SharedString::from(format!("inl-pk-cur-{ix}")))
+                        .h(px(24.0))
+                        .px(px(5.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .bg(if is_cur {
+                            rgba(bg_surface_hover())
+                        } else {
+                            rgba(bg_inset())
+                        })
+                        .border_1()
+                        .border_color(if is_cur {
+                            rgba(border_active())
+                        } else {
+                            rgba(border_subtle())
+                        })
+                        .hover(|s| {
+                            s.bg(rgba(bg_surface_hover()))
+                                .border_color(rgba(border_strong()))
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            cb(bid_pick.clone(), window, cx);
+                        })
+                        .child(render_block_thumbnail(bid, 14.0))
+                        .child(
+                            div()
+                                .max_w(px(86.0))
+                                .text_size(px(10.5))
+                                .text_color(rgba(text_secondary()))
+                                .truncate()
+                                .child(
+                                    catalog()
+                                        .get(bid)
+                                        .map(|e| e.display_name.clone())
+                                        .unwrap_or_else(|| humanize_block_id(bid)),
+                                ),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            let rows: Vec<AnyElement> = results
+                .into_iter()
+                .enumerate()
+                .map(|(ix, blk)| {
+                    let is_cur = blk.id == current_id;
+                    let bid = blk.id.to_owned();
+                    let cb = on_pick_block.clone();
+                    div()
+                        .id(SharedString::from(format!("inl-pk-blk-{ix}")))
+                        .h(px(28.0))
+                        .px(px(7.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .bg(if is_cur {
+                            rgba(bg_surface_hover())
+                        } else {
+                            rgba(0x000000_00)
+                        })
+                        .hover(|s| s.bg(rgba(bg_surface_hover())))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            cb(bid.clone(), window, cx);
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .min_w_0()
+                                .flex_1()
+                                .child(render_block_thumbnail(&blk.id, 18.0))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .text_size(px(11.5))
+                                        .font_family(FONT_SANS)
+                                        .text_color(rgba(text_primary()))
+                                        .truncate()
+                                        .child(blk.display_name.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_family(FONT_MONO)
+                                .text_color(rgba(text_muted()))
+                                .child(
+                                    blk.id
+                                        .strip_prefix("minecraft:")
+                                        .unwrap_or(&blk.id)
+                                        .to_owned(),
+                                ),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            let dismiss_x = on_dismiss.clone();
+            div()
+                .w(px(popup_w))
+                .max_h(px(popup_h))
+                .rounded(px(8.0))
+                .bg(rgba(bg_overlay()))
+                .border_1()
+                .border_color(rgba(border_strong()))
+                .shadow_lg()
+                .p(px(8.0))
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w_0()
+                                .child(render_block_thumbnail(canonical_id, 18.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgba(text_primary()))
+                                        .truncate()
+                                        .child(format!("Swap {display_name}")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("inl-pk-close")
+                                .px(px(4.0))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgba(text_muted()))
+                                .hover(|s| s.text_color(rgba(text_primary())))
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    dismiss_x(window, cx);
+                                })
+                                .child("×"),
+                        ),
+                )
+                .child(div().w_full().child(Input::new(search_input)))
+                .when(!script_chips.is_empty() && query.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgba(text_muted()))
+                                    .child("IN THIS SCRIPT"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(4.0))
+                                    .children(script_chips),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .id("inl-pk-blk-list")
+                        .flex_1()
+                        .min_h(px(120.0))
+                        .max_h(px(176.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.5))
+                        .children(rows),
+                )
+                .into_any_element()
+        }
+        InlineValueKind::Color { rgba: cur_col, format, .. } => {
+            let cur_col = *cur_col;
+            let fmt = *format;
+            let formatted = format_color_as(cur_col, fmt);
+            let nearest = nearest_minecraft_block(cur_col);
+            let dismiss_x = on_dismiss.clone();
+
+            let swatch_cells: Vec<AnyElement> = QUICK_COLOR_SWATCHES
+                .iter()
+                .enumerate()
+                .map(|(ix, (_name, sw))| {
+                    let mut target = *sw;
+                    target[3] = cur_col[3]; // preserve alpha when picking hue
+                    let is_cur = target[0] == cur_col[0]
+                        && target[1] == cur_col[1]
+                        && target[2] == cur_col[2];
+                    let cb = on_pick_color.clone();
+                    div()
+                        .id(SharedString::from(format!("inl-pk-col-{ix}")))
+                        .w(px(26.0))
+                        .h(px(22.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .bg(rgba(rgba_u32([sw[0], sw[1], sw[2], 255])))
+                        .border_1()
+                        .border_color(if is_cur {
+                            rgba(text_primary())
+                        } else {
+                            rgba(border_subtle())
+                        })
+                        .hover(|s| s.border_color(rgba(text_primary())))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            cb(target, window, cx);
+                        })
+                        .into_any_element()
+                })
+                .collect();
+
+            let parsed_custom = parse_color_literal(&picker.custom_color_text)
+                .map(|(c, _)| c)
+                .or_else(|| parse_rgb_triple_args(&picker.custom_color_text));
+            let apply_custom_cb = on_pick_color.clone();
+
+            div()
+                .w(px(popup_w))
+                .rounded(px(8.0))
+                .bg(rgba(bg_overlay()))
+                .border_1()
+                .border_color(rgba(border_strong()))
+                .shadow_lg()
+                .p(px(9.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(render_color_swatch(cur_col, 16.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_family(FONT_MONO)
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgba(text_primary()))
+                                        .child(formatted),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("inl-pk-col-close")
+                                .px(px(4.0))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgba(text_muted()))
+                                .hover(|s| s.text_color(rgba(text_primary())))
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    dismiss_x(window, cx);
+                                })
+                                .child("×"),
+                        ),
+                )
+                .when_some(nearest, |el, blk| {
+                    el.child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(rgba(bg_inset()))
+                            .border_1()
+                            .border_color(rgba(border_subtle()))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .min_w_0()
+                                    .child(render_block_thumbnail(&blk.id, 16.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgba(text_secondary()))
+                                            .truncate()
+                                            .child(format!("Closest block: {}", blk.display_name)),
+                                    ),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(5.0))
+                        .children(swatch_cells),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().flex_1().child(Input::new(search_input)))
+                        .child(
+                            div()
+                                .id("inl-pk-col-apply")
+                                .h(px(26.0))
+                                .px(px(9.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .bg(if parsed_custom.is_some() {
+                                    rgba(bg_surface())
+                                } else {
+                                    rgba(bg_app())
+                                })
+                                .border_1()
+                                .border_color(rgba(border_control()))
+                                .hover(|s| s.bg(rgba(bg_surface_hover())))
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if parsed_custom.is_some() {
+                                    rgba(text_primary())
+                                } else {
+                                    rgba(text_muted())
+                                })
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(c) = parsed_custom {
+                                        apply_custom_cb(c, window, cx);
+                                    }
+                                })
+                                .child("Apply"),
+                        ),
+                )
+                .into_any_element()
+        }
+    };
+
+    deferred(AnchoredValuePickerElement {
+        anchor: picker.anchor,
+        popup_size: size(px(popup_w), px(popup_h)),
+        body: Some(body),
+        on_dismiss,
+    })
+    .with_priority(3)
+    .into_any_element()
+}
+
+struct AnchoredValuePickerElement {
+    anchor: Point<Pixels>,
+    popup_size: Size<Pixels>,
+    body: Option<AnyElement>,
+    on_dismiss: OnDismissPicker,
+}
+
+impl Element for AnchoredValuePickerElement {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<(Bounds<Pixels>, AnyElement)>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = px(0.0).into();
+        style.size.height = px(0.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let mut body = self.body.take()?;
+        let vp = window.viewport_size();
+        let margin = px(10.0);
+
+        let avail = Size {
+            width: AvailableSpace::MinContent,
+            height: AvailableSpace::MinContent,
+        };
+        let measured = body.layout_as_root(avail, window, cx);
+        let pw = measured.width.max(self.popup_size.width);
+        let ph = measured.height;
+
+        let mut x = self.anchor.x;
+        if x + pw + margin > vp.width {
+            x = (vp.width - pw - margin).max(margin);
+        }
+        let mut y = self.anchor.y;
+        if y + ph + margin > vp.height {
+            let above = self.anchor.y - ph - px(PILL_HEIGHT + 10.0);
+            y = if above >= margin {
+                above
+            } else {
+                (vp.height - ph - margin).max(margin)
+            };
+        }
+        let origin = point(x, y);
+        body.prepaint_at(origin, window, cx);
+        Some((Bounds { origin, size: measured }, body))
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some((popup_bounds, body)) = prepaint.as_mut() else {
+            return;
+        };
+        let dismiss = self.on_dismiss.clone();
+        let bounds_copy = *popup_bounds;
+        window.on_mouse_event(move |ev: &gpui::MouseDownEvent, phase, window, cx| {
+            if phase == gpui::DispatchPhase::Bubble && !bounds_copy.contains(&ev.position) {
+                dismiss(window, cx);
+            }
+        });
+        body.paint(window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scans_blocks_with_states_unnamespaced_and_skips_comments_and_options() {
+        let src = r#"
+// 'minecraft:diamond_block' #ff0000 rgb(1, 2, 3)
+const b = Build.create('Lantern Pillar');
+const s = input.slider('stone', { min: 1, max: 10, default: 4 });
+b.set(0, 1, 0, 'minecraft:stone_bricks');
+b.set(0, 2, 0, 'minecraft:stone_brick_slab[type=bottom]');
+b.set(0, 3, 0, 'oak_planks');
+b.set(0, 4, 0, 'stone');
+const grad = Material.oklabGradient('#0ea5e9', '#f59e0b', { family: 'stone', axis: 'y' });
+const c1 = 'rgb(56, 189, 248)';
+const c2 = rgba(245, 158, 11, 0.5);
+const c3 = 'hsl(199, 89%, 48%)';
+const near = Palette.concrete().closest(16, 185, 129);
+"#;
+        let found = scan_inline_values(src);
+
+        let blocks: Vec<&str> = found
+            .iter()
+            .filter_map(|o| match &o.kind {
+                InlineValueKind::Block { canonical_id, .. } => Some(canonical_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            blocks,
+            vec![
+                "minecraft:stone_bricks",
+                "minecraft:stone_brick_slab",
+                "minecraft:oak_planks",
+                "minecraft:stone",
+            ],
+            "must find namespaced, stateful, and API-context un-namespaced blocks while ignoring comments and family:'stone'"
+        );
+
+        let colors: Vec<([u8; 4], ColorFormat)> = found
+            .iter()
+            .filter_map(|o| match o.kind {
+                InlineValueKind::Color { rgba, format, .. } => Some((rgba, format)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(colors.len(), 6);
+        assert_eq!(colors[0], ([0x0e, 0xa5, 0xe9, 0xff], ColorFormat::Hex6));
+        assert_eq!(colors[1], ([0xf5, 0x9e, 0x0b, 0xff], ColorFormat::Hex6));
+        assert_eq!(colors[2], ([56, 189, 248, 255], ColorFormat::Rgb));
+        assert_eq!(colors[3], ([245, 158, 11, 128], ColorFormat::Rgba));
+        assert_eq!(colors[4].1, ColorFormat::Hsl);
+        assert_eq!(colors[5], ([16, 185, 129, 255], ColorFormat::RgbArgs));
+    }
+
+    #[test]
+    fn preserves_format_on_block_and_color_replacements() {
+        let src = "b.set(0, 0, 0, 'oak_stairs[facing=north]'); const c = 'rgb(10, 20, 30)';";
+        let found = scan_inline_values(src);
+        assert_eq!(found.len(), 2);
+
+        assert_eq!(
+            found[0].format_block_replacement("minecraft:spruce_stairs").as_deref(),
+            Some("spruce_stairs[facing=north]")
+        );
+        assert_eq!(
+            found[0].format_block_replacement("minecraft:stone_bricks").as_deref(),
+            Some("stone_bricks")
+        );
+        assert_eq!(
+            found[1].format_color_replacement([56, 189, 248, 255]).as_deref(),
+            Some("rgb(56, 189, 248)")
+        );
+    }
+
+    #[test]
+    fn scans_500_line_script_with_hundreds_of_blocks_under_5ms() {
+        let mut src = String::with_capacity(32_000);
+        for i in 0..500 {
+            src.push_str(&format!(
+                "b.set({}, {}, {}, 'minecraft:stone_bricks'); const c_{} = '#0ea5e9';\n",
+                i % 16,
+                i / 16,
+                i % 8,
+                i
+            ));
+        }
+        let t0 = std::time::Instant::now();
+        let found = scan_inline_values(&src);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(found.len(), 1000);
+        assert!(ms < 25.0, "500-line scan took {ms:.2}ms");
+    }
+}

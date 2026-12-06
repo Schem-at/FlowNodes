@@ -8,6 +8,8 @@ pub mod dock;
 pub mod flow_doc;
 pub mod host;
 pub mod icons;
+pub mod inline_values;
+pub mod node_focus;
 pub mod projection;
 pub mod runner;
 pub mod theme;

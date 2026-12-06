@@ -47,6 +47,15 @@ use crate::flow_doc::{
 };
 use crate::host::{InitialContext, SampleEntry, is_web};
 use crate::icons::{StudioIcon, icon};
+use crate::inline_values::{
+    InlineValueCache, InlineValueKind, InlineValueOccurrence, InlineValuePickerState,
+    format_color_as, parse_color_literal, render_color_swatch, render_inline_value_overlay,
+    render_inline_value_picker,
+};
+use crate::node_focus::{
+    NodeInputSlot, RunScope, build_node_focused_flow, format_upstream_port_summary,
+    inspect_node_inputs, is_multi_node_flow,
+};
 #[cfg(target_arch = "wasm32")]
 use crate::host::{FileInputPayload, PickedFile};
 use crate::projection::{
@@ -98,6 +107,11 @@ pub struct FlowStudioView {
     // Editor & Inspector inputs
     code_input: Entity<EditorState>,
     completion_popup: StudioCompletionState,
+    inline_values: InlineValueCache,
+    hovered_inline_range: Option<std::ops::Range<usize>>,
+    inline_picker: Option<InlineValuePickerState>,
+    inline_picker_input: Entity<InputState>,
+    diag_generation: u64,
     last_code_snapshot: String,
     _keystroke_interceptor: gpui::Subscription,
     editor_node_ctx: Arc<RwLock<EditorNodeContext>>,
@@ -136,6 +150,8 @@ pub struct FlowStudioView {
     block_search_query: String,
     suppress_editor_sync: bool,
     // Studio UI state
+    run_scope: RunScope,
+    node_port_overrides: HashMap<(String, String), Value>,
     run_inputs_collapsed: bool,
     fp_immersive_mode: bool,
     fp_inputs_open: bool,
@@ -306,6 +322,8 @@ impl FlowStudioView {
             cx.new(|cx| InputState::new(window, cx).placeholder("Search nodes..."));
         let goto_line_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Line number (e.g. 42)"));
+        let inline_picker_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search blocks or #hex / rgb(...)"));
 
         cx.subscribe_in(
             &goto_line_input,
@@ -413,7 +431,9 @@ impl FlowStudioView {
             }
             if matches!(event, InputEvent::Change) {
                 if this.suppress_editor_sync {
-                    this.last_code_snapshot = input.read(cx).value().to_string();
+                    let cur_val = input.read(cx).value().to_string();
+                    this.inline_values.update(&cur_val);
+                    this.last_code_snapshot = cur_val;
                     this.completion_popup.close();
                     return;
                 }
@@ -421,12 +441,60 @@ impl FlowStudioView {
                     let ed = input.read(cx);
                     (ed.value().to_string(), ed.cursor())
                 };
+                this.inline_picker = None;
+                this.hovered_inline_range = None;
+                this.inline_values.update(&updated);
                 if this.flush_code_editor_to_flow(cx) {
                     this.schedule_auto_run_with_delay(Duration::from_millis(550), cx);
                 }
                 this.refresh_code_completions_after_edit(&updated, cursor, cx);
             }
         })
+        .detach();
+
+        cx.subscribe_in(
+            &inline_picker_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let q = input.read(cx).value().to_string();
+                    if let Some(picker) = this.inline_picker.as_mut() {
+                        match &picker.occurrence.kind {
+                            InlineValueKind::Block { .. } => picker.search_query = q,
+                            InlineValueKind::Color { .. } => picker.custom_color_text = q,
+                        }
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    let q = input.read(cx).value().trim().to_owned();
+                    let kind = this.inline_picker.as_ref().map(|p| p.occurrence.kind.clone());
+                    match kind {
+                        Some(InlineValueKind::Block { .. }) => {
+                            let target = if q.is_empty() {
+                                catalog().all().first().map(|b| b.id.to_owned())
+                            } else {
+                                catalog()
+                                    .search(&q, None, None, 1)
+                                    .into_iter()
+                                    .next()
+                                    .map(|b| b.id.to_owned())
+                            };
+                            if let Some(bid) = target {
+                                this.apply_inline_block_pick(bid, window, cx);
+                            }
+                        }
+                        Some(InlineValueKind::Color { .. }) => {
+                            if let Some((col, _)) = parse_color_literal(&q) {
+                                this.apply_inline_color_pick(col, window, cx);
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                _ => {}
+            },
+        )
         .detach();
 
         cx.subscribe(&block_search_input, |this, input, event: &InputEvent, cx| {
@@ -801,6 +869,11 @@ impl FlowStudioView {
             return_from_code_preset: None,
             code_input,
             completion_popup: StudioCompletionState::new(),
+            inline_values: InlineValueCache::default(),
+            hovered_inline_range: None,
+            inline_picker: None,
+            inline_picker_input,
+            diag_generation: 0,
             last_code_snapshot: String::new(),
             _keystroke_interceptor,
             editor_node_ctx,
@@ -838,6 +911,8 @@ impl FlowStudioView {
             field_name_error: None,
             block_search_query: String::new(),
             suppress_editor_sync: false,
+            run_scope: RunScope::Flow,
+            node_port_overrides: HashMap::new(),
             run_inputs_collapsed: false,
             fp_immersive_mode: false,
             fp_inputs_open: true,
@@ -1176,6 +1251,28 @@ impl FlowStudioView {
         });
     }
 
+    /// Run diagnostics immediately on short scripts and debounce briefly on long scripts
+    /// (> 80 lines) so rapid typing in a 500-line file stays completely lag-free.
+    fn schedule_code_diagnostics(&mut self, line_count: usize, cx: &mut Context<Self>) {
+        self.diag_generation = self.diag_generation.wrapping_add(1);
+        if line_count <= 80 {
+            self.refresh_code_diagnostics(cx);
+            return;
+        }
+        let diag_gen = self.diag_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            let _ = this.update(cx, |studio, cx| {
+                if studio.diag_generation == diag_gen {
+                    studio.refresh_code_diagnostics(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn apply_workspace_preset(
         &mut self,
         preset: WorkspacePreset,
@@ -1211,6 +1308,27 @@ impl FlowStudioView {
         });
         if preset == WorkspacePreset::Code {
             self.ensure_active_code_node(window, cx);
+            if is_multi_node_flow(&self.flow) {
+                self.run_scope = RunScope::Node;
+                let active_id = self.editing_code_node.clone();
+                let already_ran_node = self.last_run.as_ref().is_some_and(|r| {
+                    r.run_scope == RunScope::Node && r.focused_node_id == active_id
+                });
+                if !already_ran_node && self.auto_run {
+                    self.selected_output_key = None;
+                    self.schedule_auto_run_with_delay(Duration::from_millis(60), cx);
+                }
+            }
+        } else if self.run_scope == RunScope::Node {
+            self.run_scope = RunScope::Flow;
+            let was_node_run = self
+                .last_run
+                .as_ref()
+                .is_some_and(|r| r.run_scope == RunScope::Node);
+            if was_node_run && self.auto_run {
+                self.selected_output_key = None;
+                self.schedule_auto_run_with_delay(Duration::from_millis(60), cx);
+            }
         }
         cx.notify();
     }
@@ -1519,6 +1637,19 @@ impl FlowStudioView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // Escape dismisses an open inline value picker from anywhere inside the studio.
+        if self.inline_picker.is_some()
+            && keystroke.key.as_str() == "escape"
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.platform
+            && !keystroke.modifiers.alt
+        {
+            self.inline_picker = None;
+            self.hovered_inline_range = None;
+            self.code_input.update(cx, |ed, cx| ed.focus(window, cx));
+            cx.notify();
+            return true;
+        }
         if !self.code_input.focus_handle(cx).is_focused(window) {
             return false;
         }
@@ -1625,11 +1756,105 @@ impl FlowStudioView {
         self.suppress_editor_sync = prev_suppress;
 
         let updated = self.code_input.read(cx).value().to_string();
+        self.inline_values.update(&updated);
         self.last_code_snapshot = updated;
         if self.flush_code_editor_to_flow(cx) {
             self.schedule_auto_run_with_delay(Duration::from_millis(550), cx);
         }
         cx.notify();
+    }
+
+    fn open_inline_value_picker(
+        &mut self,
+        occ: InlineValueOccurrence,
+        anchor: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.completion_popup.close();
+        let initial_input = match &occ.kind {
+            InlineValueKind::Block { .. } => String::new(),
+            InlineValueKind::Color { rgba, format, .. } => format_color_as(*rgba, *format),
+        };
+        let placeholder = match &occ.kind {
+            InlineValueKind::Block { .. } => "Search blocks (Enter to swap)...",
+            InlineValueKind::Color { .. } => "#rrggbb or rgb(r, g, b)...",
+        };
+        self.inline_picker = Some(InlineValuePickerState {
+            occurrence: occ,
+            anchor,
+            search_query: String::new(),
+            custom_color_text: initial_input.clone(),
+        });
+        self.inline_picker_input.update(cx, |inp, cx| {
+            inp.set_placeholder(placeholder, window, cx);
+            inp.set_value(initial_input, window, cx);
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn replace_code_inner_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        replacement: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cur_len = self.code_input.read(cx).value().len();
+        if range.start > range.end || range.end > cur_len {
+            return;
+        }
+        let item = lsp_types::CompletionItem {
+            label: replacement.clone(),
+            insert_text: Some(replacement),
+            ..Default::default()
+        };
+        let prev_suppress = self.suppress_editor_sync;
+        self.suppress_editor_sync = true;
+        self.code_input.update(cx, |editor, cx| {
+            editor.insert_completion(&item, range, window, cx);
+            editor.focus(window, cx);
+        });
+        self.suppress_editor_sync = prev_suppress;
+
+        let updated = self.code_input.read(cx).value().to_string();
+        self.inline_values.update(&updated);
+        self.last_code_snapshot = updated;
+        if self.flush_code_editor_to_flow(cx) {
+            self.schedule_auto_run_with_delay(Duration::from_millis(120), cx);
+        }
+        cx.notify();
+    }
+
+    fn apply_inline_block_pick(
+        &mut self,
+        canonical_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(picker) = self.inline_picker.take() else {
+            return;
+        };
+        self.hovered_inline_range = None;
+        if let Some(replacement) = picker.occurrence.format_block_replacement(&canonical_id) {
+            self.replace_code_inner_range(picker.occurrence.inner_range, replacement, window, cx);
+        }
+    }
+
+    fn apply_inline_color_pick(
+        &mut self,
+        col: [u8; 4],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(picker) = self.inline_picker.take() else {
+            return;
+        };
+        self.hovered_inline_range = None;
+        if let Some(replacement) = picker.occurrence.format_color_replacement(col) {
+            self.replace_code_inner_range(picker.occurrence.inner_range, replacement, window, cx);
+        }
     }
 
     /// Synchronize the active code editor buffer into `self.flow`.
@@ -1666,10 +1891,13 @@ impl FlowStudioView {
             return false;
         }
         if let Some(node) = self.flow.find_node_mut(&node_id) {
+            let line_count = updated.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
             node.set_code(updated);
             self.mark_dirty();
-            self.refresh_code_preview(&node_id, cx);
-            self.refresh_code_diagnostics(cx);
+            if self.panel_visibility.is_visible(StudioPanelKind::Graph) {
+                self.refresh_code_preview(&node_id, cx);
+            }
+            self.schedule_code_diagnostics(line_count, cx);
             return true;
         }
         false
@@ -1762,6 +1990,9 @@ impl FlowStudioView {
             });
             self.suppress_editor_sync = false;
         }
+        self.inline_values.update(&code);
+        self.inline_picker = None;
+        self.hovered_inline_range = None;
         self.last_code_snapshot = code;
         self.completion_popup.close();
         self.refresh_code_diagnostics(cx);
@@ -1802,6 +2033,10 @@ impl FlowStudioView {
             cx.notify();
         });
         self.load_code_node_into_editor(&node_id, window, cx);
+        if is_multi_node_flow(&self.flow) {
+            self.run_scope = RunScope::Node;
+            self.selected_output_key = None;
+        }
         if self.active_preset != Some(WorkspacePreset::Code) {
             let layout = build_preset_layout(
                 WorkspacePreset::Code,
@@ -1824,6 +2059,9 @@ impl FlowStudioView {
             });
         } else {
             self.focus_panel(StudioPanelKind::Code, window, cx);
+        }
+        if is_multi_node_flow(&self.flow) && self.auto_run {
+            self.schedule_auto_run_with_delay(Duration::from_millis(40), cx);
         }
         self.code_input.update(cx, |ed, cx| ed.focus(window, cx));
         cx.notify();
@@ -1932,6 +2170,11 @@ impl FlowStudioView {
         self.code_ports_drawer_open = false;
         self.dismissed_runtime_error_gen = None;
         self.return_from_code_preset = None;
+        self.run_scope = RunScope::Flow;
+        self.node_port_overrides.clear();
+        self.inline_picker = None;
+        self.hovered_inline_range = None;
+        self.inline_values.clear();
         self.input_file_previews.clear();
         #[cfg(target_arch = "wasm32")]
         {
@@ -2751,6 +2994,55 @@ impl FlowStudioView {
         cx.notify();
     }
 
+    fn active_code_node_id(&self) -> Option<String> {
+        self.editing_code_node
+            .clone()
+            .filter(|id| {
+                self.flow
+                    .find_node(id)
+                    .is_some_and(|n| n.node_type == "code")
+            })
+            .or_else(|| {
+                self.code_nodes_ordered()
+                    .into_iter()
+                    .next()
+                    .map(|(id, _, _)| id)
+            })
+    }
+
+    fn effective_run_scope(&self) -> (RunScope, Option<String>) {
+        if is_multi_node_flow(&self.flow) && self.run_scope == RunScope::Node {
+            if let Some(id) = self.active_code_node_id() {
+                return (RunScope::Node, Some(id));
+            }
+        }
+        (RunScope::Flow, None)
+    }
+
+    fn set_run_scope(&mut self, scope: RunScope, cx: &mut Context<Self>) {
+        if self.run_scope == scope {
+            return;
+        }
+        self.run_scope = scope;
+        self.selected_output_key = None;
+        self.run_generation = self.run_generation.wrapping_add(1);
+        let run_gen = self.run_generation;
+        self.run_current_flow_with_gen(run_gen, cx);
+        cx.notify();
+    }
+
+    fn set_unwired_port_override(
+        &mut self,
+        node_id: String,
+        port_name: String,
+        val: Value,
+        cx: &mut Context<Self>,
+    ) {
+        self.node_port_overrides.insert((node_id, port_name), val);
+        self.schedule_auto_run_with_delay(Duration::from_millis(220), cx);
+        cx.notify();
+    }
+
     fn run_current_flow_with_gen(
         &mut self,
         run_gen: u64,
@@ -2764,16 +3056,36 @@ impl FlowStudioView {
         self.flush_code_editor_to_flow(cx);
         sync_graph_to_flow(&self.canvas.read(cx).graph, &self.projection, &mut self.flow);
 
-        let flow_snapshot = self.flow.clone();
+        let (scope, focus_node_id) = self.effective_run_scope();
+        let exec_flow = match (&scope, &focus_node_id) {
+            (RunScope::Node, Some(fid)) => {
+                build_node_focused_flow(&self.flow, fid, &self.node_port_overrides)
+                    .unwrap_or_else(|| self.flow.clone())
+            }
+            _ => self.flow.clone(),
+        };
+        let running_label = match (&scope, &focus_node_id) {
+            (RunScope::Node, Some(fid)) => self
+                .flow
+                .find_node(fid)
+                .map(|n| n.label())
+                .unwrap_or_else(|| exec_flow.name.clone()),
+            _ => exec_flow.name.clone(),
+        };
         self.is_running = true;
-        self.status = format!("Running {}...", flow_snapshot.name);
+        self.status = format!("Running {running_label}...");
         cx.notify();
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let task = cx
-                .background_executor()
-                .spawn(async move { run_flow_sync(&flow_snapshot, run_gen) });
+            let scope_copy = scope;
+            let focus_copy = focus_node_id.clone();
+            let task = cx.background_executor().spawn(async move {
+                let mut res = run_flow_sync(&exec_flow, run_gen);
+                res.run_scope = scope_copy;
+                res.focused_node_id = focus_copy;
+                res
+            });
 
             cx.spawn(async move |this, cx| {
                 let result = task.await;
@@ -2786,9 +3098,9 @@ impl FlowStudioView {
 
         #[cfg(target_arch = "wasm32")]
         {
-            let inputs_json = crate::host::collect_inputs_json(&flow_snapshot);
+            let inputs_json = crate::host::collect_inputs_json(&exec_flow);
             let mut file_inputs = Vec::new();
-            for node in &flow_snapshot.nodes {
+            for node in &exec_flow.nodes {
                 if node.is_field_node()
                     && let Some(field) = node.field()
                     && let Some(picked) = self.uploaded_files.get(&node.id)
@@ -2800,9 +3112,11 @@ impl FlowStudioView {
                     });
                 }
             }
+            let scope_copy = scope;
+            let focus_copy = focus_node_id.clone();
             cx.spawn(async move |this, cx| {
                 let raw = crate::host::web_run_flow_raw(
-                    &flow_snapshot,
+                    &exec_flow,
                     &inputs_json,
                     &file_inputs,
                     run_gen,
@@ -2813,7 +3127,9 @@ impl FlowStudioView {
                         studio.release_previous_run_memory(cx);
                     });
                 }
-                let result = crate::host::web_decode_run_result(&flow_snapshot, raw, run_gen);
+                let mut result = crate::host::web_decode_run_result(&exec_flow, raw, run_gen);
+                result.run_scope = scope_copy;
+                result.focused_node_id = focus_copy;
                 let _ = this.update(cx, |studio, cx| {
                     studio.apply_run_result(result, cx);
                 });
@@ -5841,6 +6157,10 @@ impl FlowStudioView {
                             cx.notify();
                         });
                         this.load_code_node_into_editor(&nid_click, window, cx);
+                        if is_multi_node_flow(&this.flow) && this.run_scope == RunScope::Node {
+                            this.selected_output_key = None;
+                            this.schedule_auto_run_with_delay(Duration::from_millis(40), cx);
+                        }
                         this.code_input.update(cx, |ed, cx| ed.focus(window, cx));
                         cx.notify();
                     }))
@@ -6764,6 +7084,66 @@ impl FlowStudioView {
             }),
         );
 
+        let studio_for_inline_click = cx.entity().downgrade();
+        let studio_for_inline_hover = cx.entity().downgrade();
+        let inline_overlay = render_inline_value_overlay(
+            self.code_input.downgrade(),
+            self.inline_values.occurrences.clone(),
+            self.hovered_inline_range.clone(),
+            Rc::new(move |occ, anchor, window, cx| {
+                if let Some(studio) = studio_for_inline_click.upgrade() {
+                    studio.update(cx, |this, cx| {
+                        this.open_inline_value_picker(occ, anchor, window, cx);
+                    });
+                }
+            }),
+            Rc::new(move |range, _window, cx| {
+                if let Some(studio) = studio_for_inline_hover.upgrade() {
+                    studio.update(cx, |this, cx| {
+                        if this.hovered_inline_range != range {
+                            this.hovered_inline_range = range;
+                            cx.notify();
+                        }
+                    });
+                }
+            }),
+        );
+
+        let studio_for_pick_blk = cx.entity().downgrade();
+        let studio_for_pick_col = cx.entity().downgrade();
+        let studio_for_pick_dismiss = cx.entity().downgrade();
+        let inline_picker_overlay = self.inline_picker.as_ref().map(|picker| {
+            render_inline_value_picker(
+                picker,
+                &self.inline_picker_input,
+                &self.inline_values.unique_script_blocks,
+                Rc::new(move |bid, window, cx| {
+                    if let Some(studio) = studio_for_pick_blk.upgrade() {
+                        studio.update(cx, |this, cx| {
+                            this.apply_inline_block_pick(bid, window, cx);
+                        });
+                    }
+                }),
+                Rc::new(move |col, window, cx| {
+                    if let Some(studio) = studio_for_pick_col.upgrade() {
+                        studio.update(cx, |this, cx| {
+                            this.apply_inline_color_pick(col, window, cx);
+                        });
+                    }
+                }),
+                Rc::new(move |window, cx| {
+                    if let Some(studio) = studio_for_pick_dismiss.upgrade() {
+                        studio.update(cx, |this, cx| {
+                            this.inline_picker = None;
+                            this.hovered_inline_range = None;
+                            this.code_input.update(cx, |ed, cx| ed.focus(window, cx));
+                            cx.notify();
+                        });
+                    }
+                }),
+            )
+        });
+
         let editor_surface = div()
             .flex_1()
             .min_h(px(120.0))
@@ -6834,7 +7214,9 @@ impl FlowStudioView {
                     .text_size(px(font_sz))
                     .h_full(),
             )
-            .children(completion_overlay);
+            .children(inline_overlay)
+            .children(completion_overlay)
+            .children(inline_picker_overlay);
 
         // Rich IDE footer
         let footer = div()
@@ -9005,13 +9387,633 @@ impl FlowStudioView {
             )
     }
 
+    /// Render all inputs of a single focused code node:
+    /// - Wired input nodes render their full interactive controls (`render_typed_field_widget`).
+    /// - Upstream code/preset nodes show live arrived-value summaries + click-to-open upstream node.
+    /// - Unwired ports show inline local-test controls so the node can be worked on in isolation.
+    fn render_focused_node_inputs(
+        &self,
+        node_id: &str,
+        cx: &Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
+        let slots = inspect_node_inputs(&self.flow, node_id);
+        let mut out = Vec::with_capacity(slots.len());
+
+        for (idx, slot) in slots.into_iter().enumerate() {
+            match slot {
+                NodeInputSlot::WiredFromInputNode {
+                    input_node_id,
+                    field,
+                    ..
+                } => {
+                    if let Some(in_node) = self.flow.find_node(&input_node_id) {
+                        out.push(
+                            self.render_typed_field_widget(
+                                &in_node.id,
+                                &field,
+                                in_node.effective_value(),
+                                in_node.is_overridden(),
+                                in_node.input_file_path(),
+                                "node-run",
+                                cx,
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                }
+                NodeInputSlot::WiredFromUpstreamNode {
+                    port_name,
+                    port_type,
+                    source_node_id,
+                    source_node_label,
+                    source_port,
+                } => {
+                    let trace_entry = self
+                        .last_run
+                        .as_ref()
+                        .and_then(|r| r.trace.get(&source_node_id));
+                    let summary = format_upstream_port_summary(trace_entry, &source_port)
+                        .unwrap_or_else(|| "Run node to inspect upstream value".to_owned());
+                    let is_cached = trace_entry
+                        .is_some_and(|t| t.status == "ok" && (t.cached || t.ms < 0.05));
+                    let src_is_code = self
+                        .flow
+                        .find_node(&source_node_id)
+                        .is_some_and(|n| n.node_type == "code");
+                    let src_id_click = source_node_id.clone();
+
+                    out.push(
+                        div()
+                            .id(SharedString::from(format!("node-in-up-{idx}-{port_name}")))
+                            .px(px(9.0))
+                            .py(px(7.0))
+                            .rounded(px(6.0))
+                            .bg(rgba(bg_inset()))
+                            .border_1()
+                            .border_color(rgba(border_subtle()))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .flex_shrink_0()
+                                                    .rounded_full()
+                                                    .bg(rgba(port_type.color_rgba())),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .font_family(FONT_MONO)
+                                                    .text_color(rgba(text_primary()))
+                                                    .truncate()
+                                                    .child(port_name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .font_family(FONT_MONO)
+                                                    .text_color(rgba(text_muted()))
+                                                    .child(port_type.display_name()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .flex_shrink_0()
+                                            .when(is_cached, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(3.0))
+                                                        .bg(rgba(bg_panel()))
+                                                        .border_1()
+                                                        .border_color(rgba(border_subtle()))
+                                                        .text_size(px(9.5))
+                                                        .font_family(FONT_MONO)
+                                                        .text_color(rgba(semantic_ok()))
+                                                        .child("cached"),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "node-in-jump-{idx}"
+                                                    )))
+                                                    .px(px(6.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgba(bg_panel()))
+                                                    .border_1()
+                                                    .border_color(rgba(border_subtle()))
+                                                    .when(src_is_code, |el| {
+                                                        el.cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.bg(rgba(bg_surface_hover()))
+                                                                    .border_color(rgba(
+                                                                        border_strong(),
+                                                                    ))
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.enter_code_focus(
+                                                                        src_id_click.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                    })
+                                                    .text_size(px(10.0))
+                                                    .text_color(rgba(text_secondary()))
+                                                    .child(format!("← {source_node_label}")),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_family(FONT_MONO)
+                                    .text_color(rgba(text_secondary()))
+                                    .truncate()
+                                    .child(summary),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                NodeInputSlot::Unwired {
+                    port_name,
+                    port_type,
+                    default_value,
+                } => {
+                    out.push(self.render_unwired_port_control(
+                        node_id,
+                        idx,
+                        &port_name,
+                        &port_type,
+                        default_value,
+                        cx,
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// Render a compact interactive test-value control for an unwired code-node input port.
+    fn render_unwired_port_control(
+        &self,
+        node_id: &str,
+        idx: usize,
+        port_name: &str,
+        port_type: &FlowType,
+        default_value: Option<Value>,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let key = (node_id.to_owned(), port_name.to_owned());
+        let override_val = self.node_port_overrides.get(&key).cloned();
+        let is_overridden = override_val.is_some();
+        let current = override_val.or(default_value);
+
+        let nid_reset = node_id.to_owned();
+        let pname_reset = port_name.to_owned();
+
+        let control: gpui::AnyElement = match port_type {
+            FlowType::Boolean { .. } => {
+                let cur_bool = current.as_ref().and_then(|v| v.as_bool()).unwrap_or(false);
+                let nid_c = node_id.to_owned();
+                let pname_c = port_name.to_owned();
+                div()
+                    .id(SharedString::from(format!("unwired-bool-{idx}-{port_name}")))
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .bg(if cur_bool {
+                        rgba(accent_invert_bg())
+                    } else {
+                        rgba(bg_panel())
+                    })
+                    .border_1()
+                    .border_color(rgba(border_control()))
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.0))
+                    .font_family(FONT_MONO)
+                    .text_color(if cur_bool {
+                        rgba(accent_invert_text())
+                    } else {
+                        rgba(text_secondary())
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_unwired_port_override(
+                            nid_c.clone(),
+                            pname_c.clone(),
+                            Value::Bool(!cur_bool),
+                            cx,
+                        );
+                    }))
+                    .child(if cur_bool { "true" } else { "false" })
+                    .into_any_element()
+            }
+            FlowType::Number {
+                min,
+                max,
+                step,
+                integer,
+                ..
+            } => {
+                let cur_num = current.as_ref().and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let st = step.unwrap_or(1.0).max(0.1);
+                let is_int = integer.unwrap_or(false) || (st - st.round()).abs() < 1e-6;
+                let clamp = |v: f64| {
+                    let mut x = v;
+                    if let Some(lo) = min {
+                        x = x.max(*lo);
+                    }
+                    if let Some(hi) = max {
+                        x = x.min(*hi);
+                    }
+                    if is_int {
+                        Value::from(x.round() as i64)
+                    } else {
+                        Value::from((x * 100.0).round() / 100.0)
+                    }
+                };
+                let dec_val = clamp(cur_num - st);
+                let inc_val = clamp(cur_num + st);
+                let nid_d = node_id.to_owned();
+                let pname_d = port_name.to_owned();
+                let nid_i = node_id.to_owned();
+                let pname_i = port_name.to_owned();
+                let formatted = if is_int {
+                    format!("{}", cur_num.round() as i64)
+                } else {
+                    format!("{cur_num:.2}")
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("unwired-dec-{idx}-{port_name}")))
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .bg(rgba(bg_panel()))
+                            .border_1()
+                            .border_color(rgba(border_control()))
+                            .hover(|s| s.bg(rgba(bg_surface_hover())))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .font_family(FONT_MONO)
+                            .text_color(rgba(text_primary()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_unwired_port_override(
+                                    nid_d.clone(),
+                                    pname_d.clone(),
+                                    dec_val.clone(),
+                                    cx,
+                                );
+                            }))
+                            .child("-"),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(46.0))
+                            .px(px(8.0))
+                            .h(px(24.0))
+                            .rounded(px(4.0))
+                            .bg(rgba(bg_panel()))
+                            .border_1()
+                            .border_color(rgba(border_subtle()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.5))
+                            .font_family(FONT_MONO)
+                            .text_color(rgba(text_primary()))
+                            .child(formatted),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("unwired-inc-{idx}-{port_name}")))
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .bg(rgba(bg_panel()))
+                            .border_1()
+                            .border_color(rgba(border_control()))
+                            .hover(|s| s.bg(rgba(bg_surface_hover())))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .font_family(FONT_MONO)
+                            .text_color(rgba(text_primary()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_unwired_port_override(
+                                    nid_i.clone(),
+                                    pname_i.clone(),
+                                    inc_val.clone(),
+                                    cx,
+                                );
+                            }))
+                            .child("+"),
+                    )
+                    .into_any_element()
+            }
+            FlowType::Block { .. } => {
+                let cur_blk = current
+                    .as_ref()
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("minecraft:stone_bricks")
+                    .to_owned();
+                let choices = [
+                    "minecraft:stone_bricks",
+                    "minecraft:deepslate_bricks",
+                    "minecraft:oak_planks",
+                    "minecraft:gold_block",
+                    "minecraft:prismarine",
+                ];
+                let chips: Vec<gpui::AnyElement> = choices
+                    .iter()
+                    .enumerate()
+                    .map(|(cix, blk)| {
+                        let is_sel = cur_blk == *blk;
+                        let nid_c = node_id.to_owned();
+                        let pname_c = port_name.to_owned();
+                        let blk_s = (*blk).to_owned();
+                        div()
+                            .id(SharedString::from(format!(
+                                "unwired-blk-{idx}-{cix}-{port_name}"
+                            )))
+                            .h(px(24.0))
+                            .px(px(5.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .bg(if is_sel {
+                                rgba(bg_surface_active())
+                            } else {
+                                rgba(bg_panel())
+                            })
+                            .border_1()
+                            .border_color(if is_sel {
+                                rgba(border_active())
+                            } else {
+                                rgba(border_subtle())
+                            })
+                            .hover(|s| s.bg(rgba(bg_surface_hover())))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_unwired_port_override(
+                                    nid_c.clone(),
+                                    pname_c.clone(),
+                                    Value::String(blk_s.clone()),
+                                    cx,
+                                );
+                            }))
+                            .child(render_block_thumbnail(blk, 14.0))
+                            .into_any_element()
+                    })
+                    .collect();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(render_block_thumbnail(&cur_blk, 16.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_family(FONT_MONO)
+                                    .text_color(rgba(text_primary()))
+                                    .truncate()
+                                    .child(cur_blk),
+                            ),
+                    )
+                    .child(div().flex().flex_wrap().gap(px(4.0)).children(chips))
+                    .into_any_element()
+            }
+            FlowType::String { .. } => {
+                let cur_str = current
+                    .as_ref()
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                if let Some((col, _)) = parse_color_literal(&cur_str) {
+                    let presets = [
+                        "#0ea5e9", "#f59e0b", "#10b981", "#dc2626", "#8b5cF6", "#e2e8f0",
+                    ];
+                    let sws: Vec<gpui::AnyElement> = presets
+                        .iter()
+                        .enumerate()
+                        .map(|(six, hex)| {
+                            let (c, _) = parse_color_literal(hex).unwrap();
+                            let nid_c = node_id.to_owned();
+                            let pname_c = port_name.to_owned();
+                            let hex_s = (*hex).to_owned();
+                            div()
+                                .id(SharedString::from(format!(
+                                    "unwired-col-{idx}-{six}-{port_name}"
+                                )))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_unwired_port_override(
+                                        nid_c.clone(),
+                                        pname_c.clone(),
+                                        Value::String(hex_s.clone()),
+                                        cx,
+                                    );
+                                }))
+                                .child(render_color_swatch(c, 16.0))
+                                .into_any_element()
+                        })
+                        .collect();
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(render_color_swatch(col, 14.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_family(FONT_MONO)
+                                        .text_color(rgba(text_primary()))
+                                        .child(cur_str),
+                                ),
+                        )
+                        .child(div().flex().items_center().gap(px(4.0)).children(sws))
+                        .into_any_element()
+                } else {
+                    div()
+                        .text_size(px(11.0))
+                        .font_family(FONT_MONO)
+                        .text_color(rgba(text_secondary()))
+                        .child(if cur_str.is_empty() {
+                            "(empty)".to_owned()
+                        } else {
+                            cur_str
+                        })
+                        .into_any_element()
+                }
+            }
+            _ => div()
+                .text_size(px(11.0))
+                .font_family(FONT_MONO)
+                .text_color(rgba(text_muted()))
+                .child(
+                    current
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "Unwired".to_owned()),
+                )
+                .into_any_element(),
+        };
+
+        div()
+            .id(SharedString::from(format!("node-in-unwired-{idx}-{port_name}")))
+            .px(px(9.0))
+            .py(px(7.0))
+            .rounded(px(6.0))
+            .bg(rgba(bg_inset()))
+            .border_1()
+            .border_color(rgba(border_subtle()))
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(rgba(port_type.color_rgba())),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .font_family(FONT_MONO)
+                                    .text_color(rgba(text_primary()))
+                                    .child(port_name.to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_family(FONT_MONO)
+                                    .text_color(rgba(text_muted()))
+                                    .child(port_type.display_name()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(3.0))
+                                    .bg(rgba(bg_panel()))
+                                    .border_1()
+                                    .border_color(rgba(border_subtle()))
+                                    .text_size(px(9.5))
+                                    .text_color(rgba(text_muted()))
+                                    .child("unwired"),
+                            )
+                            .when(is_overridden, |el| {
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "unwired-reset-{idx}-{port_name}"
+                                        )))
+                                        .cursor_pointer()
+                                        .text_size(px(10.0))
+                                        .text_color(rgba(text_muted()))
+                                        .hover(|s| s.text_color(rgba(text_primary())))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.node_port_overrides
+                                                .remove(&(nid_reset.clone(), pname_reset.clone()));
+                                            this.schedule_auto_run_with_delay(
+                                                Duration::from_millis(120),
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }))
+                                        .child("Reset"),
+                                )
+                            }),
+                    ),
+            )
+            .child(control)
+            .into_any_element()
+    }
+
     pub(crate) fn render_run_panel(&self, cx: &Context<Self>) -> gpui::AnyElement {
         let iface = self.flow.normalized_interface();
-        let inputs_collapsed = self.run_inputs_collapsed;
-        let input_els = self.render_input_widgets("run", true, cx);
-        let has_inputs = !input_els.is_empty();
+        let multi_node = is_multi_node_flow(&self.flow);
+        let (effective_scope, focus_node_id) = self.effective_run_scope();
+        let is_node_scope = effective_scope == RunScope::Node && focus_node_id.is_some();
 
-        let total_inputs = self.flow.nodes.iter().filter(|n| n.is_field_node()).count();
+        let inputs_collapsed = self.run_inputs_collapsed;
+        let input_els = if let (true, Some(fid)) = (is_node_scope, focus_node_id.as_deref()) {
+            self.render_focused_node_inputs(fid, cx)
+        } else {
+            self.render_input_widgets("run", true, cx)
+        };
+        let has_inputs = !input_els.is_empty();
+        let total_inputs = if is_node_scope {
+            input_els.len()
+        } else {
+            self.flow.nodes.iter().filter(|n| n.is_field_node()).count()
+        };
+        let inputs_heading = if is_node_scope { "NODE INPUTS" } else { "INPUTS" };
+        let outputs_heading = if is_node_scope { "NODE OUTPUTS" } else { "OUTPUTS" };
 
         let mut container = div()
             .id("run-tab-scroll")
@@ -9021,6 +10023,115 @@ impl FlowStudioView {
             .flex_col()
             .gap(px(8.0))
             .overflow_y_scroll();
+
+        // Scope switcher (ONLY for multi-node flows; single-script flows stay one clean layout)
+        if multi_node {
+            let active_label = self
+                .active_code_node_id()
+                .and_then(|id| self.flow.find_node(&id).map(|n| n.label()))
+                .unwrap_or_else(|| "Active node".to_owned());
+            let node_active = effective_scope == RunScope::Node;
+
+            container = container.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .pb(px(2.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .p(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(rgba(bg_inset()))
+                            .border_1()
+                            .border_color(rgba(border_subtle()))
+                            .child(
+                                div()
+                                    .id("run-scope-node")
+                                    .h(px(22.0))
+                                    .px(px(8.0))
+                                    .rounded(px(4.5))
+                                    .cursor_pointer()
+                                    .bg(if node_active {
+                                        rgba(accent_invert_bg())
+                                    } else {
+                                        rgba(0x000000_00)
+                                    })
+                                    .hover(move |s| {
+                                        if node_active {
+                                            s.bg(rgba(accent_invert_bg()))
+                                        } else {
+                                            s.bg(rgba(bg_surface_hover()))
+                                        }
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if node_active {
+                                        rgba(accent_invert_text())
+                                    } else {
+                                        rgba(text_secondary())
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_run_scope(RunScope::Node, cx);
+                                    }))
+                                    .child("This Node"),
+                            )
+                            .child(
+                                div()
+                                    .id("run-scope-flow")
+                                    .h(px(22.0))
+                                    .px(px(8.0))
+                                    .rounded(px(4.5))
+                                    .cursor_pointer()
+                                    .bg(if !node_active {
+                                        rgba(accent_invert_bg())
+                                    } else {
+                                        rgba(0x000000_00)
+                                    })
+                                    .hover(move |s| {
+                                        if !node_active {
+                                            s.bg(rgba(accent_invert_bg()))
+                                        } else {
+                                            s.bg(rgba(bg_surface_hover()))
+                                        }
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if !node_active {
+                                        rgba(accent_invert_text())
+                                    } else {
+                                        rgba(text_secondary())
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_run_scope(RunScope::Flow, cx);
+                                    }))
+                                    .child("Full Flow"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_right()
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgba(text_muted()))
+                            .truncate()
+                            .child(if node_active {
+                                active_label
+                            } else {
+                                self.flow.name.clone()
+                            }),
+                    ),
+            );
+        }
 
         if let Some(res) = &self.last_run {
             let stats_banner = if let Some(stats) = &res.stats {
@@ -9129,7 +10240,7 @@ impl FlowStudioView {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgba(text_muted()))
                                     .child(if inputs_collapsed { "›" } else { "↓" })
-                                    .child("INPUTS")
+                                    .child(inputs_heading)
                                     .child(
                                         div()
                                             .font_weight(gpui::FontWeight::NORMAL)
@@ -9231,7 +10342,7 @@ impl FlowStudioView {
                                 .text_size(px(11.0))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(rgba(text_muted()))
-                                .child("OUTPUTS")
+                                .child(outputs_heading)
                                 .child(
                                     div()
                                         .font_weight(gpui::FontWeight::NORMAL)
