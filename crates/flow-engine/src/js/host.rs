@@ -1011,6 +1011,339 @@ fn install_build_bindings<'js>(
     {
         let st = Rc::clone(&store);
         flow.set(
+            "buildSetContainer",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id: String,
+                      x: i32,
+                      y: i32,
+                      z: i32,
+                      spec_json: String|
+                      -> JsResult<bool> {
+                    use crate::containers::{
+                        build_container_block_entity, container_spec_for_block, items_for_signal,
+                        parse_container_items_json,
+                    };
+                    let spec_val: JsonValue =
+                        serde_json::from_str(&spec_json).unwrap_or(JsonValue::Null);
+                    let block = spec_val
+                        .get("block")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("minecraft:chest");
+                    let norm_block = normalize_block_id(block);
+                    let spec = container_spec_for_block(&norm_block);
+                    let opts = spec_val.get("opts").unwrap_or(&JsonValue::Null);
+                    let items_val = spec_val.get("items").unwrap_or(&JsonValue::Null);
+
+                    let slots = if let Some(sig) = opts.get("signal").and_then(JsonValue::as_f64) {
+                        let filler = opts
+                            .get("signalItem")
+                            .or_else(|| opts.get("filler"))
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("minecraft:redstone");
+                        items_for_signal(spec.slots, sig.round().clamp(0.0, 15.0) as u8, filler)
+                    } else {
+                        parse_container_items_json(items_val, spec.slots)
+                            .map_err(|e| js_err(&ctx, e))?
+                    };
+
+                    let custom_name = opts
+                        .get("name")
+                        .or_else(|| opts.get("customName"))
+                        .and_then(JsonValue::as_str);
+                    let lock = opts.get("lock").and_then(JsonValue::as_str);
+                    let be = build_container_block_entity(
+                        spec.entity_id,
+                        (x, y, z),
+                        &slots,
+                        custom_name,
+                        lock,
+                    );
+
+                    let mut guard = st.borrow_mut();
+                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    let schem = entry.schem_mut();
+                    schem
+                        .set_block_from_string(x, y, z, &norm_block)
+                        .map_err(|e| js_err(&ctx, e))?;
+                    schem.set_block_entity(BlockPosition { x, y, z }, be);
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        flow.set(
+            "buildComparatorSignal",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, slots: i32, items_json: String| -> JsResult<i32> {
+                    use crate::containers::{comparator_signal, parse_container_items_json};
+                    let slot_count = slots.max(0) as usize;
+                    let items_val: JsonValue =
+                        serde_json::from_str(&items_json).unwrap_or(JsonValue::Null);
+                    let parsed = parse_container_items_json(&items_val, slot_count.max(27))
+                        .map_err(|e| js_err(&ctx, e))?;
+                    Ok(comparator_signal(slot_count, &parsed) as i32)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "buildSetJukebox",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, x: i32, y: i32, z: i32, disc: String| -> JsResult<bool> {
+                    use crate::containers::build_jukebox_block_entity;
+                    let (block_state, be) = build_jukebox_block_entity((x, y, z), &disc);
+                    let mut guard = st.borrow_mut();
+                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    let schem = entry.schem_mut();
+                    schem
+                        .set_block_from_string(x, y, z, &block_state)
+                        .map_err(|e| js_err(&ctx, e))?;
+                    schem.set_block_entity(BlockPosition { x, y, z }, be);
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "buildSetLectern",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id: String,
+                      x: i32,
+                      y: i32,
+                      z: i32,
+                      pages_json: String,
+                      opts_json: String|
+                      -> JsResult<bool> {
+                    use crate::containers::build_lectern_block_entity;
+                    let pages_val: JsonValue =
+                        serde_json::from_str(&pages_json).unwrap_or(JsonValue::Null);
+                    let pages: Vec<String> = match pages_val {
+                        JsonValue::Array(arr) => arr
+                            .into_iter()
+                            .map(|v| match v {
+                                JsonValue::String(s) => s,
+                                other => other.to_string(),
+                            })
+                            .collect(),
+                        JsonValue::String(s) if !s.is_empty() => vec![s],
+                        _ => Vec::new(),
+                    };
+                    let opts: JsonValue =
+                        serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
+                    let title = opts.get("title").and_then(JsonValue::as_str).unwrap_or("Book");
+                    let author = opts.get("author").and_then(JsonValue::as_str).unwrap_or("Builder");
+                    let facing = opts.get("facing").and_then(JsonValue::as_str).unwrap_or("north");
+                    let page = opts.get("page").and_then(JsonValue::as_u64).unwrap_or(1) as usize;
+
+                    let (block_state, be) =
+                        build_lectern_block_entity((x, y, z), &pages, title, author, facing, page);
+                    let mut guard = st.borrow_mut();
+                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    let schem = entry.schem_mut();
+                    schem
+                        .set_block_from_string(x, y, z, &block_state)
+                        .map_err(|e| js_err(&ctx, e))?;
+                    schem.set_block_entity(BlockPosition { x, y, z }, be);
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "buildSetSign",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id: String,
+                      x: i32,
+                      y: i32,
+                      z: i32,
+                      lines_json: String,
+                      opts_json: String|
+                      -> JsResult<bool> {
+                    use crate::containers::build_sign_block_entity;
+                    let parse_lines = |v: &JsonValue| -> Vec<String> {
+                        match v {
+                            JsonValue::Array(arr) => arr
+                                .iter()
+                                .take(4)
+                                .map(|el| match el {
+                                    JsonValue::String(s) => s.clone(),
+                                    JsonValue::Null => String::new(),
+                                    other => other.to_string(),
+                                })
+                                .collect(),
+                            JsonValue::String(s) => {
+                                s.lines().take(4).map(str::to_owned).collect()
+                            }
+                            _ => Vec::new(),
+                        }
+                    };
+                    let lines_val: JsonValue =
+                        serde_json::from_str(&lines_json).unwrap_or(JsonValue::Null);
+                    let opts: JsonValue =
+                        serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
+                    let front_lines = parse_lines(&lines_val);
+                    let back_lines = opts
+                        .get("backLines")
+                        .or_else(|| opts.get("back"))
+                        .map(parse_lines)
+                        .unwrap_or_default();
+                    let wood = opts.get("wood").and_then(JsonValue::as_str).unwrap_or("oak");
+                    let wall = opts.get("wall").and_then(JsonValue::as_bool).unwrap_or(false);
+                    let hanging = opts.get("hanging").and_then(JsonValue::as_bool).unwrap_or(false);
+                    let facing = opts.get("facing").and_then(JsonValue::as_str).unwrap_or("north");
+                    let rotation = opts.get("rotation").and_then(JsonValue::as_i64).unwrap_or(0) as i32;
+                    let color = opts.get("color").and_then(JsonValue::as_str).unwrap_or("black");
+                    let glowing = opts.get("glowing").and_then(JsonValue::as_bool).unwrap_or(false);
+                    let waxed = opts.get("waxed").and_then(JsonValue::as_bool).unwrap_or(false);
+
+                    let (block_state, be) = build_sign_block_entity(
+                        (x, y, z),
+                        &front_lines,
+                        &back_lines,
+                        wood,
+                        wall,
+                        hanging,
+                        facing,
+                        rotation,
+                        color,
+                        glowing,
+                        waxed,
+                    );
+                    let mut guard = st.borrow_mut();
+                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    let schem = entry.schem_mut();
+                    schem
+                        .set_block_from_string(x, y, z, &block_state)
+                        .map_err(|e| js_err(&ctx, e))?;
+                    schem.set_block_entity(BlockPosition { x, y, z }, be);
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "buildSetItemFrame",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id: String,
+                      x: i32,
+                      y: i32,
+                      z: i32,
+                      item: String,
+                      opts_json: String|
+                      -> JsResult<bool> {
+                    use crate::containers::build_item_frame_entity;
+                    let opts: JsonValue =
+                        serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
+                    let facing = opts.get("facing").and_then(JsonValue::as_str).unwrap_or("north");
+                    let rotation = opts.get("rotation").and_then(JsonValue::as_i64).unwrap_or(0) as i32;
+                    let glowing = opts.get("glowing").and_then(JsonValue::as_bool).unwrap_or(false);
+                    let invisible = opts.get("invisible").and_then(JsonValue::as_bool).unwrap_or(false);
+                    let fixed = opts.get("fixed").and_then(JsonValue::as_bool).unwrap_or(false);
+                    let custom_name = opts
+                        .get("name")
+                        .or_else(|| opts.get("customName"))
+                        .and_then(JsonValue::as_str);
+
+                    let entity = build_item_frame_entity(
+                        (x, y, z),
+                        &item,
+                        facing,
+                        rotation,
+                        glowing,
+                        invisible,
+                        fixed,
+                        custom_name,
+                    );
+                    let mut guard = st.borrow_mut();
+                    let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
+                    entry.schem_mut().add_entity(entity);
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "buildGetContainer",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, x: i32, y: i32, z: i32| -> JsResult<String> {
+                    use crate::containers::read_container_json;
+                    let guard = st.borrow();
+                    let schem = guard.get_schem(&id).map_err(|e| js_err(&ctx, e))?;
+                    let val = read_container_json(&schem, x, y, z).unwrap_or(JsonValue::Null);
+                    serde_json::to_string(&val).map_err(|e| js_err(&ctx, e))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "buildGetBlockEntity",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, x: i32, y: i32, z: i32| -> JsResult<String> {
+                    use crate::containers::read_block_entity_json;
+                    let guard = st.borrow();
+                    let schem = guard.get_schem(&id).map_err(|e| js_err(&ctx, e))?;
+                    let val = read_block_entity_json(&schem, x, y, z).unwrap_or(JsonValue::Null);
+                    serde_json::to_string(&val).map_err(|e| js_err(&ctx, e))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "buildItemCounts",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String| -> JsResult<String> {
+                    use crate::containers::collect_item_counts;
+                    let guard = st.borrow();
+                    let schem = guard.get_schem(&id).map_err(|e| js_err(&ctx, e))?;
+                    let rows: Vec<JsonValue> = collect_item_counts(&schem)
+                        .into_iter()
+                        .map(|(item, count)| serde_json::json!({ "item": item, "count": count }))
+                        .collect();
+                    serde_json::to_string(&rows).map_err(|e| js_err(&ctx, e))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
             "decodeSchematic",
             Function::new(
                 ctx.clone(),

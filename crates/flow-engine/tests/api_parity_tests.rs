@@ -343,7 +343,10 @@ fn plain_language_intent_search_finds_expected_entries() {
         ("rotate", "Build#.rotateY"),
         ("erode", "Grid#.erode"),
         ("dither", "Blocks.pixelArt"),
-        ("chest", "Build#.setBlockEntity"),
+        ("chest", "Build#.setChest"),
+        ("nbt", "Build#.setBlockEntity"),
+        ("comparator", "Build#.setContainerSignal"),
+        ("jukebox", "Build#.setJukebox"),
         ("shopping list", "Build#.counts"),
         ("smu", "Field#.smoothUnion"),
     ] {

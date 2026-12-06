@@ -24,6 +24,9 @@ class Build {
     const fmt = format !== undefined ? format : (data && typeof data === "object" ? data.format : undefined);
     return new Build(__flow.decodeSchematic(raw, fmt === undefined ? "" : String(fmt)));
   }
+  static comparatorSignal(slots, items = []) {
+    return __flow.buildComparatorSignal(Number(slots) | 0, JSON.stringify(items ?? []));
+  }
   set(x, y, z, block) { __nuc.buildSet(this.id, x | 0, y | 0, z | 0, String(block)); return this; }
   get(x, y, z) { return __nuc.buildGet(this.id, x | 0, y | 0, z | 0); }
   box(x1, y1, z1, x2, y2, z2, block) { __nuc.buildBox(this.id, x1 | 0, y1 | 0, z1 | 0, x2 | 0, y2 | 0, z2 | 0, String(block)); return this; }
@@ -50,6 +53,95 @@ class Build {
   setBarrelSignal(x, y, z, signal, facing = "up") {
     __flow.buildSetBarrelSignal(this.id, x | 0, y | 0, z | 0, Number(signal), String(facing));
     return this;
+  }
+  setContainer(x, y, z, block, items = [], opts = {}) {
+    __flow.buildSetContainer(this.id, x | 0, y | 0, z | 0, JSON.stringify({ block: String(block), items: items ?? [], opts: opts ?? {} }));
+    return this;
+  }
+  setChest(x, y, z, items = [], opts = {}) {
+    const o = opts || {};
+    const kind = o.trapped ? "minecraft:trapped_chest" : "minecraft:chest";
+    const facing = o.facing || "north";
+    const type = o.type || "single";
+    return this.setContainer(x, y, z, `${kind}[facing=${facing},type=${type}]`, items, o);
+  }
+  setBarrel(x, y, z, items = [], opts = {}) {
+    const o = opts || {};
+    const facing = o.facing || "up";
+    return this.setContainer(x, y, z, `minecraft:barrel[facing=${facing},open=false]`, items, o);
+  }
+  setHopper(x, y, z, items = [], opts = {}) {
+    const o = opts || {};
+    const facing = o.facing || "down";
+    return this.setContainer(x, y, z, `minecraft:hopper[facing=${facing},enabled=true]`, items, o);
+  }
+  setShulker(x, y, z, items = [], opts = {}) {
+    const o = opts || {};
+    const color = o.color ? `${String(o.color).toLowerCase()}_shulker_box` : "shulker_box";
+    const facing = o.facing || "up";
+    return this.setContainer(x, y, z, `minecraft:${color}[facing=${facing}]`, items, o);
+  }
+  setDispenser(x, y, z, items = [], opts = {}) {
+    const o = opts || {};
+    const kind = o.dropper ? "minecraft:dropper" : "minecraft:dispenser";
+    const facing = o.facing || "north";
+    return this.setContainer(x, y, z, `${kind}[facing=${facing},triggered=false]`, items, o);
+  }
+  setDropper(x, y, z, items = [], opts = {}) {
+    return this.setDispenser(x, y, z, items, { ...(opts || {}), dropper: true });
+  }
+  setFurnace(x, y, z, opts = {}) {
+    const o = opts || {};
+    const kind = (o.kind === "blast_furnace" || o.kind === "smoker") ? o.kind : "furnace";
+    const facing = o.facing || "north";
+    const slots = {};
+    if (o.input != null) slots[0] = o.input;
+    if (o.fuel != null) slots[1] = o.fuel;
+    if (o.output != null) slots[2] = o.output;
+    const items = Array.isArray(o.items) ? o.items : slots;
+    return this.setContainer(x, y, z, `minecraft:${kind}[facing=${facing},lit=false]`, items, o);
+  }
+  setBrewingStand(x, y, z, opts = {}) {
+    const o = opts || {};
+    const slots = {};
+    if (Array.isArray(o.bottles)) {
+      for (let i = 0; i < Math.min(3, o.bottles.length); i++) {
+        if (o.bottles[i] != null) slots[i] = o.bottles[i];
+      }
+    }
+    if (o.ingredient != null) slots[3] = o.ingredient;
+    if (o.fuel != null) slots[4] = o.fuel;
+    const items = Array.isArray(o.items) ? o.items : slots;
+    const b0 = slots[0] != null, b1 = slots[1] != null, b2 = slots[2] != null;
+    return this.setContainer(x, y, z, `minecraft:brewing_stand[has_bottle_0=${b0},has_bottle_1=${b1},has_bottle_2=${b2}]`, items, o);
+  }
+  setContainerSignal(x, y, z, block, signal, opts = {}) {
+    return this.setContainer(x, y, z, block, [], { ...(opts || {}), signal: Number(signal) });
+  }
+  setJukebox(x, y, z, disc = "") {
+    __flow.buildSetJukebox(this.id, x | 0, y | 0, z | 0, String(disc ?? ""));
+    return this;
+  }
+  setLectern(x, y, z, pages = [], opts = {}) {
+    __flow.buildSetLectern(this.id, x | 0, y | 0, z | 0, JSON.stringify(pages ?? []), JSON.stringify(opts ?? {}));
+    return this;
+  }
+  setSign(x, y, z, lines = [], opts = {}) {
+    __flow.buildSetSign(this.id, x | 0, y | 0, z | 0, JSON.stringify(lines ?? []), JSON.stringify(opts ?? {}));
+    return this;
+  }
+  setItemFrame(x, y, z, item = "", opts = {}) {
+    __flow.buildSetItemFrame(this.id, x | 0, y | 0, z | 0, String(item ?? ""), JSON.stringify(opts ?? {}));
+    return this;
+  }
+  getContainer(x, y, z) {
+    return JSON.parse(__flow.buildGetContainer(this.id, x | 0, y | 0, z | 0));
+  }
+  getBlockEntity(x, y, z) {
+    return JSON.parse(__flow.buildGetBlockEntity(this.id, x | 0, y | 0, z | 0));
+  }
+  itemCounts() {
+    return JSON.parse(__flow.buildItemCounts(this.id));
   }
   replace(mapping) { return __nuc.buildReplace(this.id, JSON.stringify(mapping || {})); }
   counts(includeAir = false) { return JSON.parse(__nuc.buildCounts(this.id, Boolean(includeAir))); }

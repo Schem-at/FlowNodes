@@ -120,6 +120,8 @@ fn score_api_spec(spec: &ApiSpec, full_q: &str, tokens: &[&str]) -> Option<u32> 
             5
         } else if name_l.starts_with(tok) || id_l.starts_with(tok) {
             15
+        } else if name_l.contains(tok) {
+            18
         } else if spec.keywords.iter().any(|kw| kw.eq_ignore_ascii_case(tok)) {
             20
         } else if spec
@@ -128,7 +130,7 @@ fn score_api_spec(spec: &ApiSpec, full_q: &str, tokens: &[&str]) -> Option<u32> 
             .any(|kw| kw.to_ascii_lowercase().starts_with(tok))
         {
             30
-        } else if name_l.contains(tok) || title_l.contains(tok) {
+        } else if title_l.contains(tok) {
             40
         } else if spec
             .keywords

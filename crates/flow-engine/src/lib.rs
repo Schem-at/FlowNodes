@@ -10,6 +10,7 @@
 //! - **Whole-run deadline, cooperative cancellation, and Rust-side allocation caps** (`RunGuard`,
 //!   `FlowError`, `ErrorCode`).
 
+pub mod containers;
 pub mod doc;
 pub mod engine;
 pub mod error;
