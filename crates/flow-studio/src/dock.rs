@@ -316,7 +316,7 @@ pub fn build_preset_layout(
                             .panel(code.clone())
                             .panel(inspect.clone())
                             .active_index(0),
-                        Some(px(300.0)),
+                        Some(px(330.0)),
                     ),
                 None,
             )

@@ -86,6 +86,8 @@ pub struct FlowStudioView {
     run_panel: Entity<StudioContentPanel>,
     panel_visibility: PanelVisibility,
     active_preset: Option<WorkspacePreset>,
+    /// Prevents programmatic `set_center` calls from clearing `active_preset` via `DockEvent::LayoutChanged`.
+    suppress_preset_clear: bool,
     /// Preset to return to when exiting Code focus mode via `← Graph` or `Cmd+Shift+G`.
     return_from_code_preset: Option<WorkspacePreset>,
     // Editor & Inspector inputs
@@ -746,7 +748,7 @@ impl FlowStudioView {
             area.set_center(initial_layout, window, cx);
         });
         cx.subscribe(&dock_area, |this, _, event: &DockEvent, cx| {
-            if matches!(event, DockEvent::LayoutChanged) {
+            if matches!(event, DockEvent::LayoutChanged) && !this.suppress_preset_clear {
                 this.active_preset = None;
             }
             cx.notify();
@@ -772,6 +774,7 @@ impl FlowStudioView {
             run_panel,
             panel_visibility,
             active_preset: Some(initial_preset),
+            suppress_preset_clear: false,
             return_from_code_preset: None,
             code_input,
             editor_node_ctx,
@@ -1168,11 +1171,18 @@ impl FlowStudioView {
             &self.inspect_panel,
             &self.run_panel,
         );
+        self.suppress_preset_clear = true;
         self.dock_area.update(cx, |area, cx| {
             area.set_zoomed_out(window, cx);
             area.set_center(layout, window, cx);
         });
         self.active_preset = Some(preset);
+        let entity = cx.entity();
+        cx.defer(move |cx| {
+            entity.update(cx, |this, _| {
+                this.suppress_preset_clear = false;
+            });
+        });
         if preset == WorkspacePreset::Code {
             self.ensure_active_code_node(window, cx);
         }
@@ -1542,11 +1552,18 @@ impl FlowStudioView {
                 &self.inspect_panel,
                 &self.run_panel,
             );
+            self.suppress_preset_clear = true;
             self.dock_area.update(cx, |area, cx| {
                 area.set_zoomed_out(window, cx);
                 area.set_center(layout, window, cx);
             });
             self.active_preset = Some(WorkspacePreset::Code);
+            let entity = cx.entity();
+            cx.defer(move |cx| {
+                entity.update(cx, |this, _| {
+                    this.suppress_preset_clear = false;
+                });
+            });
         } else {
             self.focus_panel(StudioPanelKind::Code, window, cx);
         }
@@ -5617,6 +5634,7 @@ impl FlowStudioView {
                     )
                     .child(
                         div()
+                            .max_w(px(190.0))
                             .text_size(px(11.5))
                             .font_weight(if is_active {
                                 gpui::FontWeight::SEMIBOLD
@@ -5628,7 +5646,7 @@ impl FlowStudioView {
                             } else {
                                 rgba(text_muted())
                             })
-                            .whitespace_nowrap()
+                            .truncate()
                             .child(label.clone()),
                     )
                     .when(*preset, |el| {
@@ -6593,7 +6611,7 @@ impl FlowStudioView {
                     })
                     .truncate()
                     .child(sig_hint.unwrap_or_else(|| {
-                        "⌘↵ Run · ⌘F Find · ⌘G Line · ⌥↑↓ Move · ⌘⇧D Dup · ⌘/ Comment · ⌘⇧F Format"
+                        "⌘↵ Run · ⌘F Find · ⌘G Line · Alt+↑↓ Move · Shift+Alt+↓ Dup · ⌘/ Comment · Shift+⌘F Format"
                             .to_owned()
                     })),
             )
