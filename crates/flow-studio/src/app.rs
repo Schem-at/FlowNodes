@@ -470,30 +470,7 @@ impl FlowStudioView {
                     }
                 }
                 InputEvent::PressEnter { .. } => {
-                    let q = input.read(cx).value().trim().to_owned();
-                    let kind = this.inline_picker.as_ref().map(|p| p.occurrence.kind.clone());
-                    match kind {
-                        Some(InlineValueKind::Block { .. }) => {
-                            let target = if q.is_empty() {
-                                catalog().all().first().map(|b| b.id.to_owned())
-                            } else {
-                                catalog()
-                                    .search(&q, None, None, 1)
-                                    .into_iter()
-                                    .next()
-                                    .map(|b| b.id.to_owned())
-                            };
-                            if let Some(bid) = target {
-                                this.apply_inline_block_pick(bid, window, cx);
-                            }
-                        }
-                        Some(InlineValueKind::Color { .. }) => {
-                            if let Some((col, _)) = parse_color_literal(&q) {
-                                this.apply_inline_color_pick(col, window, cx);
-                            }
-                        }
-                        None => {}
-                    }
+                    this.submit_inline_picker_input(window, cx);
                 }
                 _ => {}
             },
@@ -1643,18 +1620,27 @@ impl FlowStudioView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        // Escape dismisses an open inline value picker from anywhere inside the studio.
+        // Escape / Enter while an inline value picker is open must be intercepted ahead of
+        // GPUI keybindings so `Enter` never leaks a browser `beforeinput` newline into `code_input`.
         if self.inline_picker.is_some()
-            && keystroke.key.as_str() == "escape"
             && !keystroke.modifiers.control
             && !keystroke.modifiers.platform
             && !keystroke.modifiers.alt
         {
-            self.inline_picker = None;
-            self.hovered_inline_range = None;
-            self.code_input.update(cx, |ed, cx| ed.focus(window, cx));
-            cx.notify();
-            return true;
+            match keystroke.key.as_str() {
+                "escape" => {
+                    self.inline_picker = None;
+                    self.hovered_inline_range = None;
+                    self.code_input.update(cx, |ed, cx| ed.focus(window, cx));
+                    cx.notify();
+                    return true;
+                }
+                "enter" => {
+                    self.submit_inline_picker_input(window, cx);
+                    return true;
+                }
+                _ => {}
+            }
         }
         if !self.code_input.focus_handle(cx).is_focused(window) {
             return false;
@@ -1800,6 +1786,33 @@ impl FlowStudioView {
         cx.notify();
     }
 
+    fn submit_inline_picker_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let q = self.inline_picker_input.read(cx).value().trim().to_owned();
+        let kind = self.inline_picker.as_ref().map(|p| p.occurrence.kind.clone());
+        match kind {
+            Some(InlineValueKind::Block { .. }) => {
+                let target = if q.is_empty() {
+                    catalog().all().first().map(|b| b.id.to_owned())
+                } else {
+                    catalog()
+                        .search(&q, None, None, 1)
+                        .into_iter()
+                        .next()
+                        .map(|b| b.id.to_owned())
+                };
+                if let Some(bid) = target {
+                    self.apply_inline_block_pick(bid, window, cx);
+                }
+            }
+            Some(InlineValueKind::Color { .. }) => {
+                if let Some((col, _)) = parse_color_literal(&q) {
+                    self.apply_inline_color_pick(col, window, cx);
+                }
+            }
+            None => {}
+        }
+    }
+
     fn replace_code_inner_range(
         &mut self,
         range: std::ops::Range<usize>,
@@ -1811,9 +1824,11 @@ impl FlowStudioView {
         if range.start > range.end || range.end > cur_len {
             return;
         }
+        // Leave `insert_text: None` so `insert_completion` replaces `range` (rather than
+        // collapsing to `range.end..range.end`).
         let item = lsp_types::CompletionItem {
-            label: replacement.clone(),
-            insert_text: Some(replacement),
+            label: replacement,
+            insert_text: None,
             ..Default::default()
         };
         let prev_suppress = self.suppress_editor_sync;
