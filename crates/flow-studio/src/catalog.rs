@@ -232,6 +232,10 @@ impl BlockCatalog {
     }
 
     /// Search Minecraft blocks with optional `tag` and `blockKind` constraints.
+    ///
+    /// When `query` is non-empty, results are ranked so exact matches come first, followed by
+    /// ID/display-name prefix matches, word-boundary (`_<query>`) matches, and general substring
+    /// matches (preserving alphabetical order within each tier).
     pub fn search(
         &self,
         query: &str,
@@ -240,7 +244,8 @@ impl BlockCatalog {
         limit: usize,
     ) -> Vec<&BlockEntry> {
         let q = query.trim().to_lowercase();
-        let mut results = Vec::new();
+        let word_q = (!q.is_empty()).then(|| format!("_{q}"));
+        let mut ranked: Vec<(u8, &BlockEntry)> = Vec::new();
         for entry in &self.entries {
             if Self::is_air(entry.id) {
                 continue;
@@ -257,18 +262,36 @@ impl BlockCatalog {
             {
                 continue;
             }
-            if !q.is_empty() {
-                let id_short = entry.id.strip_prefix("minecraft:").unwrap_or(entry.id);
-                if !id_short.contains(&q) && !entry.display_name.to_lowercase().contains(&q) {
-                    continue;
+            if q.is_empty() {
+                ranked.push((0, entry));
+                if ranked.len() >= limit {
+                    break;
                 }
+                continue;
             }
-            results.push(entry);
-            if results.len() >= limit {
-                break;
-            }
+            let id_short = entry.id.strip_prefix("minecraft:").unwrap_or(entry.id);
+            let disp_lower = entry.display_name.to_lowercase();
+            let tier = if id_short == q || disp_lower == q {
+                0
+            } else if id_short.starts_with(&q) || disp_lower.starts_with(&q) {
+                1
+            } else if word_q
+                .as_deref()
+                .is_some_and(|wq| id_short.contains(wq))
+            {
+                2
+            } else if id_short.contains(&q) || disp_lower.contains(&q) {
+                3
+            } else {
+                continue;
+            };
+            ranked.push((tier, entry));
         }
-        results
+        if !q.is_empty() {
+            ranked.sort_by_key(|(tier, _)| *tier);
+            ranked.truncate(limit);
+        }
+        ranked.into_iter().map(|(_, entry)| entry).collect()
     }
 
     pub fn preset_blocks(&self, preset_id: &str) -> &[String] {

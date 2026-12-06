@@ -1,7 +1,9 @@
 pub mod app;
+pub mod block_icons;
 pub mod bundle;
 pub mod catalog;
 pub mod code_editor;
+pub mod completion_popup;
 pub mod dock;
 pub mod flow_doc;
 pub mod host;

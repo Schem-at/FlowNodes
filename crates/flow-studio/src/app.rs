@@ -1,12 +1,12 @@
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::PathPromptOptions;
 use gpui::{
-    AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgba,
+    AppContext, Context, Entity, Focusable as _, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgba,
 };
 use gpui_component::dock::{DockArea, DockEvent, DockLayout, DockPlacement, InsertTarget, PanelId};
 use gpui_component::input::{
-    Editor, EditorState, Input, InputEvent, InputState, Search, ToggleCodeActions,
+    Editor, EditorState, Input, InputEvent, InputState, Rope, Search, ToggleCodeActions,
 };
 use gpui_graph::{GraphCanvasEvent, GraphCanvasView, GraphHooks, NodeId, Vec2};
 use serde_json::Value;
@@ -17,6 +17,7 @@ use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use crate::block_icons::render_block_thumbnail;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::bundle::load_flow_bytes;
 #[cfg(target_arch = "wasm32")]
@@ -24,8 +25,12 @@ use crate::bundle::pack_flow_bundle;
 use crate::catalog::{PALETTE_PRESETS, PaletteChoice, canonical_block_id, catalog};
 use crate::code_editor::{
     EditorNodeContext, PortHint, ScriptDiagnosticsSummary, active_signature_hint,
-    analyze_flow_script, configure_flow_editor, duplicate_lines, extract_error_line,
-    format_flow_script, input_snippet_for_port, move_lines, toggle_line_comments,
+    analyze_flow_script, compute_completions_with_mode, configure_flow_editor, duplicate_lines,
+    extract_error_line, format_flow_script, input_snippet_for_port, is_popup_trigger_char,
+    move_lines, toggle_line_comments,
+};
+use crate::completion_popup::{
+    StudioCompletionState, extract_completion_query, render_completion_popup,
 };
 use crate::dock::{
     GraphDockPanel, PanelVisibility, StudioContentPanel, StudioPanelKind, WorkspacePreset,
@@ -92,6 +97,8 @@ pub struct FlowStudioView {
     return_from_code_preset: Option<WorkspacePreset>,
     // Editor & Inspector inputs
     code_input: Entity<EditorState>,
+    completion_popup: StudioCompletionState,
+    last_code_snapshot: String,
     editor_node_ctx: Arc<RwLock<EditorNodeContext>>,
     editor_diag_summary: ScriptDiagnosticsSummary,
     editor_diag_jump_ix: usize,
@@ -396,25 +403,27 @@ impl FlowStudioView {
         .detach();
 
         cx.subscribe(&code_input, |this, input, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change)
-                && !this.suppress_editor_sync
-                && let Some(node_id) = this.editing_code_node.clone()
-            {
-                let updated = input.read(cx).value().to_string();
-                let unchanged = this
-                    .flow
-                    .find_node(&node_id)
-                    .and_then(|n| n.code())
-                    .is_some_and(|cur| cur == updated);
-                if unchanged {
+            if matches!(event, InputEvent::Blur) {
+                if this.completion_popup.open {
+                    this.completion_popup.close();
+                    cx.notify();
+                }
+                return;
+            }
+            if matches!(event, InputEvent::Change) {
+                if this.suppress_editor_sync {
+                    this.last_code_snapshot = input.read(cx).value().to_string();
+                    this.completion_popup.close();
                     return;
                 }
-                if let Some(node) = this.flow.find_node_mut(&node_id) {
-                    node.set_code(updated);
-                    this.mark_dirty();
-                    this.refresh_code_preview(&node_id, cx);
-                    this.refresh_code_diagnostics(cx);
+                let (updated, cursor) = {
+                    let ed = input.read(cx);
+                    (ed.value().to_string(), ed.cursor())
+                };
+                if this.flush_code_editor_to_flow(cx) {
+                    this.schedule_auto_run_with_delay(Duration::from_millis(550), cx);
                 }
+                this.refresh_code_completions_after_edit(&updated, cursor, cx);
             }
         })
         .detach();
@@ -777,6 +786,8 @@ impl FlowStudioView {
             suppress_preset_clear: false,
             return_from_code_preset: None,
             code_input,
+            completion_popup: StudioCompletionState::new(),
+            last_code_snapshot: String::new(),
             editor_node_ctx,
             editor_diag_summary: ScriptDiagnosticsSummary::default(),
             editor_diag_jump_ix: 0,
@@ -1419,6 +1430,146 @@ impl FlowStudioView {
         cx.notify();
     }
 
+    fn refresh_code_completions_after_edit(
+        &mut self,
+        updated: &str,
+        cursor: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let was_insertion = updated.len() > self.last_code_snapshot.len();
+        self.last_code_snapshot = updated.to_owned();
+
+        if cursor == 0 || cursor > updated.len() || !updated.is_char_boundary(cursor) {
+            if self.completion_popup.open {
+                self.completion_popup.close();
+                cx.notify();
+            }
+            return;
+        }
+        let prev_ch = updated[..cursor].chars().next_back();
+        let should_query = if was_insertion {
+            prev_ch.is_some_and(is_popup_trigger_char)
+        } else {
+            // While deleting/backspacing, keep filtering an already-open list,
+            // but never spontaneously pop the list open if it was closed.
+            self.completion_popup.open && prev_ch.is_some_and(is_popup_trigger_char)
+        };
+
+        if !should_query {
+            if self.completion_popup.open {
+                self.completion_popup.close();
+                cx.notify();
+            }
+            return;
+        }
+        if !was_insertion && self.completion_popup.was_dismissed_at(cursor) {
+            return;
+        }
+
+        let node_ctx = self
+            .editor_node_ctx
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let rope = Rope::from(updated);
+        let items = compute_completions_with_mode(updated, &rope, cursor, &node_ctx, false);
+        let query = extract_completion_query(updated, cursor);
+        self.completion_popup.open_with(cursor, query, items);
+        cx.notify();
+    }
+
+    fn trigger_code_completions(&mut self, explicit: bool, cx: &mut Context<Self>) {
+        let (src, cursor) = {
+            let ed = self.code_input.read(cx);
+            (ed.value().to_string(), ed.cursor())
+        };
+        let node_ctx = self
+            .editor_node_ctx
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let rope = Rope::from(src.as_str());
+        let items = compute_completions_with_mode(&src, &rope, cursor, &node_ctx, explicit);
+        let query = extract_completion_query(&src, cursor);
+        self.completion_popup.open_with(cursor, query, items);
+        cx.notify();
+    }
+
+    fn accept_completion_at(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.completion_popup.items.get(index).cloned() else {
+            return;
+        };
+        let trigger_offset = self.completion_popup.trigger_offset;
+        self.completion_popup.close();
+
+        // Suppress the Change subscriber during synchronous completion insertion so the
+        // inserted text never re-triggers the suggestion popup on its own trailing letter.
+        let prev_suppress = self.suppress_editor_sync;
+        self.suppress_editor_sync = true;
+        self.code_input.update(cx, |editor, cx| {
+            let cur = editor.cursor();
+            let start = trigger_offset.min(cur);
+            editor.insert_completion(&item, start..cur, window, cx);
+            editor.focus(window, cx);
+        });
+        self.suppress_editor_sync = prev_suppress;
+
+        let updated = self.code_input.read(cx).value().to_string();
+        self.last_code_snapshot = updated;
+        if self.flush_code_editor_to_flow(cx) {
+            self.schedule_auto_run_with_delay(Duration::from_millis(550), cx);
+        }
+        cx.notify();
+    }
+
+    /// Synchronize the active code editor buffer into `self.flow`.
+    ///
+    /// Returns `true` when the node's stored source changed. Falls back to the first
+    /// code node if `editing_code_node` was unset while a code node exists, so user
+    /// edits can never be silently dropped on the floor.
+    fn flush_code_editor_to_flow(&mut self, cx: &mut Context<Self>) -> bool {
+        let node_id = self
+            .editing_code_node
+            .clone()
+            .filter(|id| {
+                self.flow
+                    .find_node(id)
+                    .is_some_and(|n| n.node_type == "code")
+            })
+            .or_else(|| {
+                let first = self.code_nodes_ordered().into_iter().next().map(|(id, _, _)| id);
+                if let Some(id) = first.as_ref() {
+                    self.editing_code_node = Some(id.clone());
+                }
+                first
+            });
+        let Some(node_id) = node_id else {
+            return false;
+        };
+        let updated = self.code_input.read(cx).value().to_string();
+        let unchanged = self
+            .flow
+            .find_node(&node_id)
+            .and_then(|n| n.code())
+            .is_some_and(|cur| cur == updated);
+        if unchanged {
+            return false;
+        }
+        if let Some(node) = self.flow.find_node_mut(&node_id) {
+            node.set_code(updated);
+            self.mark_dirty();
+            self.refresh_code_preview(&node_id, cx);
+            self.refresh_code_diagnostics(cx);
+            return true;
+        }
+        false
+    }
+
     fn adjust_editor_font_size(&mut self, next_size: f32, cx: &mut Context<Self>) {
         let clamped = next_size.clamp(11.0, 20.0);
         if (clamped - self.editor_font_size).abs() > 0.05 {
@@ -1502,10 +1653,12 @@ impl FlowStudioView {
         if self.code_input.read(cx).value().as_ref() != code.as_str() {
             self.suppress_editor_sync = true;
             self.code_input.update(cx, |input, cx| {
-                input.set_value(code, window, cx);
+                input.set_value(code.clone(), window, cx);
             });
             self.suppress_editor_sync = false;
         }
+        self.last_code_snapshot = code;
+        self.completion_popup.close();
         self.refresh_code_diagnostics(cx);
     }
 
@@ -1777,7 +1930,17 @@ impl FlowStudioView {
 
         self.sync_inspect_viewer(cx);
         self.field_name_error = None;
-        self.editing_code_node = None;
+        // Preserve `editing_code_node` across empty/non-code canvas selections (including the
+        // SelectionChanged emitted after `canvas.set_graph`) so the Code panel stays bound to
+        // its active script tab; only drop it if that node no longer exists in the flow.
+        if let Some(cur) = self.editing_code_node.as_deref()
+            && !self
+                .flow
+                .find_node(cur)
+                .is_some_and(|n| n.node_type == "code")
+        {
+            self.editing_code_node = None;
+        }
         self.editing_port_type = None;
         self.editing_param_block = None;
         self.code_editor_expanded.clear();
@@ -1855,41 +2018,7 @@ impl FlowStudioView {
                 }
             }
             if node.node_type == "code" {
-                let code = node.code().unwrap_or("").to_owned();
-                let ports = extract_node_ports(&node);
-                if let Ok(mut guard) = self.editor_node_ctx.write() {
-                    *guard = EditorNodeContext {
-                        node_id: id.clone(),
-                        node_title: node.label(),
-                        inputs: ports
-                            .inputs
-                            .into_iter()
-                            .map(|p| PortHint {
-                                id: p.id,
-                                label: p.label,
-                                type_name: p.flow_type.display_name(),
-                            })
-                            .collect(),
-                        outputs: ports
-                            .outputs
-                            .into_iter()
-                            .map(|p| PortHint {
-                                id: p.id,
-                                label: p.label,
-                                type_name: p.flow_type.display_name(),
-                            })
-                            .collect(),
-                    };
-                }
-                self.editing_code_node = Some(id);
-                if self.code_input.read(cx).value().as_ref() != code.as_str() {
-                    self.suppress_editor_sync = true;
-                    self.code_input.update(cx, |input, cx| {
-                        input.set_value(code, window, cx);
-                    });
-                    self.suppress_editor_sync = false;
-                }
-                self.refresh_code_diagnostics(cx);
+                self.load_code_node_into_editor(&id, window, cx);
                 return;
             }
             if node.node_type == "constant" {
@@ -2292,6 +2421,7 @@ impl FlowStudioView {
     }
 
     fn save_export(&mut self, as_bundle: bool, cx: &mut Context<Self>) {
+        self.flush_code_editor_to_flow(cx);
         sync_graph_to_flow(&self.canvas.read(cx).graph, &self.projection, &mut self.flow);
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -2332,6 +2462,7 @@ impl FlowStudioView {
 
     #[cfg(target_arch = "wasm32")]
     fn save_web_flow(&mut self, cx: &mut Context<Self>) {
+        self.flush_code_editor_to_flow(cx);
         sync_graph_to_flow(&self.canvas.read(cx).graph, &self.projection, &mut self.flow);
         let json = match self.flow.to_json_pretty() {
             Ok(s) => s,
@@ -2364,15 +2495,17 @@ impl FlowStudioView {
     }
 
     fn schedule_auto_run_if_enabled(&mut self, cx: &mut Context<Self>) {
+        self.schedule_auto_run_with_delay(Duration::from_millis(250), cx);
+    }
+
+    fn schedule_auto_run_with_delay(&mut self, delay: Duration, cx: &mut Context<Self>) {
         if !self.auto_run {
             return;
         }
         self.run_generation = self.run_generation.wrapping_add(1);
         let run_gen = self.run_generation;
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(250))
-                .await;
+            cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |studio, cx| {
                 if studio.auto_run && studio.run_generation == run_gen {
                     studio.run_current_flow_with_gen(run_gen, cx);
@@ -2523,6 +2656,7 @@ impl FlowStudioView {
             self.run_queued = true;
             return;
         }
+        self.flush_code_editor_to_flow(cx);
         sync_graph_to_flow(&self.canvas.read(cx).graph, &self.projection, &mut self.flow);
 
         let flow_snapshot = self.flow.clone();
@@ -3096,8 +3230,6 @@ impl FlowStudioView {
                     .unwrap_or("minecraft:stone")
                     .to_owned();
                 let cat = catalog();
-                let [r, g, b] = cat.block_rgb(&current_id);
-                let cur_swatch = ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | 0xff;
                 let matches = cat.search(
                     &self.block_search_query,
                     tag.as_deref(),
@@ -3138,13 +3270,7 @@ impl FlowStudioView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_node_value(&nid_b, Value::String(picked.clone()), cx);
                             }))
-                            .child(
-                                div()
-                                    .w(px(10.0))
-                                    .h(px(10.0))
-                                    .rounded(px(2.0))
-                                    .bg(rgba(entry.swatch_rgba())),
-                            )
+                            .child(render_block_thumbnail(entry.id, 14.0))
                             .child(
                                 div()
                                     .text_color(if is_cur {
@@ -3174,13 +3300,7 @@ impl FlowStudioView {
                             .items_center()
                             .gap_2()
                             .text_xs()
-                            .child(
-                                div()
-                                    .w(px(12.0))
-                                    .h(px(12.0))
-                                    .rounded(px(2.0))
-                                    .bg(rgba(cur_swatch)),
-                            )
+                            .child(render_block_thumbnail(&current_id, 16.0))
                             .child(div().text_color(rgba(text_primary())).child(current_id)),
                     )
                     .child(Input::new(&self.block_search_input))
@@ -5145,11 +5265,6 @@ impl FlowStudioView {
                             .enumerate()
                             .map(|(bi, &bid)| {
                                 let bc = canonical_block_id(bid);
-                                let brgb = catalog().block_rgb(&bc);
-                                let bsw = ((brgb[0] as u32) << 24)
-                                    | ((brgb[1] as u32) << 16)
-                                    | ((brgb[2] as u32) << 8)
-                                    | 0xff;
                                 let is_cur = cid == bc;
                                 let nid_b = node.id.clone();
                                 let pid_b = p.id.clone();
@@ -5190,7 +5305,7 @@ impl FlowStudioView {
                                             cx,
                                         );
                                     }))
-                                    .child(div().w(px(9.0)).h(px(9.0)).rounded(px(2.0)).bg(rgba(bsw)))
+                                    .child(render_block_thumbnail(bid, 13.0))
                                     .child(bshort)
                             })
                             .collect();
@@ -6512,11 +6627,135 @@ impl FlowStudioView {
         });
 
         // Main flush code editor surface
+        let studio_for_accept = cx.entity().downgrade();
+        let studio_for_hover = cx.entity().downgrade();
+        let studio_for_dismiss = cx.entity().downgrade();
+        let completion_overlay = render_completion_popup(
+            self.code_input.downgrade(),
+            &self.completion_popup,
+            Rc::new(move |ix, window, cx| {
+                if let Some(studio) = studio_for_accept.upgrade() {
+                    studio.update(cx, |this, cx| this.accept_completion_at(ix, window, cx));
+                }
+            }),
+            Rc::new(move |ix, _window, cx| {
+                if let Some(studio) = studio_for_hover.upgrade() {
+                    studio.update(cx, |this, cx| {
+                        if this.completion_popup.selected_index != ix {
+                            this.completion_popup.select_index(ix);
+                            cx.notify();
+                        }
+                    });
+                }
+            }),
+            Rc::new(move |_window, cx| {
+                if let Some(studio) = studio_for_dismiss.upgrade() {
+                    studio.update(cx, |this, cx| {
+                        let cur = this.code_input.read(cx).cursor();
+                        this.completion_popup.dismiss(Some(cur));
+                        cx.notify();
+                    });
+                }
+            }),
+        );
+
         let editor_surface = div()
             .flex_1()
             .min_h(px(120.0))
             .w_full()
             .bg(rgba(bg_panel()))
+            .capture_key_down(cx.listener(
+                |this, event: &gpui::KeyDownEvent, window, cx| {
+                    if !this.code_input.focus_handle(cx).is_focused(window) {
+                        return;
+                    }
+                    let mods = &event.keystroke.modifiers;
+                    let key = event.keystroke.key.as_str();
+                    let no_mods = !mods.control && !mods.platform && !mods.alt && !mods.shift;
+
+                    // Cmd+Enter / Ctrl+Enter always runs the flow immediately from the editor.
+                    if (mods.platform || mods.control) && !mods.alt && key == "enter" {
+                        cx.stop_propagation();
+                        if this.completion_popup.open {
+                            this.completion_popup.close();
+                        }
+                        this.run_current_flow(window, cx);
+                        return;
+                    }
+
+                    // Explicit Ctrl+Space opens suggestions immediately on demand.
+                    if mods.control
+                        && !mods.platform
+                        && !mods.alt
+                        && !mods.shift
+                        && (key == "space" || event.keystroke.key_char.as_deref() == Some(" "))
+                    {
+                        cx.stop_propagation();
+                        this.trigger_code_completions(true, cx);
+                        return;
+                    }
+
+                    if !this.completion_popup.open {
+                        return;
+                    }
+
+                    if no_mods {
+                        match key {
+                            "enter" | "tab" => {
+                                cx.stop_propagation();
+                                let ix = this.completion_popup.selected_index;
+                                this.accept_completion_at(ix, window, cx);
+                                return;
+                            }
+                            "down" => {
+                                cx.stop_propagation();
+                                this.completion_popup.move_selection(1);
+                                cx.notify();
+                                return;
+                            }
+                            "up" => {
+                                cx.stop_propagation();
+                                this.completion_popup.move_selection(-1);
+                                cx.notify();
+                                return;
+                            }
+                            "pagedown" => {
+                                cx.stop_propagation();
+                                this.completion_popup.move_selection(6);
+                                cx.notify();
+                                return;
+                            }
+                            "pageup" => {
+                                cx.stop_propagation();
+                                this.completion_popup.move_selection(-6);
+                                cx.notify();
+                                return;
+                            }
+                            "escape" => {
+                                cx.stop_propagation();
+                                let cur = this.code_input.read(cx).cursor();
+                                this.completion_popup.dismiss(Some(cur));
+                                cx.notify();
+                                return;
+                            }
+                            "left" | "right" | "home" | "end" => {
+                                this.completion_popup.close();
+                                cx.notify();
+                                return;
+                            }
+                            _ => {}
+                        }
+                    } else if matches!(
+                        key,
+                        "enter" | "tab" | "up" | "down" | "left" | "right" | "home" | "end"
+                    ) {
+                        // Modified shortcuts (Cmd+Enter run, Alt+Up/Down move line, Shift+arrows,
+                        // Shift+Tab outdent) dismiss the menu and fall through normally.
+                        this.completion_popup.close();
+                        cx.notify();
+                    }
+                },
+            ))
             .on_key_down(cx.listener(
                 |this, event: &gpui::KeyDownEvent, window, cx| {
                     let mods = &event.keystroke.modifiers;
@@ -6584,7 +6823,8 @@ impl FlowStudioView {
                     .bordered(false)
                     .text_size(px(font_sz))
                     .h_full(),
-            );
+            )
+            .children(completion_overlay);
 
         // Rich IDE footer
         let footer = div()

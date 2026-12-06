@@ -1278,14 +1278,10 @@ impl Render for ViewerPanelView {
                                     .items_center()
                                     .gap(px(7.0))
                                     .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .w(px(8.0))
-                                            .h(px(8.0))
-                                            .flex_shrink_0()
-                                            .rounded(px(2.0))
-                                            .bg(rgba(stat.swatch_rgba())),
-                                    )
+                                    .child(crate::block_icons::render_block_thumbnail(
+                                        &stat.block_id,
+                                        14.0,
+                                    ))
                                     .child(
                                         div()
                                             .text_color(rgba(text_primary()))

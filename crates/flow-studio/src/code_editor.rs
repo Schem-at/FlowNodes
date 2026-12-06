@@ -2035,16 +2035,17 @@ struct FlowCompletionProvider {
 impl CompletionProvider for FlowCompletionProvider {
     fn completions(
         &self,
-        text: &Rope,
-        offset: usize,
+        _text: &Rope,
+        _offset: usize,
         _trigger: CompletionContext,
         _window: &mut Window,
         _cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
-        let src = text.to_string();
-        let node_ctx = self.ctx.read().map(|g| g.clone()).unwrap_or_default();
-        let items = compute_completions(&src, text, offset, &node_ctx);
-        Task::ready(Ok(CompletionResponse::Array(items)))
+        // Popup completions are owned by `crate::completion_popup::StudioCompletionState`
+        // so Flow Studio renders block pictures and consumes Enter/Tab/ArrowUp/ArrowDown
+        // cleanly in capture phase without `gpui-component`'s built-in menu propagating
+        // events into browser `beforeinput`/`selectionchange` handlers.
+        Task::ready(Ok(CompletionResponse::Array(Vec::new())))
     }
 
     fn inline_completion(
@@ -2075,12 +2076,16 @@ impl CompletionProvider for FlowCompletionProvider {
         Duration::from_millis(220)
     }
 
-    fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
-        let Some(ch) = new_text.chars().last() else {
-            return false;
-        };
-        ch == '.' || ch == '\'' || ch == '"' || ch.is_ascii_alphanumeric() || ch == '_'
+    fn is_completion_trigger(&self, _offset: usize, _new_text: &str, _cx: &mut App) -> bool {
+        // Inline ghost completions still schedule unconditionally; popup completion
+        // triggering is handled directly by `FlowStudioView`.
+        false
     }
+}
+
+/// Whether `ch` (the character just typed before the cursor) should auto-trigger the popup.
+pub fn is_popup_trigger_char(ch: char) -> bool {
+    ch == '.' || ch == '\'' || ch == '"' || ch == ':' || ch.is_ascii_alphanumeric() || ch == '_'
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2122,6 +2127,19 @@ pub fn compute_completions(
     rope: &Rope,
     offset: usize,
     node_ctx: &EditorNodeContext,
+) -> Vec<CompletionItem> {
+    compute_completions_with_mode(src, rope, offset, node_ctx, false)
+}
+
+/// Compute context-aware completions. When `explicit` is `true` (e.g. `Ctrl+Space`),
+/// relaxes minimum typed-character thresholds so block lists and top-level symbols
+/// open immediately on demand.
+pub fn compute_completions_with_mode(
+    src: &str,
+    rope: &Rope,
+    offset: usize,
+    node_ctx: &EditorNodeContext,
+    explicit: bool,
 ) -> Vec<CompletionItem> {
     let safe_offset = offset.min(src.len());
     if !src.is_char_boundary(safe_offset) {
@@ -2220,41 +2238,53 @@ pub fn compute_completions(
             || before_quote.contains(".line(")
             || before_quote.contains(".set(")
             || before_quote.contains(".set_block(")
+            || before_quote.contains(".replace(")
             || before_quote.contains(".sphere(")
             || before_quote.contains(".cylinder(")
             || before_quote.contains("solid(")
+            || before_quote.contains("checker(")
+            || before_quote.contains("strata(")
             || before_quote.ends_with("surface:")
             || before_quote.ends_with("subsurface:")
             || before_quote.ends_with("deep:")
+            || before_quote.ends_with("block:")
+            || before_quote.ends_with("material:")
             || before_quote.ends_with('[')
             || before_quote.ends_with(',')
             || typed.starts_with("minecraft:");
         let _ = quote_ch;
 
-        if looks_like_block_ctx && (typed.len() >= 2 || before_quote.contains("block(") || before_quote.ends_with("surface:")) {
+        if looks_like_block_ctx
+            && (explicit
+                || typed.len() >= 2
+                || typed.starts_with("minecraft:")
+                || before_quote.contains("block(")
+                || before_quote.ends_with("surface:")
+                || before_quote.contains("solid("))
+        {
+            let has_ns = typed.starts_with("minecraft:");
             let clean_q = typed.strip_prefix("minecraft:").unwrap_or(typed);
-            let matches = catalog().search(clean_q, None, None, 20);
+            let matches = catalog().search(clean_q, None, None, 32);
             if !matches.is_empty() {
                 return matches
                     .into_iter()
                     .enumerate()
                     .map(|(idx, blk)| {
                         let short = blk.id.strip_prefix("minecraft:").unwrap_or(blk.id).to_owned();
-                        let insert = if typed.starts_with("minecraft:") {
-                            blk.id.to_owned()
-                        } else {
-                            short.clone()
-                        };
-                        make_completion_item(
+                        let label = if has_ns { blk.id.to_owned() } else { short.clone() };
+                        let insert = if has_ns { blk.id.to_owned() } else { short };
+                        let mut item = make_completion_item(
                             rope,
                             str_start..safe_offset,
-                            short,
+                            label,
                             insert,
                             CompletionItemKind::VALUE,
                             Some(blk.display_name.to_owned()),
                             Some(format!("Minecraft block **`{}`** (`{}`)", blk.id, blk.display_name)),
                             &format!("1{idx:02}"),
-                        )
+                        );
+                        item.data = Some(serde_json::json!({ "blockId": blk.id }));
+                        item
                     })
                     .collect();
             }
@@ -2376,7 +2406,7 @@ pub fn compute_completions(
         }
     }
 
-    if prefix.is_empty() {
+    if prefix.is_empty() && !explicit {
         return Vec::new();
     }
 
@@ -2490,6 +2520,12 @@ pub fn compute_completions(
         }
     }
 
+    items.sort_by(|a, b| {
+        a.sort_text
+            .as_deref()
+            .unwrap_or(&a.label)
+            .cmp(b.sort_text.as_deref().unwrap_or(&b.label))
+    });
     items
 }
 
@@ -4164,5 +4200,37 @@ return { schematic: field!.voxelize(mat) };"#;
         assert_eq!(extract_error_line("ReferenceError: x is not defined at <eval>:17:5"), Some(17));
         assert_eq!(extract_error_line("SyntaxError on line 42: unexpected token"), Some(42));
         assert_eq!(extract_error_line("Script cancelled"), None);
+    }
+
+    #[test]
+    fn block_completions_include_block_id_metadata_and_rank_prefixes_first() {
+        let ctx = EditorNodeContext::default();
+        let src = "b.set(0, 0, 0, 'minecraft:stone";
+        let rope = Rope::from(src);
+        let items = compute_completions(src, &rope, src.len(), &ctx);
+        assert!(!items.is_empty(), "expected block completions for minecraft:stone");
+        assert_eq!(items[0].label, "minecraft:stone");
+        assert_eq!(
+            crate::completion_popup::completion_block_id(&items[0]),
+            Some("minecraft:stone")
+        );
+        assert!(
+            items.iter().take(10).any(|i| i.label == "minecraft:stone_bricks"),
+            "stone_bricks should rank near the top for 'stone' query"
+        );
+
+        // Explicit Ctrl+Space inside empty quotes triggers block suggestions immediately
+        let empty_q = "b.set(0, 0, 0, '";
+        let empty_rope = Rope::from(empty_q);
+        assert!(compute_completions(empty_q, &empty_rope, empty_q.len(), &ctx).is_empty());
+        let explicit_items =
+            compute_completions_with_mode(empty_q, &empty_rope, empty_q.len(), &ctx, true);
+        assert!(!explicit_items.is_empty());
+        assert!(crate::completion_popup::completion_block_id(&explicit_items[0]).is_some());
+
+        // Explicit Ctrl+Space on empty line opens top-level symbols
+        let blank_rope = Rope::from("");
+        let top = compute_completions_with_mode("", &blank_rope, 0, &ctx, true);
+        assert!(top.iter().any(|i| i.label == "Field"));
     }
 }
