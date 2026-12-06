@@ -11,8 +11,33 @@ use crate::value::FlowValue;
 use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
+
+type FfiLimitsKey = (usize, u64, usize, usize, usize, usize, usize);
+
+struct CachedFfiEngine {
+    flow_id: Option<String>,
+    limits_key: FfiLimitsKey,
+    engine: FlowEngine,
+}
+
+fn limits_key_for(opts: &EngineOptions) -> FfiLimitsKey {
+    (
+        opts.max_blocks_per_build,
+        opts.max_sdf_sample_volume,
+        opts.max_grid_cells,
+        opts.max_total_host_bytes,
+        opts.max_memory_bytes,
+        opts.max_stack_bytes,
+        opts.max_node_executions,
+    )
+}
+
+thread_local! {
+    static FFI_ENGINE: RefCell<Option<CachedFfiEngine>> = const { RefCell::new(None) };
+}
 
 #[derive(Debug, Default, Deserialize)]
 struct FfiOptions {
@@ -173,8 +198,53 @@ pub unsafe extern "C" fn flow_engine_run_with_options_json(
             .map_err(|e| FlowError::invalid_graph(format!("invalid Flow document JSON: {e}")))?;
         let engine_opts = ffi_opts.to_engine_options();
         let max_art_bytes = engine_opts.max_artifact_bytes;
-        let mut engine = FlowEngine::with_options(engine_opts)?;
-        let res = engine.run(&doc, &inputs_map)?;
+        let use_cache = engine_opts.use_cache;
+        let doc_id = doc.id.clone();
+        let limits_key = limits_key_for(&engine_opts);
+
+        // Reuse the warm thread-local FlowEngine across sequential runs of the same flow & limits
+        // so unchanged upstream stages hit the content-hashed MemoCache (0ms) and QuickJS stays warm.
+        // Drop the cached instance if a run hits a timeout/memory limit so the worker stays healthy.
+        let mut cached = FFI_ENGINE.with(|slot| slot.borrow_mut().take());
+        let mut engine = match cached.take() {
+            Some(mut entry) => {
+                if !use_cache || entry.flow_id != doc_id || entry.limits_key != limits_key {
+                    entry.engine.clear_cache();
+                }
+                entry.engine.set_options(engine_opts);
+                entry.engine
+            }
+            None => FlowEngine::with_options(engine_opts)?,
+        };
+        let run_result = engine.run(&doc, &inputs_map);
+        let res = match run_result {
+            Ok(res) => {
+                FFI_ENGINE.with(|slot| {
+                    *slot.borrow_mut() = Some(CachedFfiEngine {
+                        flow_id: doc_id,
+                        limits_key,
+                        engine,
+                    });
+                });
+                res
+            }
+            Err(err) => {
+                let keep_engine = !matches!(
+                    err.code,
+                    ErrorCode::Timeout | ErrorCode::MemoryLimit | ErrorCode::Cancelled
+                );
+                if keep_engine {
+                    FFI_ENGINE.with(|slot| {
+                        *slot.borrow_mut() = Some(CachedFfiEngine {
+                            flow_id: doc_id,
+                            limits_key,
+                            engine,
+                        });
+                    });
+                }
+                return Err(err);
+            }
+        };
 
         let mut payload = res.to_json_summary();
         if let Some(obj) = payload.as_object_mut() {

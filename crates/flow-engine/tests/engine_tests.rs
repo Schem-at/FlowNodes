@@ -1183,3 +1183,65 @@ fn max_grid_cells_defaults_to_and_caps_at_nucleation_limit() {
     let err2 = raised_engine.run(&oversize_grid, &Map::new()).unwrap_err();
     assert_eq!(err2.code, ErrorCode::MemoryLimit, "{err2}");
 }
+
+#[test]
+fn ffi_reuses_upstream_memo_cache_when_only_downstream_node_changes() {
+    use std::ffi::{CStr, CString};
+
+    let make_flow = |mult: i32| {
+        json!({
+            "format": 3,
+            "id": "ffi-upstream-reuse",
+            "nodes": [
+                {
+                    "id": "up",
+                    "type": "code",
+                    "data": { "code": "return { base: 21 };" }
+                },
+                {
+                    "id": "down",
+                    "type": "code",
+                    "data": { "code": format!("function generate(inputs) {{ return {{ out: inputs.base * {mult} }}; }}") }
+                },
+                {
+                    "id": "sink",
+                    "type": "output",
+                    "data": { "label": "out", "dataType": "number" }
+                }
+            ],
+            "edges": [
+                { "id": "e1", "source": "up", "sourceHandle": "base", "target": "down", "targetHandle": "base" },
+                { "id": "e2", "source": "down", "sourceHandle": "out", "target": "sink", "targetHandle": "value" }
+            ]
+        })
+        .to_string()
+    };
+
+    let run = |flow_str: &str| -> Value {
+        let f = CString::new(flow_str).unwrap();
+        let i = CString::new("{}").unwrap();
+        let o = CString::new(r#"{"trace":true}"#).unwrap();
+        unsafe {
+            let ptr = flow_engine::ffi::flow_engine_run_with_options_json(
+                f.as_ptr(),
+                i.as_ptr(),
+                o.as_ptr(),
+            );
+            let txt = CStr::from_ptr(ptr).to_str().unwrap().to_owned();
+            flow_engine::ffi::flow_engine_free_string(ptr);
+            serde_json::from_str(&txt).unwrap()
+        }
+    };
+
+    let r1 = run(&make_flow(2));
+    assert_eq!(r1["ok"], Value::Bool(true));
+    assert_eq!(r1["outputs"]["out"], json!(42.0));
+    assert_eq!(r1["trace"]["up"]["cached"], Value::Bool(false));
+
+    // Edit ONLY downstream node `down`: upstream `up` must be reused from the FFI MemoCache!
+    let r2 = run(&make_flow(3));
+    assert_eq!(r2["ok"], Value::Bool(true));
+    assert_eq!(r2["outputs"]["out"], json!(63.0));
+    assert_eq!(r2["trace"]["up"]["cached"], Value::Bool(true));
+    assert_eq!(r2["trace"]["down"]["cached"], Value::Bool(false));
+}

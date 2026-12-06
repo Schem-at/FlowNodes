@@ -229,10 +229,14 @@ impl FlowEngine {
             max_stack_bytes: options.max_stack_bytes,
         };
         let js = JsRuntime::new(Arc::clone(&active_providers), &limits)?;
+        #[cfg(target_arch = "wasm32")]
+        let memo = MemoCache::new(24, 1_500_000);
+        #[cfg(not(target_arch = "wasm32"))]
+        let memo = MemoCache::new(128, 4_000_000);
         Ok(Self {
             js,
             ts_cache: TsCompilerCache::new(),
-            memo: MemoCache::new(128, 4_000_000),
+            memo,
             default_providers,
             active_providers,
             options,
