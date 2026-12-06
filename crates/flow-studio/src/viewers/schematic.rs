@@ -1025,6 +1025,79 @@ mod tests {
     }
 
     #[test]
+    fn campfire_pillar_preserves_solid_atlas_uvs_in_compact_stream() {
+        let mut pack = ResourcePackSource::builtin_procedural();
+        let campfire_bs = r#"{"variants":{"facing=north,lit=true":{"model":"minecraft:block/campfire"},"facing=north,lit=false":{"model":"minecraft:block/campfire"}}}"#;
+        let campfire_model = r##"{"textures":{"log":"block/campfire_log","lit_log":"minecraft:block/campfire_log_lit","fire":"minecraft:block/campfire_fire"},"elements":[{"from":[0,0,0],"to":[16,7,16],"faces":{"down":{"texture":"#log"},"up":{"texture":"#lit_log"},"north":{"texture":"#log"},"south":{"texture":"#log"},"west":{"texture":"#log"},"east":{"texture":"#log"}}},{"from":[2,4,8],"to":[14,16,8],"faces":{"north":{"texture":"#fire"},"south":{"texture":"#fire"}}}]}"##;
+        pack.add_blockstate_json("minecraft:campfire", campfire_bs)
+            .unwrap();
+        pack.add_model_json("minecraft:block/campfire", campfire_model)
+            .unwrap();
+        pack.add_texture(
+            "minecraft:block/campfire_log",
+            16,
+            16,
+            vec![120, 80, 40, 255].repeat(16 * 16),
+        )
+        .unwrap();
+        pack.add_texture(
+            "minecraft:block/campfire_log_lit",
+            16,
+            16,
+            vec![220, 100, 20, 255].repeat(16 * 16),
+        )
+        .unwrap();
+        pack.add_texture(
+            "minecraft:block/campfire_fire",
+            16,
+            16,
+            vec![255, 160, 20, 255].repeat(16 * 16),
+        )
+        .unwrap();
+        for i in 0..12 {
+            pack.add_texture(
+                &format!("minecraft:particle/big_smoke_{i}"),
+                16,
+                16,
+                vec![200, 200, 200, 255].repeat(16 * 16),
+            )
+            .unwrap();
+        }
+
+        let mut s = nucleation::UniversalSchematic::new("Campfire Pillar".to_string());
+        s.fill_cuboid_str((-1, 0, -1), (1, 0, 1), "minecraft:polished_andesite");
+        s.fill_cuboid_str((0, 1, 0), (0, 9, 0), "minecraft:stone_bricks");
+        s.fill_cuboid_str((-1, 10, -1), (1, 10, 1), "minecraft:chiseled_stone_bricks");
+        let _ = s.set_block_from_string(0, 11, 0, "minecraft:campfire");
+
+        let mut stream =
+            nucleation::meshing::surface_chunks::stream_compact_chunks(&s, &pack, &MeshConfig::default(), 1)
+                .unwrap();
+        let atlas = stream.take_atlas().expect("shared atlas");
+        let mut opaque_verts = 0usize;
+        let mut transparent_hits = 0usize;
+        for chunk in stream {
+            let chunk = chunk.unwrap();
+            for batch in &chunk.opaque {
+                for v in &batch.vertices {
+                    if v.tile_id == 0 {
+                        opaque_verts += 1;
+                        let u = (v.uv[0] as f32 / 65535.0).clamp(0.0, 0.9999);
+                        let tv = (v.uv[1] as f32 / 65535.0).clamp(0.0, 0.9999);
+                        let px = (u * atlas.width as f32) as usize;
+                        let py = (tv * atlas.height as f32) as usize;
+                        if atlas.pixels[(py * atlas.width as usize + px) * 4 + 3] == 0 {
+                            transparent_hits += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(opaque_verts > 0);
+        assert_eq!(transparent_hits, 0);
+    }
+
+    #[test]
     #[ignore = "manual benchmark for large terrain schematics (/tmp/terrain_334.schem)"]
     fn bench_large_terrain_decode_and_mesh() {
         let bytes = std::fs::read("/tmp/terrain_334.schem").expect("run JS bench first");
