@@ -403,6 +403,25 @@ pub const SCRIPT_GUIDES: &[GuideDoc] = &[
                     ]),
                 ],
             },
+            GuideSection {
+                id: "rt-containers",
+                title: "Containers, redstone signals & block data",
+                blocks: &[
+                    GuideBlock::Paragraph(
+                        "Fill chests, barrels, hoppers, shulker boxes, dispensers, furnaces, brewing stands, jukeboxes, lecterns, signs, and item frames with either typed helpers (b.setChest, b.setHopper, b.setSign, …) or Nucleation's inline {…} brace shorthands on b.set(). All block entities and entities round-trip cleanly into .schem and .litematic files.",
+                    ),
+                    GuideBlock::Code {
+                        label: "Storage kit, comparator calibration & brace shorthands",
+                        code: "const b = Build.create('Storage Kit');\nb.setChest(0, 0, 0, [['minecraft:diamond', 12], ['minecraft:oak_planks', 130]], { facing: 'south', name: 'Loot' });\nb.setHopper(1, 0, 0, [['minecraft:emerald', 41], ['minecraft:stick', 1], ['minecraft:stick', 1], ['minecraft:stick', 1], ['minecraft:stick', 1]]);\nb.set(2, 0, 0, 'minecraft:barrel[facing=up]{signal=13}');\nb.set(3, 0, 0, 'minecraft:jukebox{record=pigstep}');\nb.setSign(4, 0, 0, ['Storage', 'Level 1'], { wood: 'spruce', glowing: true, waxed: true });\nreturn { schematic: b, items: Table.toCsv(b.itemCounts()) };",
+                        runnable: true,
+                    },
+                    GuideBlock::Bullets(&[
+                        "Inline brace shorthands on b.set(): {signal=13}, {signal=9,item=stick}, {items=[diamond*64,emerald*12]}, {record=pigstep}, and raw SNBT fields like Lock:\"key\" or LootTable:\"...\".",
+                        "Typed helpers: b.setChest, b.setBarrel, b.setHopper, b.setShulker, b.setDispenser, b.setDropper, b.setFurnace, b.setBrewingStand, b.setContainerSignal, b.setJukebox, b.setLectern, b.setSign, b.setItemFrame.",
+                        "Inspect & count: b.getContainer(x, y, z) returns slots, items, customName, and comparator signal (0–15); b.itemCounts() aggregates every item across the build for a survival shopping list.",
+                    ]),
+                ],
+            },
         ],
     },
     // =========================================================================
@@ -419,7 +438,7 @@ pub const SCRIPT_GUIDES: &[GuideDoc] = &[
                 title: "Global API map",
                 blocks: &[
                     GuideBlock::Bullets(&[
-                        "3D Voxels: Build (create, fromBytes, set, box, hollowBox, walls, sphere, line, paste, fillExpr, rotateY, flipX, counts).",
+                        "3D Voxels & Containers: Build (create, fromBytes, set with {signal=/items=/record=}, box, hollowBox, walls, sphere, line, paste, fillExpr, rotateY, flipX, counts, setChest/Barrel/Hopper/Shulker/Dispenser/Furnace/BrewingStand/Jukebox/Lectern/Sign/ItemFrame, getContainer, itemCounts).",
                         "3D Shapes & Painting: Field (sphere, box, ellipsoid, cylinder, torus, perlin2/3, expr, smoothUnion, subtract, shell, displace, tag, voxelize) & Material (solid, weighted, oklabGradient, islandTerrain, byTag).",
                         "2D Terrain: Grid (create, fromField, fromArray, normalize, clamp, terrace, blur, erode, toHeightmap, toBiomes).",
                         "Palettes & Pixel Art: Palette (concrete, wool, terracotta, wood, grayscale, solid, fromBlocks, sorted, gradient) & Image + Blocks (pixelArt, export, measure, voxelizeModel, extrudeFootprints).",

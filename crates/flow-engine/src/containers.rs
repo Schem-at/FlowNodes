@@ -7,6 +7,7 @@ use crate::value::normalize_block_id;
 use nucleation::block_entity::BlockEntity;
 use nucleation::block_position::BlockPosition;
 use nucleation::nbt::{NbtMap, NbtValue};
+use nucleation::utils::container_spec::get_container_spec;
 use nucleation::{Entity, NbtValue as EntityNbtValue, UniversalSchematic};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value as JsonValue};
@@ -33,95 +34,65 @@ pub fn normalize_item_id(raw: &str) -> String {
     }
 }
 
-/// Look up slot count and block-entity ID for any standard container block state string.
+/// Look up slot count and block-entity ID for any standard container block state string,
+/// delegating directly to `nucleation::utils::container_spec::get_container_spec`.
 pub fn container_spec_for_block(block_state: &str) -> ContainerKindSpec {
     let norm = normalize_block_id(block_state);
-    let base = norm.split('[').next().unwrap_or(&norm);
+    let base = norm.split(['[', '{']).next().unwrap_or(&norm);
     let short = base.strip_prefix("minecraft:").unwrap_or(base);
-    if short == "hopper" {
-        ContainerKindSpec {
-            entity_id: "minecraft:hopper",
-            slots: 5,
-            default_block: "minecraft:hopper",
-        }
-    } else if short == "dispenser" {
-        ContainerKindSpec {
-            entity_id: "minecraft:dispenser",
-            slots: 9,
-            default_block: "minecraft:dispenser",
-        }
-    } else if short == "dropper" {
-        ContainerKindSpec {
-            entity_id: "minecraft:dropper",
-            slots: 9,
-            default_block: "minecraft:dropper",
-        }
-    } else if short == "crafter" {
-        ContainerKindSpec {
+
+    if let Some(nuc_spec) = get_container_spec(short) {
+        let (entity_id, default_block) = match nuc_spec.block_type {
+            "barrel" => ("minecraft:barrel", "minecraft:barrel"),
+            "trapped_chest" => ("minecraft:trapped_chest", "minecraft:trapped_chest"),
+            "shulker_box" => ("minecraft:shulker_box", "minecraft:shulker_box"),
+            "hopper" => ("minecraft:hopper", "minecraft:hopper"),
+            "dispenser" => ("minecraft:dispenser", "minecraft:dispenser"),
+            "dropper" => ("minecraft:dropper", "minecraft:dropper"),
+            "furnace" => ("minecraft:furnace", "minecraft:furnace"),
+            "blast_furnace" => ("minecraft:blast_furnace", "minecraft:blast_furnace"),
+            "smoker" => ("minecraft:smoker", "minecraft:smoker"),
+            "brewing_stand" => ("minecraft:brewing_stand", "minecraft:brewing_stand"),
+            _ => ("minecraft:chest", "minecraft:chest"),
+        };
+        return ContainerKindSpec {
+            entity_id,
+            slots: nuc_spec.slots as usize,
+            default_block,
+        };
+    }
+
+    match short {
+        "crafter" => ContainerKindSpec {
             entity_id: "minecraft:crafter",
             slots: 9,
             default_block: "minecraft:crafter",
-        }
-    } else if short == "furnace" {
-        ContainerKindSpec {
-            entity_id: "minecraft:furnace",
-            slots: 3,
-            default_block: "minecraft:furnace",
-        }
-    } else if short == "blast_furnace" {
-        ContainerKindSpec {
-            entity_id: "minecraft:blast_furnace",
-            slots: 3,
-            default_block: "minecraft:blast_furnace",
-        }
-    } else if short == "smoker" {
-        ContainerKindSpec {
-            entity_id: "minecraft:smoker",
-            slots: 3,
-            default_block: "minecraft:smoker",
-        }
-    } else if short == "brewing_stand" {
-        ContainerKindSpec {
-            entity_id: "minecraft:brewing_stand",
-            slots: 5,
-            default_block: "minecraft:brewing_stand",
-        }
-    } else if short == "chiseled_bookshelf" {
-        ContainerKindSpec {
+        },
+        "chiseled_bookshelf" => ContainerKindSpec {
             entity_id: "minecraft:chiseled_bookshelf",
             slots: 6,
             default_block: "minecraft:chiseled_bookshelf",
-        }
-    } else if short == "decorated_pot" {
-        ContainerKindSpec {
+        },
+        "decorated_pot" => ContainerKindSpec {
             entity_id: "minecraft:decorated_pot",
             slots: 1,
             default_block: "minecraft:decorated_pot",
-        }
-    } else if short == "barrel" {
-        ContainerKindSpec {
-            entity_id: "minecraft:barrel",
-            slots: 27,
-            default_block: "minecraft:barrel",
-        }
-    } else if short == "trapped_chest" {
-        ContainerKindSpec {
-            entity_id: "minecraft:trapped_chest",
-            slots: 27,
-            default_block: "minecraft:trapped_chest",
-        }
-    } else if short == "shulker_box" || short.ends_with("_shulker_box") {
-        ContainerKindSpec {
-            entity_id: "minecraft:shulker_box",
-            slots: 27,
-            default_block: "minecraft:shulker_box",
-        }
-    } else {
-        ContainerKindSpec {
+        },
+        "jukebox" => ContainerKindSpec {
+            entity_id: "minecraft:jukebox",
+            slots: 1,
+            default_block: "minecraft:jukebox",
+        },
+        "lectern" => ContainerKindSpec {
+            entity_id: "minecraft:lectern",
+            slots: 1,
+            default_block: "minecraft:lectern",
+        },
+        _ => ContainerKindSpec {
             entity_id: "minecraft:chest",
             slots: 27,
             default_block: "minecraft:chest",
-        }
+        },
     }
 }
 

@@ -204,3 +204,49 @@ return { verified: true };
     let out = run_script(script, "verified");
     assert!(matches!(out, FlowValue::Bool(true)), "unexpected output: {out:?}");
 }
+
+#[test]
+fn brace_shorthands_work_in_build_set_and_round_trip() {
+    let script = r#"
+const b = Build.create('Brace Shorthands');
+b.box(0, 0, 0, 3, 0, 0, 'minecraft:stone_bricks');
+b.set(0, 1, 0, 'minecraft:barrel[facing=up]{signal=13}');
+b.set(1, 1, 0, 'minecraft:chest[facing=south]{items=[diamond*64,emerald*12]}');
+b.set(2, 1, 0, 'minecraft:jukebox{record=pigstep}');
+b.set(3, 1, 0, 'minecraft:hopper{signal=5,item=stick,Lock:"key1"}');
+
+function check(src, label) {
+  const barrel = src.getContainer(0, 1, 0);
+  if (!barrel || barrel.signal !== 13) {
+    throw new Error(label + ': barrel signal expected 13, got ' + JSON.stringify(barrel));
+  }
+  const chest = src.getContainer(1, 1, 0);
+  if (!chest || chest.items.length !== 2 || chest.items[0].id !== 'minecraft:diamond' || chest.items[0].count !== 64 || chest.items[1].id !== 'minecraft:emerald' || chest.items[1].count !== 12) {
+    throw new Error(label + ': chest items mismatch: ' + JSON.stringify(chest));
+  }
+  const juke = src.getContainer(2, 1, 0);
+  if (!juke || !juke.items[0] || juke.items[0].id !== 'minecraft:music_disc_pigstep') {
+    throw new Error(label + ': jukebox record mismatch: ' + JSON.stringify(juke));
+  }
+  const hopper = src.getContainer(3, 1, 0);
+  const hopperBe = src.getBlockEntity(3, 1, 0);
+  if (!hopper || hopper.signal !== 5 || !hopperBe || hopperBe.nbt.Lock !== 'key1') {
+    throw new Error(label + ': hopper signal/Lock mismatch: ' + JSON.stringify({ hopper, hopperBe }));
+  }
+  const bom = src.itemCounts();
+  if (!bom.some(r => r.item === 'minecraft:diamond' && r.count === 64)) {
+    throw new Error(label + ': diamond missing from BOM');
+  }
+}
+
+check(b, 'original');
+const schemOut = Blocks.export(b, 'schem');
+check(Build.fromBytes(Bytes.fromBase64(schemOut.base64), 'schem'), 'schem');
+const litOut = Blocks.export(b, 'litematic');
+check(Build.fromBytes(Bytes.fromBase64(litOut.base64), 'litematic'), 'litematic');
+return { ok: true };
+"#;
+
+    let out = run_script(script, "ok");
+    assert!(matches!(out, FlowValue::Bool(true)), "unexpected output: {out:?}");
+}
