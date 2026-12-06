@@ -386,13 +386,15 @@ pub fn summarize_trace_value(v: &Value) -> String {
             }
         }
         Value::Object(obj) => {
-            // Recognize flow-engine's typed summaries (schematic, image, grid, artifact, bytes)
+            // Recognize flow-engine's typed summaries (`__type`, `kind`, or `type`)
             let kind = obj
-                .get("kind")
+                .get("__type")
+                .or_else(|| obj.get("kind"))
                 .or_else(|| obj.get("type"))
                 .and_then(|k| k.as_str())
-                .unwrap_or("");
-            match kind {
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match kind.as_str() {
                 "schematic" | "build" => {
                     let w = obj.get("width").and_then(|x| x.as_u64());
                     let h = obj.get("height").and_then(|x| x.as_u64());

@@ -3937,6 +3937,37 @@ impl FlowStudioView {
                         .into_any_element()
                 } else {
                     let nid_sel = nid.clone();
+                    let parsed_col = parse_color_literal(&cur);
+                    let color_quick_swatches: Vec<gpui::AnyElement> = if parsed_col.is_some() {
+                        ["#0ea5e9", "#f59e0b", "#10b981", "#dc2626", "#8b5cf6", "#e2e8f0"]
+                            .iter()
+                            .enumerate()
+                            .map(|(six, hex)| {
+                                let (c, _) = parse_color_literal(hex).unwrap();
+                                let nid_sw = nid.clone();
+                                let hex_s = (*hex).to_owned();
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "{id_prefix}-strcol-{node_id}-{six}"
+                                    )))
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_node_value(
+                                            &nid_sw,
+                                            Value::String(hex_s.clone()),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(render_color_swatch(c, 13.0))
+                                    .into_any_element()
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     div()
                         .id(SharedString::from(format!("{id_prefix}-strsel-{node_id}")))
                         .px_2()
@@ -3946,6 +3977,10 @@ impl FlowStudioView {
                         .bg(rgba(bg_inset()))
                         .border_1()
                         .border_color(rgba(border_control()))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
                         .text_xs()
                         .text_color(if cur.is_empty() {
                             rgba(text_muted())
@@ -3955,10 +3990,33 @@ impl FlowStudioView {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.focus_field_in_inspector(&nid_sel, window, cx);
                         }))
-                        .child(if cur.is_empty() {
-                            "(click to edit text)".to_owned()
-                        } else {
-                            cur
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w_0()
+                                .children(parsed_col.map(|(c, _)| render_color_swatch(c, 13.0)))
+                                .child(
+                                    div()
+                                        .when(parsed_col.is_some(), |el| el.font_family(FONT_MONO))
+                                        .truncate()
+                                        .child(if cur.is_empty() {
+                                            "(click to edit text)".to_owned()
+                                        } else {
+                                            cur
+                                        }),
+                                ),
+                        )
+                        .when(!color_quick_swatches.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .flex_shrink_0()
+                                    .children(color_quick_swatches),
+                            )
                         })
                         .into_any_element()
                 }
