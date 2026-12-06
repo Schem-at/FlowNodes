@@ -25,9 +25,11 @@ use crate::bundle::pack_flow_bundle;
 use crate::catalog::{PALETTE_PRESETS, PaletteChoice, canonical_block_id, catalog};
 use crate::code_editor::{
     EditorNodeContext, PortHint, ScriptDiagnosticsSummary, active_signature_hint,
-    analyze_flow_script, compute_completions_with_mode, configure_flow_editor, duplicate_lines,
-    extract_error_line, format_flow_script, input_snippet_for_port, is_popup_trigger_char,
-    move_lines, toggle_line_comments,
+    analyze_flow_script, compute_completions_with_mode, compute_delete_lines, compute_line_cut,
+    compute_line_paste_offset, configure_flow_editor, current_line_copy_text, duplicate_lines,
+    duplicate_lines_up, expand_line_selection, extract_error_line, input_snippet_for_port,
+    insert_line_above_edit, is_popup_trigger_char, move_lines, next_occurrence_range,
+    toggle_line_comments, try_format_flow_script, word_range_at,
 };
 use crate::completion_popup::{
     StudioCompletionState, extract_completion_query, render_completion_popup,
@@ -48,13 +50,19 @@ use crate::flow_doc::{
 use crate::host::{InitialContext, SampleEntry, is_web};
 use crate::icons::{StudioIcon, icon};
 use crate::inline_values::{
-    InlineValueCache, InlineValueKind, InlineValueOccurrence, InlineValuePickerState,
-    format_color_as, parse_color_literal, render_color_swatch, render_inline_value_overlay,
+    InlineInputAction, InlineInputControlInfo, InlineInputWidget, InlineValueCache,
+    InlineValueKind, InlineValueOccurrence, InlineValuePickerState, format_color_as,
+    parse_color_literal, render_color_swatch, render_inline_value_overlay,
     render_inline_value_picker,
 };
 use crate::node_focus::{
-    NodeInputSlot, RunScope, build_node_focused_flow, format_upstream_port_summary,
-    inspect_node_inputs, is_multi_node_flow,
+    NodeInputSlot, RunScope, apply_port_overrides_to_flow, build_node_focused_flow,
+    format_upstream_port_summary, inspect_node_inputs, is_multi_node_flow,
+};
+use crate::palette_composer::{
+    BlockCategory, PaletteComposerAction, PaletteComposerState, browse_blocks,
+    dedup_preserving_order, generate_oklab_block_gradient, preset_block_list,
+    render_palette_composer, sort_blocks_by_hue, sort_blocks_by_lightness,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::host::{FileInputPayload, PickedFile};
@@ -66,6 +74,7 @@ use crate::projection::{
 use crate::runner::FlowRunResult;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::runner::run_flow_sync;
+use crate::snippets::{FLOW_SNIPPETS, SnippetSession, expand_snippet_template};
 use crate::theme::*;
 use crate::viewers::ViewerData;
 #[cfg(not(target_arch = "wasm32"))]
@@ -111,8 +120,17 @@ pub struct FlowStudioView {
     hovered_inline_range: Option<std::ops::Range<usize>>,
     inline_picker: Option<InlineValuePickerState>,
     inline_picker_input: Entity<InputState>,
+    palette_composer: Option<PaletteComposerState>,
+    palette_composer_input: Entity<InputState>,
     diag_generation: u64,
     last_code_snapshot: String,
+    /// Whole-line payload copied/cut via empty-selection `Cmd/Ctrl+C` or `Cmd/Ctrl+X`,
+    /// used so `Cmd/Ctrl+V` with empty selection inserts the line above (VS Code convention).
+    last_line_clipboard: Option<String>,
+    /// Tracked occurrence ranges for sequential `Cmd/Ctrl+D` multi-cursor selection.
+    cmd_d_selections: Vec<std::ops::Range<usize>>,
+    /// Active snippet tab-stop navigation session (`Tab` / `Shift+Tab` / `Escape`).
+    snippet_session: Option<SnippetSession>,
     _keystroke_interceptor: gpui::Subscription,
     editor_node_ctx: Arc<RwLock<EditorNodeContext>>,
     editor_diag_summary: ScriptDiagnosticsSummary,
@@ -153,6 +171,7 @@ pub struct FlowStudioView {
     run_scope: RunScope,
     node_port_overrides: HashMap<(String, String), Value>,
     run_inputs_collapsed: bool,
+    code_inputs_drawer_open: bool,
     fp_immersive_mode: bool,
     fp_inputs_open: bool,
     selected_output_key: Option<String>,
@@ -324,6 +343,10 @@ impl FlowStudioView {
             cx.new(|cx| InputState::new(window, cx).placeholder("Line number (e.g. 42)"));
         let inline_picker_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search blocks or #hex / rgb(...)"));
+        let palette_composer_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search blocks to add (Enter adds first match)...")
+        });
 
         cx.subscribe_in(
             &goto_line_input,
@@ -423,6 +446,9 @@ impl FlowStudioView {
 
         cx.subscribe(&code_input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Blur) {
+                this.last_line_clipboard = None;
+                this.cmd_d_selections.clear();
+                this.snippet_session = None;
                 if this.completion_popup.open {
                     this.completion_popup.close();
                     cx.notify();
@@ -430,6 +456,7 @@ impl FlowStudioView {
                 return;
             }
             if matches!(event, InputEvent::Change) {
+                this.cmd_d_selections.clear();
                 if this.suppress_editor_sync {
                     let cur_val = input.read(cx).value().to_string();
                     this.inline_values.update(&cur_val);
@@ -441,7 +468,13 @@ impl FlowStudioView {
                     let ed = input.read(cx);
                     (ed.value().to_string(), ed.cursor())
                 };
+                if let Some(sess) = this.snippet_session.as_mut()
+                    && !sess.on_document_edit(updated.len(), cursor)
+                {
+                    this.snippet_session = None;
+                }
                 this.inline_picker = None;
+                this.palette_composer = None;
                 this.hovered_inline_range = None;
                 let line_count = updated.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
                 if line_count <= 120 {
@@ -463,14 +496,47 @@ impl FlowStudioView {
                     let q = input.read(cx).value().to_string();
                     if let Some(picker) = this.inline_picker.as_mut() {
                         match &picker.occurrence.kind {
-                            InlineValueKind::Block { .. } => picker.search_query = q,
+                            InlineValueKind::Block { .. } | InlineValueKind::InputBinding { .. } => {
+                                picker.search_query = q;
+                            }
                             InlineValueKind::Color { .. } => picker.custom_color_text = q,
+                            InlineValueKind::BlockArray { .. } => {}
                         }
                         cx.notify();
                     }
                 }
                 InputEvent::PressEnter { .. } => {
                     this.submit_inline_picker_input(window, cx);
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &palette_composer_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let q = input.read(cx).value().to_string();
+                    if let Some(comp) = this.palette_composer.as_mut() {
+                        comp.search_query = q;
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    let (cat, q) = match this.palette_composer.as_ref() {
+                        Some(c) => (c.category, c.search_query.clone()),
+                        None => return,
+                    };
+                    if let Some(first) = browse_blocks(cat, &q, 1).into_iter().next() {
+                        let bid = first.id.to_owned();
+                        this.handle_palette_composer_action(
+                            PaletteComposerAction::AppendBlock(bid),
+                            window,
+                            cx,
+                        );
+                    }
                 }
                 _ => {}
             },
@@ -853,8 +919,13 @@ impl FlowStudioView {
             hovered_inline_range: None,
             inline_picker: None,
             inline_picker_input,
+            palette_composer: None,
+            palette_composer_input,
             diag_generation: 0,
             last_code_snapshot: String::new(),
+            last_line_clipboard: None,
+            cmd_d_selections: Vec::new(),
+            snippet_session: None,
             _keystroke_interceptor,
             editor_node_ctx,
             editor_diag_summary: ScriptDiagnosticsSummary::default(),
@@ -894,6 +965,7 @@ impl FlowStudioView {
             run_scope: RunScope::Flow,
             node_port_overrides: HashMap::new(),
             run_inputs_collapsed: false,
+            code_inputs_drawer_open: false,
             fp_immersive_mode: false,
             fp_inputs_open: true,
             selected_output_key: None,
@@ -1026,6 +1098,7 @@ impl FlowStudioView {
             &self.add_node_search_input,
             &self.goto_line_input,
             &self.inline_picker_input,
+            &self.palette_composer_input,
         ];
         self.code_input.focus_handle(cx).contains_focused(window, cx)
             || fields
@@ -1052,7 +1125,7 @@ impl FlowStudioView {
         let key = event.keystroke.key.as_str();
 
         if cmd && !mods.alt {
-            if key == "enter" {
+            if !mods.shift && key == "enter" {
                 cx.stop_propagation();
                 self.run_current_flow(window, cx);
                 return;
@@ -1423,18 +1496,45 @@ impl FlowStudioView {
     }
 
     fn format_active_code_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let src = self.code_input.read(cx).value().to_string();
-        let formatted = format_flow_script(&src);
+        let (src, cursor_pos) = {
+            let ed = self.code_input.read(cx);
+            (ed.value().to_string(), ed.cursor_position())
+        };
+        let formatted = match try_format_flow_script(&src) {
+            Ok(out) => out,
+            Err(reason) => {
+                // Invalid or half-typed code: never alter or damage it; show why clearly.
+                self.status = reason;
+                cx.notify();
+                return;
+            }
+        };
         if formatted == src {
             self.status = "Script is already formatted".to_owned();
             cx.notify();
             return;
         }
-        let cursor_pos = self.code_input.read(cx).cursor_position();
+        self.snippet_session = None;
+        self.inline_picker = None;
+        self.palette_composer = None;
+        // Single atomic undoable replacement (`Cmd/Ctrl+Z` restores pre-format code in one step),
+        // keeping LSP diagnostics alive and updating inline values cleanly.
+        self.replace_code_inner_range(0..src.len(), formatted.clone(), window, cx);
+        let new_lines = formatted.lines().count().max(1) as u32;
+        let clamped_line = cursor_pos.line.min(new_lines.saturating_sub(1));
+        let line_len = formatted
+            .lines()
+            .nth(clamped_line as usize)
+            .map(|l| l.chars().count() as u32)
+            .unwrap_or(0);
+        let clamped_pos = gpui_component::input::Position {
+            line: clamped_line,
+            character: cursor_pos.character.min(line_len),
+        };
         self.code_input.update(cx, |editor, cx| {
-            editor.replace_all(formatted, window, cx);
-            editor.set_cursor_position(cursor_pos, window, cx);
+            editor.set_cursor_position(clamped_pos, window, cx);
         });
+        self.refresh_code_diagnostics(cx);
         self.status = "Formatted script".to_owned();
         cx.notify();
     }
@@ -1514,6 +1614,164 @@ impl FlowStudioView {
             editor.set_cursor_position(next_pos, window, cx);
         });
         cx.notify();
+    }
+
+    fn duplicate_active_code_lines_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (src, sel) = {
+            let ed = self.code_input.read(cx);
+            (ed.value().to_string(), ed.selected_range())
+        };
+        let (updated, new_cursor_off) = duplicate_lines_up(&src, sel);
+        let next_pos = gpui_component::input::RopeExt::offset_to_position(
+            &gpui_component::input::Rope::from(updated.as_str()),
+            new_cursor_off,
+        );
+        self.code_input.update(cx, |editor, cx| {
+            editor.replace_all(updated, window, cx);
+            editor.set_cursor_position(next_pos, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn set_code_cursor_offset(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.code_input.update(cx, |editor, cx| {
+            let clamped = offset.min(editor.value().len());
+            editor.set_selected_range(clamped..clamped, cx);
+        });
+    }
+
+    fn delete_active_code_lines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (src, sel) = {
+            let ed = self.code_input.read(cx);
+            (ed.value().to_string(), ed.selected_range())
+        };
+        let (del_range, next_cursor) = compute_delete_lines(&src, sel);
+        if del_range.is_empty() {
+            return;
+        }
+        self.replace_code_inner_range(del_range, String::new(), window, cx);
+        self.set_code_cursor_offset(next_cursor, cx);
+    }
+
+    fn copy_or_cut_empty_selection_line(
+        &mut self,
+        is_cut: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (src, sel) = {
+            let ed = self.code_input.read(cx);
+            (ed.value().to_string(), ed.selected_range())
+        };
+        if !sel.is_empty() {
+            // Non-empty selection: clear line-mode flag and let gpui-base copy/cut the selection.
+            self.last_line_clipboard = None;
+            return false;
+        }
+        if is_cut {
+            let (copied, del_range, next_cursor) = compute_line_cut(&src, sel.start);
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.clone()));
+            self.last_line_clipboard = Some(copied);
+            if !del_range.is_empty() {
+                self.replace_code_inner_range(del_range, String::new(), window, cx);
+                self.set_code_cursor_offset(next_cursor, cx);
+            }
+            self.status = "Cut line".to_owned();
+        } else {
+            let copied = current_line_copy_text(&src, sel.start);
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.clone()));
+            self.last_line_clipboard = Some(copied);
+            self.status = "Copied line".to_owned();
+        }
+        cx.notify();
+        true
+    }
+
+    fn try_paste_whole_line(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(line_clip) = self.last_line_clipboard.clone() else {
+            return false;
+        };
+        let (src, sel) = {
+            let ed = self.code_input.read(cx);
+            (ed.value().to_string(), ed.selected_range())
+        };
+        if !sel.is_empty() {
+            return false;
+        }
+        // On native platforms we can check synchronously whether an external copy replaced
+        // the clipboard since our whole-line copy/cut.
+        if let Some(sys_clip) = cx.read_from_clipboard()
+            && sys_clip.text().as_deref() != Some(line_clip.as_str())
+        {
+            self.last_line_clipboard = None;
+            return false;
+        }
+        let (insert_at, col) = compute_line_paste_offset(&src, sel.start);
+        let clip_len = line_clip.len();
+        self.replace_code_inner_range(insert_at..insert_at, line_clip, window, cx);
+        self.set_code_cursor_offset(insert_at + clip_len + col, cx);
+        true
+    }
+
+    fn expand_code_line_selection(&mut self, cx: &mut Context<Self>) {
+        let (src, sel) = {
+            let ed = self.code_input.read(cx);
+            (ed.value().to_string(), ed.selected_range())
+        };
+        let next = expand_line_selection(&src, sel);
+        self.cmd_d_selections.clear();
+        self.code_input.update(cx, |editor, cx| {
+            editor.set_selected_range(next, cx);
+        });
+        cx.notify();
+    }
+
+    fn select_next_word_occurrence(&mut self, cx: &mut Context<Self>) {
+        let (src, sel) = {
+            let ed = self.code_input.read(cx);
+            (ed.value().to_string(), ed.selected_range())
+        };
+        if sel.is_empty() {
+            if let Some(word) = word_range_at(&src, sel.start) {
+                self.cmd_d_selections = vec![word.clone()];
+                self.code_input.update(cx, |editor, cx| {
+                    editor.set_selected_range(word, cx);
+                });
+                cx.notify();
+            }
+            return;
+        }
+        let needle = src[sel.start.min(src.len())..sel.end.min(src.len())].to_owned();
+        if self.cmd_d_selections.is_empty()
+            || !self
+                .cmd_d_selections
+                .iter()
+                .any(|r| r.start == sel.start && r.end == sel.end)
+        {
+            self.cmd_d_selections = vec![sel.clone()];
+        }
+        let after = self
+            .cmd_d_selections
+            .last()
+            .map(|r| r.end)
+            .unwrap_or(sel.end);
+        if let Some(next) = next_occurrence_range(&src, &needle, &self.cmd_d_selections, after) {
+            self.cmd_d_selections.push(next.clone());
+            self.code_input.update(cx, |editor, cx| {
+                editor.add_selection(next, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    fn insert_code_line_above(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (src, cur) = {
+            let ed = self.code_input.read(cx);
+            (ed.value().to_string(), ed.cursor())
+        };
+        let (range, text, next_cur) = insert_line_above_edit(&src, cur);
+        self.replace_code_inner_range(range, text, window, cx);
+        self.set_code_cursor_offset(next_cur, cx);
     }
 
     fn jump_to_code_line(
@@ -1620,6 +1878,18 @@ impl FlowStudioView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.palette_composer.is_some()
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.platform
+            && !keystroke.modifiers.alt
+            && keystroke.key.as_str() == "escape"
+        {
+            self.palette_composer = None;
+            self.hovered_inline_range = None;
+            self.code_input.update(cx, |ed, cx| ed.focus(window, cx));
+            cx.notify();
+            return true;
+        }
         // Escape / Enter while an inline value picker is open must be intercepted ahead of
         // GPUI keybindings so `Enter` never leaks a browser `beforeinput` newline into `code_input`.
         if self.inline_picker.is_some()
@@ -1649,13 +1919,56 @@ impl FlowStudioView {
         let key = keystroke.key.as_str();
         let no_mods = !mods.control && !mods.platform && !mods.alt && !mods.shift;
 
-        // Cmd+Enter / Ctrl+Enter always runs the flow immediately from the editor.
+        // Cmd/Ctrl+Enter runs the flow immediately; Shift+Cmd/Ctrl+Enter inserts a line above.
         if (mods.platform || mods.control) && !mods.alt && key == "enter" {
             if self.completion_popup.open {
                 self.completion_popup.close();
             }
-            self.run_current_flow(window, cx);
+            if mods.shift {
+                self.insert_code_line_above(window, cx);
+            } else {
+                self.run_current_flow(window, cx);
+            }
             return true;
+        }
+
+        // VS Code clipboard & selection conventions when editing code:
+        // - Cmd/Ctrl+C / Cmd/Ctrl+X with empty selection copies/cuts the whole line (+ `\n`)
+        // - Cmd/Ctrl+V with empty selection after a whole-line copy/cut pastes the line above
+        // - Cmd/Ctrl+L selects the current line (and extends one line per repeat)
+        // - Cmd/Ctrl+Shift+K deletes the current line(s)
+        // - Cmd/Ctrl+D selects word under cursor / adds next matching occurrence
+        if (mods.platform || mods.control) && !mods.alt {
+            if !mods.shift && key.eq_ignore_ascii_case("c") {
+                return self.copy_or_cut_empty_selection_line(false, window, cx);
+            }
+            if !mods.shift && key.eq_ignore_ascii_case("x") {
+                return self.copy_or_cut_empty_selection_line(true, window, cx);
+            }
+            if !mods.shift && key.eq_ignore_ascii_case("v") {
+                return self.try_paste_whole_line(window, cx);
+            }
+            if !mods.shift && key.eq_ignore_ascii_case("l") {
+                if self.completion_popup.open {
+                    self.completion_popup.close();
+                }
+                self.expand_code_line_selection(cx);
+                return true;
+            }
+            if mods.shift && key.eq_ignore_ascii_case("k") {
+                if self.completion_popup.open {
+                    self.completion_popup.close();
+                }
+                self.delete_active_code_lines(window, cx);
+                return true;
+            }
+            if !mods.shift && key.eq_ignore_ascii_case("d") {
+                if self.completion_popup.open {
+                    self.completion_popup.close();
+                }
+                self.select_next_word_occurrence(cx);
+                return true;
+            }
         }
 
         // Explicit Ctrl+Space opens suggestions immediately on demand.
@@ -1670,6 +1983,42 @@ impl FlowStudioView {
         }
 
         if !self.completion_popup.open {
+            // Snippet tab-stop navigation (`Tab` -> next stop, `Shift+Tab` -> prev stop, `Escape` -> exit)
+            if self.snippet_session.is_some() && !mods.control && !mods.platform && !mods.alt {
+                if key == "tab" {
+                    let doc_len = self.code_input.read(cx).value().len();
+                    if mods.shift {
+                        if let Some(prev) = self
+                            .snippet_session
+                            .as_mut()
+                            .and_then(|s| s.prev_stop(doc_len))
+                        {
+                            self.code_input.update(cx, |ed, cx| {
+                                ed.set_selected_range(prev, cx);
+                            });
+                            cx.notify();
+                        }
+                        return true;
+                    } else if let Some(sess) = self.snippet_session.as_mut() {
+                        let (next_range, finished) = sess.next_stop(doc_len);
+                        if finished {
+                            self.snippet_session = None;
+                        }
+                        self.code_input.update(cx, |ed, cx| {
+                            ed.set_selected_range(next_range, cx);
+                        });
+                        cx.notify();
+                        return true;
+                    }
+                }
+                if key == "escape" && !mods.shift {
+                    self.snippet_session = None;
+                    let cur = self.code_input.read(cx).cursor();
+                    self.set_code_cursor_offset(cur, cx);
+                    cx.notify();
+                    return true;
+                }
+            }
             return false;
         }
 
@@ -1735,17 +2084,73 @@ impl FlowStudioView {
         let trigger_offset = self.completion_popup.trigger_offset;
         self.completion_popup.close();
 
+        // Check if this completion item is a Flow tab-stop snippet.
+        let snippet_def = item
+            .data
+            .as_ref()
+            .and_then(|d| d.get("snippetTrigger"))
+            .and_then(|v| v.as_str())
+            .and_then(|trig| FLOW_SNIPPETS.iter().find(|s| s.trigger == trig));
+
         // Suppress the Change subscriber during synchronous completion insertion so the
         // inserted text never re-triggers the suggestion popup on its own trailing letter.
         let prev_suppress = self.suppress_editor_sync;
         self.suppress_editor_sync = true;
-        self.code_input.update(cx, |editor, cx| {
-            let cur = editor.cursor();
-            let start = trigger_offset.min(cur);
-            editor.insert_completion(&item, start..cur, window, cx);
-            editor.focus(window, cx);
-        });
+        let mut started_session: Option<(SnippetSession, std::ops::Range<usize>)> = None;
+
+        if let Some(snip) = snippet_def {
+            let (src, cur) = {
+                let ed = self.code_input.read(cx);
+                (ed.value().to_string(), ed.cursor())
+            };
+            let replace_start = item
+                .text_edit
+                .as_ref()
+                .map(|te| {
+                    let rope = Rope::from(src.as_str());
+                    match te {
+                        lsp_types::CompletionTextEdit::Edit(e) => {
+                            gpui_component::input::RopeExt::position_to_offset(&rope, &e.range.start)
+                        }
+                        lsp_types::CompletionTextEdit::InsertAndReplace(e) => {
+                            gpui_component::input::RopeExt::position_to_offset(&rope, &e.replace.start)
+                        }
+                    }
+                })
+                .unwrap_or_else(|| trigger_offset.min(cur));
+            let replace_start = replace_start.min(cur);
+            let (line_start, _) = crate::code_editor::line_bounds_at(&src, replace_start);
+            let line_indent: String = src[line_start..replace_start]
+                .chars()
+                .take_while(|&c| c == ' ' || c == '\t')
+                .collect();
+            let expanded = expand_snippet_template(snip.body, replace_start, &line_indent);
+            let plain_item = lsp_types::CompletionItem {
+                label: expanded.text.clone(),
+                insert_text: None,
+                ..Default::default()
+            };
+            self.code_input.update(cx, |editor, cx| {
+                editor.insert_completion(&plain_item, replace_start..cur, window, cx);
+                editor.focus(window, cx);
+            });
+            let new_len = self.code_input.read(cx).value().len();
+            if let Some((session, first_stop)) = SnippetSession::start(expanded.stops, new_len) {
+                self.code_input.update(cx, |editor, cx| {
+                    editor.set_selected_range(first_stop.clone(), cx);
+                });
+                started_session = Some((session, first_stop));
+            }
+        } else {
+            self.code_input.update(cx, |editor, cx| {
+                let cur = editor.cursor();
+                let start = trigger_offset.min(cur);
+                editor.insert_completion(&item, start..cur, window, cx);
+                editor.focus(window, cx);
+            });
+        }
         self.suppress_editor_sync = prev_suppress;
+        self.snippet_session = started_session.map(|(s, _)| s);
 
         let updated = self.code_input.read(cx).value().to_string();
         self.inline_values.update(&updated);
@@ -1764,18 +2169,73 @@ impl FlowStudioView {
         cx: &mut Context<Self>,
     ) {
         self.completion_popup.close();
-        let initial_input = match &occ.kind {
-            InlineValueKind::Block { .. } => String::new(),
-            InlineValueKind::Color { rgba, format, .. } => format_color_as(*rgba, *format),
-        };
-        let placeholder = match &occ.kind {
-            InlineValueKind::Block { .. } => "Search blocks (Enter to swap)...",
-            InlineValueKind::Color { .. } => "#rrggbb or rgb(r, g, b)...",
+        if let InlineValueKind::BlockArray {
+            blocks,
+            quote,
+            has_namespace,
+            multiline,
+            line_indent,
+        } = occ.kind
+        {
+            self.inline_picker = None;
+            self.palette_composer = Some(PaletteComposerState {
+                target_range: occ.range,
+                anchor,
+                blocks,
+                selected_idx: None,
+                hovered_block: None,
+                category: BlockCategory::All,
+                search_query: String::new(),
+                quote,
+                has_namespace,
+                multiline,
+                line_indent,
+                gradient_steps: 7,
+            });
+            self.palette_composer_input.update(cx, |inp, cx| {
+                inp.set_value(String::new(), window, cx);
+                inp.focus(window, cx);
+            });
+            cx.notify();
+            return;
+        }
+        self.palette_composer = None;
+        let live_inputs = self.build_live_inline_inputs_map(cx);
+        let (initial_input, placeholder) = match &occ.kind {
+            InlineValueKind::Block { .. } => {
+                (String::new(), "Search blocks (Enter to swap)...")
+            }
+            InlineValueKind::Color { rgba, format, .. } => {
+                (format_color_as(*rgba, *format), "#rrggbb or rgb(r, g, b)...")
+            }
+            InlineValueKind::BlockArray { .. } => (String::new(), "Search blocks..."),
+            InlineValueKind::InputBinding { name, .. } => match live_inputs.get(name) {
+                Some(info) => match &info.widget {
+                    InlineInputWidget::Number { value, integer, .. } => {
+                        let s = if *integer {
+                            format!("{}", value.round() as i64)
+                        } else {
+                            format!("{value}")
+                        };
+                        (s, "Enter number...")
+                    }
+                    InlineInputWidget::Text { value } => (value.clone(), "Enter text..."),
+                    InlineInputWidget::Vec3 { value } => (
+                        format!("{}, {}, {}", value[0], value[1], value[2]),
+                        "x, y, z",
+                    ),
+                    InlineInputWidget::Block { .. } => {
+                        (String::new(), "Search blocks (Enter to set)...")
+                    }
+                    _ => (String::new(), "Value..."),
+                },
+                None => (String::new(), "Value..."),
+            },
         };
         self.inline_picker = Some(InlineValuePickerState {
             occurrence: occ,
             anchor,
-            search_query: String::new(),
+            search_query: initial_input.clone(),
             custom_color_text: initial_input.clone(),
         });
         self.inline_picker_input.update(cx, |inp, cx| {
@@ -1784,6 +2244,217 @@ impl FlowStudioView {
             inp.focus(window, cx);
         });
         cx.notify();
+    }
+
+    /// Open the Palette Composer for the block array under the caret, or to insert a new
+    /// block array at the caret if the caret isn't inside an existing block array.
+    fn open_palette_composer_at_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.completion_popup.close();
+        self.inline_picker = None;
+        let (src, cursor, anchor) = {
+            let ed = self.code_input.read(cx);
+            let cur = ed.cursor();
+            let cb = ed
+                .range_to_bounds(&(cur..cur))
+                .unwrap_or_else(|| ed.input_bounds());
+            let anchor = gpui::point(cb.origin.x, cb.bottom() + px(4.0));
+            (ed.value().to_string(), cur, anchor)
+        };
+        self.inline_values.update(&src);
+        if let Some(occ) = self
+            .inline_values
+            .occurrences
+            .iter()
+            .find(|o| {
+                matches!(o.kind, InlineValueKind::BlockArray { .. })
+                    && o.range.start <= cursor
+                    && cursor <= o.range.end
+            })
+            .cloned()
+        {
+            self.open_inline_value_picker(occ, anchor, window, cx);
+            return;
+        }
+        let (line_start, _) = crate::code_editor::line_bounds_at(&src, cursor);
+        let line_indent: String = src[line_start..cursor.min(src.len())]
+            .chars()
+            .take_while(|&c| c == ' ' || c == '\t')
+            .collect();
+        self.palette_composer = Some(PaletteComposerState {
+            target_range: cursor..cursor,
+            anchor,
+            blocks: Vec::new(),
+            selected_idx: None,
+            hovered_block: None,
+            category: BlockCategory::All,
+            search_query: String::new(),
+            quote: '\'',
+            has_namespace: true,
+            multiline: true,
+            line_indent,
+            gradient_steps: 7,
+        });
+        self.palette_composer_input.update(cx, |inp, cx| {
+            inp.set_value(String::new(), window, cx);
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn handle_palette_composer_action(
+        &mut self,
+        action: PaletteComposerAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PaletteComposerAction::Close => {
+                self.palette_composer = None;
+                self.hovered_inline_range = None;
+                self.code_input.update(cx, |ed, cx| ed.focus(window, cx));
+                cx.notify();
+            }
+            PaletteComposerAction::Apply => {
+                let Some(comp) = self.palette_composer.take() else {
+                    return;
+                };
+                self.hovered_inline_range = None;
+                let replacement = comp.format_replacement();
+                let count = comp.blocks.len();
+                self.replace_code_inner_range(comp.target_range, replacement, window, cx);
+                self.status = format!("Updated block palette ({count} blocks)");
+                cx.notify();
+            }
+            PaletteComposerAction::AppendBlock(bid) => {
+                if let Some(comp) = self.palette_composer.as_mut() {
+                    comp.blocks.push(bid);
+                    comp.selected_idx = Some(comp.blocks.len() - 1);
+                    cx.notify();
+                }
+            }
+            PaletteComposerAction::SelectTrayIndex(idx) => {
+                if let Some(comp) = self.palette_composer.as_mut() {
+                    comp.selected_idx = if comp.selected_idx == Some(idx) {
+                        None
+                    } else if idx < comp.blocks.len() {
+                        Some(idx)
+                    } else {
+                        None
+                    };
+                    cx.notify();
+                }
+            }
+            PaletteComposerAction::MoveSelected(delta) => {
+                if let Some(comp) = self.palette_composer.as_mut()
+                    && let Some(idx) = comp.selected_idx
+                    && idx < comp.blocks.len()
+                {
+                    let target = (idx as isize + delta)
+                        .clamp(0, comp.blocks.len().saturating_sub(1) as isize)
+                        as usize;
+                    if target != idx {
+                        comp.blocks.swap(idx, target);
+                        comp.selected_idx = Some(target);
+                        cx.notify();
+                    }
+                }
+            }
+            PaletteComposerAction::RemoveTrayIndex(idx) => {
+                if let Some(comp) = self.palette_composer.as_mut()
+                    && idx < comp.blocks.len()
+                {
+                    comp.blocks.remove(idx);
+                    comp.selected_idx = comp.selected_idx.and_then(|s| {
+                        if comp.blocks.is_empty() {
+                            None
+                        } else if s >= comp.blocks.len() {
+                            Some(comp.blocks.len() - 1)
+                        } else {
+                            Some(s)
+                        }
+                    });
+                    cx.notify();
+                }
+            }
+            PaletteComposerAction::SortLightness(desc) => {
+                if let Some(comp) = self.palette_composer.as_mut() {
+                    sort_blocks_by_lightness(&mut comp.blocks, desc);
+                    comp.selected_idx = None;
+                    cx.notify();
+                }
+            }
+            PaletteComposerAction::SortHue => {
+                if let Some(comp) = self.palette_composer.as_mut() {
+                    sort_blocks_by_hue(&mut comp.blocks);
+                    comp.selected_idx = None;
+                    cx.notify();
+                }
+            }
+            PaletteComposerAction::Reverse => {
+                if let Some(comp) = self.palette_composer.as_mut() {
+                    comp.blocks.reverse();
+                    comp.selected_idx = None;
+                    cx.notify();
+                }
+            }
+            PaletteComposerAction::Dedupe => {
+                if let Some(comp) = self.palette_composer.as_mut() {
+                    dedup_preserving_order(&mut comp.blocks);
+                    comp.selected_idx = None;
+                    cx.notify();
+                }
+            }
+            PaletteComposerAction::FillGradient => {
+                if let Some(comp) = self.palette_composer.as_mut()
+                    && comp.blocks.len() >= 2
+                {
+                    let from = comp.blocks.first().cloned().unwrap_or_default();
+                    let to = comp.blocks.last().cloned().unwrap_or_default();
+                    comp.blocks = generate_oklab_block_gradient(
+                        &from,
+                        &to,
+                        comp.gradient_steps,
+                        comp.category,
+                    );
+                    comp.selected_idx = None;
+                    cx.notify();
+                }
+            }
+            PaletteComposerAction::SetGradientSteps(steps) => {
+                if let Some(comp) = self.palette_composer.as_mut() {
+                    comp.gradient_steps = steps;
+                    cx.notify();
+                }
+            }
+            PaletteComposerAction::ClearTray => {
+                if let Some(comp) = self.palette_composer.as_mut() {
+                    comp.blocks.clear();
+                    comp.selected_idx = None;
+                    cx.notify();
+                }
+            }
+            PaletteComposerAction::LoadPreset(pid) => {
+                if let Some(comp) = self.palette_composer.as_mut() {
+                    comp.blocks = preset_block_list(pid);
+                    comp.selected_idx = None;
+                    cx.notify();
+                }
+            }
+            PaletteComposerAction::SetCategory(cat) => {
+                if let Some(comp) = self.palette_composer.as_mut() {
+                    comp.category = cat;
+                    cx.notify();
+                }
+            }
+            PaletteComposerAction::HoverBlock(bid) => {
+                if let Some(comp) = self.palette_composer.as_mut()
+                    && comp.hovered_block != bid
+                {
+                    comp.hovered_block = bid;
+                    cx.notify();
+                }
+            }
+        }
     }
 
     fn submit_inline_picker_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1809,7 +2480,284 @@ impl FlowStudioView {
                     self.apply_inline_color_pick(col, window, cx);
                 }
             }
-            None => {}
+            Some(InlineValueKind::InputBinding { name, .. }) => {
+                let live_inputs = self.build_live_inline_inputs_map(cx);
+                if let Some(info) = live_inputs.get(&name) {
+                    match &info.widget {
+                        InlineInputWidget::Number { integer, .. } => {
+                            if let Ok(num) = q.parse::<f64>() {
+                                let v = if *integer {
+                                    Value::from(num.round() as i64)
+                                } else {
+                                    Value::from(num)
+                                };
+                                self.handle_inline_input_action(
+                                    InlineInputAction::SetValue { name, value: v },
+                                    window,
+                                    cx,
+                                );
+                                self.inline_picker = None;
+                                self.code_input.update(cx, |ed, cx| ed.focus(window, cx));
+                            }
+                        }
+                        InlineInputWidget::Block { .. } => {
+                            if let Some(blk) = catalog().search(&q, None, None, 1).into_iter().next() {
+                                self.handle_inline_input_action(
+                                    InlineInputAction::SetValue {
+                                        name,
+                                        value: Value::String(blk.id.to_owned()),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                                self.inline_picker = None;
+                                self.code_input.update(cx, |ed, cx| ed.focus(window, cx));
+                            }
+                        }
+                        InlineInputWidget::Text { .. } => {
+                            self.handle_inline_input_action(
+                                InlineInputAction::SetValue {
+                                    name,
+                                    value: Value::String(q),
+                                },
+                                window,
+                                cx,
+                            );
+                            self.inline_picker = None;
+                            self.code_input.update(cx, |ed, cx| ed.focus(window, cx));
+                        }
+                        InlineInputWidget::Vec3 { .. } => {
+                            let nums: Vec<f64> = q
+                                .trim_matches(|c| c == '[' || c == ']' || c == ' ')
+                                .split(',')
+                                .filter_map(|s| s.trim().parse::<f64>().ok())
+                                .collect();
+                            if nums.len() == 3 {
+                                self.handle_inline_input_action(
+                                    InlineInputAction::SetValue {
+                                        name,
+                                        value: serde_json::json!(nums),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                                self.inline_picker = None;
+                                self.code_input.update(cx, |ed, cx| ed.focus(window, cx));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some(InlineValueKind::BlockArray { .. }) | None => {}
+        }
+    }
+
+    /// Build the live inline-input control map for the currently active code node,
+    /// supporting BOTH single-script flows (`input.*(...)` with or without canvas Input nodes)
+    /// AND multi-node flows (`inputs.<port>` wired from input nodes, upstream nodes, or unwired).
+    fn build_live_inline_inputs_map(
+        &self,
+        cx: &Context<Self>,
+    ) -> HashMap<String, InlineInputControlInfo> {
+        let mut map: HashMap<String, InlineInputControlInfo> = HashMap::new();
+        let Some(active_nid) = self.active_code_node_id() else {
+            return map;
+        };
+
+        // 1. Index all canvas `input` field nodes by field name for fallback matching.
+        let mut field_nodes_by_name: HashMap<String, (&crate::flow_doc::FlowNode, FlowField)> =
+            HashMap::new();
+        for n in &self.flow.nodes {
+            if n.is_field_node()
+                && let Some(f) = n.field()
+            {
+                field_nodes_by_name.insert(f.name.clone(), (n, f));
+            }
+        }
+
+        // 2. Populate from inspected code-node input slots (covers wired input nodes,
+        //    upstream-wired ports, and unwired declared ports).
+        for slot in inspect_node_inputs(&self.flow, &active_nid) {
+            match slot {
+                NodeInputSlot::WiredFromInputNode {
+                    port_name,
+                    input_node_id,
+                    field,
+                    ..
+                } => {
+                    if let Some(in_node) = self.flow.find_node(&input_node_id) {
+                        let val = in_node.effective_value();
+                        if let Some(widget) = flow_type_to_inline_widget(&field.field_type, val.as_ref()) {
+                            let info = InlineInputControlInfo {
+                                name: port_name.clone(),
+                                label: field.display_label().to_owned(),
+                                widget,
+                                field_node_id: Some(input_node_id),
+                                is_overridden: in_node.is_overridden(),
+                                upstream_label: None,
+                            };
+                            map.insert(field.name.clone(), info.clone());
+                            map.insert(port_name, info);
+                        }
+                    }
+                }
+                NodeInputSlot::WiredFromUpstreamNode {
+                    port_name,
+                    port_type,
+                    source_node_label,
+                    ..
+                } => {
+                    let ov = self
+                        .node_port_overrides
+                        .get(&(active_nid.clone(), port_name.clone()));
+                    if let Some(widget) = flow_type_to_inline_widget(&port_type, ov) {
+                        map.insert(
+                            port_name.clone(),
+                            InlineInputControlInfo {
+                                name: port_name.clone(),
+                                label: port_name,
+                                widget,
+                                field_node_id: None,
+                                is_overridden: ov.is_some(),
+                                upstream_label: Some(format!("← {source_node_label}")),
+                            },
+                        );
+                    }
+                }
+                NodeInputSlot::Unwired {
+                    port_name,
+                    port_type,
+                    default_value,
+                } => {
+                    if let Some((in_node, field)) = field_nodes_by_name.get(&port_name) {
+                        let val = in_node.effective_value();
+                        if let Some(widget) =
+                            flow_type_to_inline_widget(&field.field_type, val.as_ref())
+                        {
+                            map.insert(
+                                port_name.clone(),
+                                InlineInputControlInfo {
+                                    name: port_name,
+                                    label: field.display_label().to_owned(),
+                                    widget,
+                                    field_node_id: Some(in_node.id.clone()),
+                                    is_overridden: in_node.is_overridden(),
+                                    upstream_label: None,
+                                },
+                            );
+                            continue;
+                        }
+                    }
+                    let ov = self
+                        .node_port_overrides
+                        .get(&(active_nid.clone(), port_name.clone()));
+                    let eff = ov.or(default_value.as_ref());
+                    if let Some(widget) = flow_type_to_inline_widget(&port_type, eff) {
+                        map.insert(
+                            port_name.clone(),
+                            InlineInputControlInfo {
+                                name: port_name.clone(),
+                                label: port_name,
+                                widget,
+                                field_node_id: None,
+                                is_overridden: ov.is_some(),
+                                upstream_label: None,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Populate any `input.<method>('name', ...)` declarations directly from the live buffer
+        //    so even freshly typed single-script inputs get instant inline controls right away!
+        let src = self.code_input.read(cx).value().to_string();
+        for occ in self.inline_values.occurrences.iter() {
+            if let InlineValueKind::InputBinding { name, method } = &occ.kind {
+                if map.contains_key(name) || method == "port" {
+                    continue;
+                }
+                // Check canvas input node first
+                if let Some((in_node, field)) = field_nodes_by_name.get(name) {
+                    let val = in_node.effective_value();
+                    if let Some(widget) =
+                        flow_type_to_inline_widget(&field.field_type, val.as_ref())
+                    {
+                        map.insert(
+                            name.clone(),
+                            InlineInputControlInfo {
+                                name: name.clone(),
+                                label: field.display_label().to_owned(),
+                                widget,
+                                field_node_id: Some(in_node.id.clone()),
+                                is_overridden: in_node.is_overridden(),
+                                upstream_label: None,
+                            },
+                        );
+                        continue;
+                    }
+                }
+                let call_src = src.get(occ.range.clone()).unwrap_or("");
+                let ov = self
+                    .node_port_overrides
+                    .get(&(active_nid.clone(), name.clone()));
+                if let Some(widget) = infer_widget_from_input_call(method, call_src, ov) {
+                    map.insert(
+                        name.clone(),
+                        InlineInputControlInfo {
+                            name: name.clone(),
+                            label: name.clone(),
+                            widget,
+                            field_node_id: None,
+                            is_overridden: ov.is_some(),
+                            upstream_label: None,
+                        },
+                    );
+                }
+            }
+        }
+        map
+    }
+
+    fn handle_inline_input_action(
+        &mut self,
+        action: InlineInputAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let live_inputs = self.build_live_inline_inputs_map(cx);
+        let Some(active_nid) = self.active_code_node_id() else {
+            return;
+        };
+        match action {
+            InlineInputAction::SetValue { name, value } => {
+                if let Some(field_nid) = live_inputs.get(&name).and_then(|i| i.field_node_id.clone())
+                {
+                    self.set_node_value(&field_nid, value, cx);
+                } else {
+                    self.set_unwired_port_override(active_nid, name, value, cx);
+                }
+            }
+            InlineInputAction::Reset { name } => {
+                if let Some(field_nid) = live_inputs.get(&name).and_then(|i| i.field_node_id.clone())
+                {
+                    self.reset_node_to_default(&field_nid, window, cx);
+                } else {
+                    self.node_port_overrides.remove(&(active_nid, name));
+                    self.schedule_auto_run_if_enabled(cx);
+                    cx.notify();
+                }
+            }
+            InlineInputAction::PickFile { name } => {
+                if let Some(field_nid) = live_inputs.get(&name).and_then(|i| i.field_node_id.clone())
+                {
+                    self.prompt_input_file(field_nid, cx);
+                } else {
+                    self.status = format!("Wire an Input File node to `{name}` to upload a file");
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -3081,9 +4029,11 @@ impl FlowStudioView {
         let exec_flow = match (&scope, &focus_node_id) {
             (RunScope::Node, Some(fid)) => {
                 build_node_focused_flow(&self.flow, fid, &self.node_port_overrides)
-                    .unwrap_or_else(|| self.flow.clone())
+                    .unwrap_or_else(|| {
+                        apply_port_overrides_to_flow(&self.flow, &self.node_port_overrides)
+                    })
             }
-            _ => self.flow.clone(),
+            _ => apply_port_overrides_to_flow(&self.flow, &self.node_port_overrides),
         };
         let running_label = match (&scope, &focus_node_id) {
             (RunScope::Node, Some(fid)) => self
@@ -6482,6 +7432,50 @@ impl FlowStudioView {
                     ))
                     .child(
                         div()
+                            .id("code-btn-palette")
+                            .h(px(24.0))
+                            .px(px(7.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .bg(rgba(if self.palette_composer.is_some() {
+                                accent_soft()
+                            } else {
+                                bg_panel()
+                            }))
+                            .border_1()
+                            .border_color(rgba(if self.palette_composer.is_some() {
+                                border_active()
+                            } else {
+                                border_subtle()
+                            }))
+                            .hover(|s| {
+                                s.bg(rgba(bg_surface_hover()))
+                                    .border_color(rgba(border_strong()))
+                            })
+                            .active(|s| s.opacity(0.8))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.0))
+                            .text_color(rgba(if self.palette_composer.is_some() {
+                                accent_ink()
+                            } else {
+                                text_secondary()
+                            }))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.palette_composer.is_some() {
+                                    this.palette_composer = None;
+                                    this.code_input.update(cx, |ed, cx| ed.focus(window, cx));
+                                    cx.notify();
+                                } else {
+                                    this.open_palette_composer_at_cursor(window, cx);
+                                }
+                            }))
+                            .child(render_block_thumbnail("minecraft:stone_bricks", 12.0))
+                            .child("Palette"),
+                    )
+                    .child(
+                        div()
                             .id("code-btn-format")
                             .h(px(24.0))
                             .px(px(7.0))
@@ -6868,8 +7862,12 @@ impl FlowStudioView {
 
             div()
                 .id("code-ports-drawer")
+                .occlude()
                 .max_h(px(190.0))
                 .overflow_y_scroll()
+                .on_scroll(|_, _, cx| {
+                    cx.stop_propagation();
+                })
                 .flex_shrink_0()
                 .px(px(12.0))
                 .py(px(8.0))
@@ -7163,11 +8161,14 @@ impl FlowStudioView {
             }),
         );
 
+        let live_inline_inputs = Arc::new(self.build_live_inline_inputs_map(cx));
         let studio_for_inline_click = cx.entity().downgrade();
         let studio_for_inline_hover = cx.entity().downgrade();
+        let studio_for_inline_input = cx.entity().downgrade();
         let inline_overlay = render_inline_value_overlay(
             self.code_input.downgrade(),
             self.inline_values.occurrences.clone(),
+            live_inline_inputs.clone(),
             self.hovered_inline_range.clone(),
             Rc::new(move |occ, anchor, window, cx| {
                 if let Some(studio) = studio_for_inline_click.upgrade() {
@@ -7186,16 +8187,25 @@ impl FlowStudioView {
                     });
                 }
             }),
+            Rc::new(move |action, window, cx| {
+                if let Some(studio) = studio_for_inline_input.upgrade() {
+                    studio.update(cx, |this, cx| {
+                        this.handle_inline_input_action(action, window, cx);
+                    });
+                }
+            }),
         );
 
         let studio_for_pick_blk = cx.entity().downgrade();
         let studio_for_pick_col = cx.entity().downgrade();
+        let studio_for_pick_inp = cx.entity().downgrade();
         let studio_for_pick_dismiss = cx.entity().downgrade();
         let inline_picker_overlay = self.inline_picker.as_ref().map(|picker| {
             render_inline_value_picker(
                 picker,
                 &self.inline_picker_input,
                 &self.inline_values.unique_script_blocks,
+                live_inline_inputs.as_ref(),
                 Rc::new(move |bid, window, cx| {
                     if let Some(studio) = studio_for_pick_blk.upgrade() {
                         studio.update(cx, |this, cx| {
@@ -7210,6 +8220,13 @@ impl FlowStudioView {
                         });
                     }
                 }),
+                Rc::new(move |action, window, cx| {
+                    if let Some(studio) = studio_for_pick_inp.upgrade() {
+                        studio.update(cx, |this, cx| {
+                            this.handle_inline_input_action(action, window, cx);
+                        });
+                    }
+                }),
                 Rc::new(move |window, cx| {
                     if let Some(studio) = studio_for_pick_dismiss.upgrade() {
                         studio.update(cx, |this, cx| {
@@ -7217,6 +8234,21 @@ impl FlowStudioView {
                             this.hovered_inline_range = None;
                             this.code_input.update(cx, |ed, cx| ed.focus(window, cx));
                             cx.notify();
+                        });
+                    }
+                }),
+            )
+        });
+
+        let studio_for_palette = cx.entity().downgrade();
+        let palette_composer_overlay = self.palette_composer.as_ref().map(|comp| {
+            render_palette_composer(
+                comp,
+                &self.palette_composer_input,
+                Rc::new(move |action, window, cx| {
+                    if let Some(studio) = studio_for_palette.upgrade() {
+                        studio.update(cx, |this, cx| {
+                            this.handle_palette_composer_action(action, window, cx);
                         });
                     }
                 }),
@@ -7234,6 +8266,11 @@ impl FlowStudioView {
                     let cmd = mods.platform || mods.control;
                     let key = event.keystroke.key.as_str();
                     if mods.alt && !cmd {
+                        if mods.shift && key == "up" {
+                            cx.stop_propagation();
+                            this.duplicate_active_code_lines_up(window, cx);
+                            return;
+                        }
                         if mods.shift && key == "down" {
                             cx.stop_propagation();
                             this.duplicate_active_code_lines(window, cx);
@@ -7295,7 +8332,8 @@ impl FlowStudioView {
             )
             .children(inline_overlay)
             .children(completion_overlay)
-            .children(inline_picker_overlay);
+            .children(inline_picker_overlay)
+            .children(palette_composer_overlay);
 
         // Rich IDE footer
         let footer = div()
@@ -7315,16 +8353,22 @@ impl FlowStudioView {
                     .min_w_0()
                     .text_size(px(11.0))
                     .font_family(FONT_MONO)
-                    .text_color(if sig_hint.is_some() {
+                    .text_color(if self.snippet_session.is_some() {
+                        rgba(accent_ink())
+                    } else if sig_hint.is_some() {
                         rgba(text_primary())
                     } else {
                         rgba(text_muted())
                     })
                     .truncate()
-                    .child(sig_hint.unwrap_or_else(|| {
-                        "⌘↵ Run · ⌘F Find · ⌘G Line · Alt+↑↓ Move · Shift+Alt+↓ Dup · ⌘/ Comment · Shift+⌘F Format"
-                            .to_owned()
-                    })),
+                    .child(if let Some(ref sess) = self.snippet_session {
+                        sess.step_label()
+                    } else {
+                        sig_hint.unwrap_or_else(|| {
+                            "⌘↵ Run · ⌘C/X Line · ⌘L Select Line · ⌘D Next · Alt+↑↓ Move · ⌘/ Comment · Shift+⌘F Format"
+                                .to_owned()
+                        })
+                    }),
             )
             .child(
                 div()
@@ -10094,6 +11138,21 @@ impl FlowStudioView {
         let inputs_heading = if is_node_scope { "NODE INPUTS" } else { "INPUTS" };
         let outputs_heading = if is_node_scope { "NODE OUTPUTS" } else { "OUTPUTS" };
 
+        // In Code mode, keep the live 3D/output view pinned and comfortably full-height
+        // right beside the code at all times, with Inputs tucked into an optional bottom drawer
+        // (and also directly editable inline beside the code).
+        if self.active_preset == Some(WorkspacePreset::Code) {
+            return self.render_code_mode_live_output_panel(
+                multi_node,
+                effective_scope,
+                is_node_scope,
+                input_els,
+                total_inputs,
+                inputs_heading,
+                cx,
+            );
+        }
+
         let mut container = div()
             .id("run-tab-scroll")
             .flex_1()
@@ -10563,6 +11622,429 @@ impl FlowStudioView {
         container.into_any_element()
     }
 
+    /// Dedicated Code-mode output panel: keeps the live 3D schematic / image / data viewer
+    /// pinned full-height beside the code at all times, with Inputs tucked into an optional
+    /// bounded bottom drawer (while every `input.*` / `inputs.*` is also settable inline at the code).
+    #[allow(clippy::too_many_arguments)]
+    fn render_code_mode_live_output_panel(
+        &self,
+        multi_node: bool,
+        effective_scope: RunScope,
+        _is_node_scope: bool,
+        input_els: Vec<gpui::AnyElement>,
+        total_inputs: usize,
+        inputs_heading: &str,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let has_inputs = !input_els.is_empty();
+        let drawer_open = self.code_inputs_drawer_open && has_inputs;
+
+        // Compact single-row status + output tabs + Inputs drawer toggle
+        let dot_col = if self.is_running {
+            accent()
+        } else if let Some(res) = &self.last_run {
+            if res.success {
+                semantic_ok()
+            } else {
+                semantic_err()
+            }
+        } else {
+            text_muted()
+        };
+        let timing_lbl = if self.is_running {
+            "Running…".to_owned()
+        } else if let Some(res) = &self.last_run {
+            if let Some(stats) = &res.stats {
+                format!("{:.1}ms", stats.run_ms)
+            } else if res.success {
+                "Ready".to_owned()
+            } else {
+                "Error".to_owned()
+            }
+        } else {
+            "Not run".to_owned()
+        };
+
+        let mut header_left = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .min_w_0()
+            .flex_1()
+            .child(
+                div()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(rgba(dot_col)),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_family(FONT_MONO)
+                    .text_color(rgba(text_secondary()))
+                    .child(timing_lbl),
+            );
+
+        if multi_node {
+            let node_active = effective_scope == RunScope::Node;
+            header_left = header_left.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .p(px(1.5))
+                    .rounded(px(5.0))
+                    .bg(rgba(bg_inset()))
+                    .border_1()
+                    .border_color(rgba(border_subtle()))
+                    .child(
+                        div()
+                            .id("code-out-scope-node")
+                            .h(px(20.0))
+                            .px(px(6.0))
+                            .rounded(px(3.5))
+                            .cursor_pointer()
+                            .bg(if node_active {
+                                rgba(accent_invert_bg())
+                            } else {
+                                rgba(0x000000_00)
+                            })
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if node_active {
+                                rgba(accent_invert_text())
+                            } else {
+                                rgba(text_secondary())
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_run_scope(RunScope::Node, cx);
+                            }))
+                            .child("Node"),
+                    )
+                    .child(
+                        div()
+                            .id("code-out-scope-flow")
+                            .h(px(20.0))
+                            .px(px(6.0))
+                            .rounded(px(3.5))
+                            .cursor_pointer()
+                            .bg(if !node_active {
+                                rgba(accent_invert_bg())
+                            } else {
+                                rgba(0x000000_00)
+                            })
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if !node_active {
+                                rgba(accent_invert_text())
+                            } else {
+                                rgba(text_secondary())
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_run_scope(RunScope::Flow, cx);
+                            }))
+                            .child("Flow"),
+                    ),
+            );
+        }
+
+        let header = div()
+            .px(px(10.0))
+            .py(px(6.0))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(rgba(border_subtle()))
+            .bg(rgba(bg_panel()))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(header_left)
+            .when(has_inputs, |el| {
+                el.child(
+                    div()
+                        .id("code-live-inputs-toggle")
+                        .h(px(22.0))
+                        .px(px(7.0))
+                        .rounded(px(4.5))
+                        .cursor_pointer()
+                        .bg(rgba(if drawer_open {
+                            accent_soft()
+                        } else {
+                            bg_inset()
+                        }))
+                        .border_1()
+                        .border_color(rgba(if drawer_open {
+                            border_active()
+                        } else {
+                            border_subtle()
+                        }))
+                        .hover(|s| {
+                            s.bg(rgba(bg_surface_hover()))
+                                .border_color(rgba(border_strong()))
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(10.5))
+                        .font_family(FONT_SANS)
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgba(if drawer_open {
+                            accent_ink()
+                        } else {
+                            text_secondary()
+                        }))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.code_inputs_drawer_open = !this.code_inputs_drawer_open;
+                            cx.notify();
+                        }))
+                        .child(format!("Inputs ({total_inputs})"))
+                        .child(if drawer_open { "▾" } else { "▴" }),
+                )
+            });
+
+        // Compact output switcher bar (only shown when the node returns >1 outputs)
+        let output_bar = self.last_run.as_ref().and_then(|res| {
+            if res.output_viewers.len() <= 1 {
+                return None;
+            }
+            let pills: Vec<_> = res
+                .output_viewers
+                .iter()
+                .map(|(key, data)| {
+                    let is_sel = self.selected_output_key.as_deref() == Some(key.as_str());
+                    let k_clone = key.clone();
+                    let d_clone = data.clone();
+                    div()
+                        .id(SharedString::from(format!("code-out-pill-{key}")))
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded(px(4.5))
+                        .cursor_pointer()
+                        .border_1()
+                        .bg(if is_sel {
+                            rgba(accent_invert_bg())
+                        } else {
+                            rgba(bg_panel())
+                        })
+                        .border_color(if is_sel {
+                            rgba(accent_invert_bg())
+                        } else {
+                            rgba(border_subtle())
+                        })
+                        .hover(move |s| {
+                            if is_sel {
+                                s.bg(rgba(accent_invert_bg()))
+                            } else {
+                                s.border_color(rgba(border_active()))
+                            }
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(11.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(if is_sel {
+                            rgba(accent_invert_text())
+                        } else {
+                            rgba(text_secondary())
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_output_key = Some(k_clone.clone());
+                            this.viewer_panel.update(cx, |vp, cx| {
+                                vp.set_data(k_clone.clone(), Some(d_clone.clone()), cx);
+                            });
+                            cx.notify();
+                        }))
+                        .child(key.clone())
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .font_weight(gpui::FontWeight::NORMAL)
+                                .text_color(if is_sel {
+                                    rgba(accent_invert_text())
+                                } else {
+                                    rgba(text_muted())
+                                })
+                                .child(data.kind_label()),
+                        )
+                })
+                .collect();
+            Some(
+                div()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(rgba(border_subtle()))
+                    .bg(rgba(bg_app()))
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(5.0))
+                    .children(pills),
+            )
+        });
+
+        let err_banner = self
+            .last_run
+            .as_ref()
+            .and_then(|r| r.error.as_ref())
+            .map(|err| {
+                div()
+                    .mx(px(10.0))
+                    .mt(px(8.0))
+                    .p(px(9.0))
+                    .flex_shrink_0()
+                    .rounded(px(6.0))
+                    .bg(rgba(semantic_err_bg()))
+                    .border_1()
+                    .border_color(rgba(semantic_err_border()))
+                    .text_size(px(11.5))
+                    .font_family(FONT_MONO)
+                    .text_color(rgba(semantic_err_text()))
+                    .child(err.clone())
+            });
+
+        // Always-visible full-height live output area
+        let viewer_area = if self.last_run.is_some() {
+            div()
+                .flex_1()
+                .min_h(px(220.0))
+                .w_full()
+                .p(px(8.0))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(div().flex_1().min_h_0().child(self.viewer_panel.clone()))
+        } else {
+            div()
+                .flex_1()
+                .min_h(px(220.0))
+                .w_full()
+                .p(px(16.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgba(text_muted()))
+                        .child(if self.is_running {
+                            "Executing script…"
+                        } else {
+                            "Live 3D output appears here as you code."
+                        }),
+                )
+                .child(
+                    div()
+                        .id("code-live-run-cta")
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .bg(rgba(semantic_run_bg()))
+                        .hover(|s| s.bg(rgba(semantic_run_hover())))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgba(semantic_run_text()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.run_current_flow(window, cx);
+                        }))
+                        .child(if self.is_running { "Running…" } else { "Run (⌘↵)" }),
+                )
+        };
+
+        let logs_strip = self.last_run.as_ref().and_then(|res| {
+            if res.logs.is_empty() {
+                return None;
+            }
+            Some(
+                div()
+                    .id("code-live-logs")
+                    .occlude()
+                    .max_h(px(76.0))
+                    .overflow_y_scroll()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .bg(rgba(bg_inset()))
+                    .border_t_1()
+                    .border_color(rgba(border_subtle()))
+                    .font_family(FONT_MONO)
+                    .text_size(px(10.5))
+                    .text_color(rgba(text_secondary()))
+                    .child(res.logs.join("\n")),
+            )
+        });
+
+        let inputs_drawer = drawer_open.then(|| {
+            div()
+                .id("code-live-inputs-drawer")
+                .occlude()
+                .max_h(px(235.0))
+                .overflow_y_scroll()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .flex_shrink_0()
+                .p(px(10.0))
+                .bg(rgba(bg_app()))
+                .border_t_1()
+                .border_color(rgba(border_strong()))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgba(text_muted()))
+                                .child(format!("{inputs_heading} ({total_inputs})")),
+                        )
+                        .child(
+                            div()
+                                .id("code-live-inputs-close")
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .text_color(rgba(text_muted()))
+                                .hover(|s| s.text_color(rgba(text_primary())))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.code_inputs_drawer_open = false;
+                                    cx.notify();
+                                }))
+                                .child("Hide"),
+                        ),
+                )
+                .children(input_els)
+        });
+
+        div()
+            .id("code-mode-live-output")
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(rgba(bg_panel()))
+            .child(header)
+            .children(output_bar)
+            .children(err_banner)
+            .child(viewer_area)
+            .children(logs_strip)
+            .children(inputs_drawer)
+            .into_any_element()
+    }
+
     fn render_add_node_palette(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let menu = self.add_menu.as_ref()?;
         let world_pos = menu.world_pos;
@@ -10750,6 +12232,7 @@ impl FlowStudioView {
                         .flex_col()
                         .gap_1p5()
                         .occlude()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                         .child(
@@ -10887,6 +12370,7 @@ impl FlowStudioView {
                         .gap_0p5()
                         .overflow_y_scroll()
                         .occlude()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                         .child(
@@ -11247,5 +12731,282 @@ fn toolbar_btn_with_icon(
             .on_click(on_click)
     } else {
         el
+    }
+}
+
+fn flow_type_to_inline_widget(
+    ft: &FlowType,
+    val: Option<&Value>,
+) -> Option<InlineInputWidget> {
+    match ft {
+        FlowType::Number {
+            min,
+            max,
+            step,
+            integer,
+            default,
+            ..
+        } => {
+            let v = val
+                .and_then(Value::as_f64)
+                .or(*default)
+                .or(*min)
+                .unwrap_or(0.0);
+            let st = step.unwrap_or(1.0).max(0.01);
+            let is_int = integer.unwrap_or(false) || (st - st.round()).abs() < 1e-6;
+            Some(InlineInputWidget::Number {
+                value: v,
+                min: *min,
+                max: *max,
+                step: st,
+                integer: is_int,
+            })
+        }
+        FlowType::Boolean { default } => Some(InlineInputWidget::Boolean {
+            value: val.and_then(Value::as_bool).or(*default).unwrap_or(false),
+        }),
+        FlowType::Enum {
+            options, default, ..
+        } => {
+            let val_to_str = |v: &Value| -> String {
+                v.as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| v.to_string())
+            };
+            let opt_strs: Vec<String> = options.iter().map(val_to_str).collect();
+            let cur = val
+                .map(val_to_str)
+                .or_else(|| default.as_ref().map(val_to_str))
+                .or_else(|| opt_strs.first().cloned())
+                .unwrap_or_default();
+            Some(InlineInputWidget::Choice {
+                value: cur,
+                options: opt_strs,
+            })
+        }
+        FlowType::Block { default, .. } => Some(InlineInputWidget::Block {
+            value: canonical_block_id(
+                val.and_then(Value::as_str)
+                    .or(default.as_deref())
+                    .unwrap_or("minecraft:stone"),
+            ),
+        }),
+        FlowType::String { default, .. } => Some(InlineInputWidget::Text {
+            value: val
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| default.clone())
+                .unwrap_or_default(),
+        }),
+        FlowType::Vec3 { default } => {
+            let arr = val
+                .and_then(Value::as_array)
+                .filter(|a| a.len() == 3)
+                .map(|a| {
+                    [
+                        a[0].as_f64().unwrap_or(0.0),
+                        a[1].as_f64().unwrap_or(0.0),
+                        a[2].as_f64().unwrap_or(0.0),
+                    ]
+                })
+                .or(*default)
+                .unwrap_or([0.0, 0.0, 0.0]);
+            Some(InlineInputWidget::Vec3 { value: arr })
+        }
+        FlowType::Palette { default, .. } => {
+            let preset = val
+                .and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("preset").and_then(Value::as_str))
+                })
+                .or_else(|| {
+                    default.as_ref().and_then(|d| {
+                        d.as_str()
+                            .or_else(|| d.get("preset").and_then(Value::as_str))
+                    })
+                })
+                .unwrap_or("solid")
+                .to_owned();
+            Some(InlineInputWidget::Palette { preset })
+        }
+        FlowType::File { .. } => {
+            let filename = val
+                .and_then(|v| v.get("name").and_then(Value::as_str).or_else(|| v.as_str()))
+                .map(str::to_owned);
+            Some(InlineInputWidget::File { filename })
+        }
+        _ => None,
+    }
+}
+
+/// Infer a live inline widget directly from a freshly typed `input.<method>('name', ...)` call
+/// (so single-script flows work inline immediately even before input nodes exist on the canvas).
+fn infer_widget_from_input_call(
+    method: &str,
+    call_src: &str,
+    override_val: Option<&Value>,
+) -> Option<InlineInputWidget> {
+    let extract_num_prop = |key: &str| -> Option<f64> {
+        let needle = format!("{key}:");
+        let pos = call_src.find(&needle)?;
+        let rest = call_src[pos + needle.len()..].trim_start();
+        let tok: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
+            .collect();
+        tok.parse::<f64>().ok()
+    };
+    let extract_str_prop = |key: &str| -> Option<String> {
+        let needle = format!("{key}:");
+        let pos = call_src.find(&needle)?;
+        let rest = call_src[pos + needle.len()..].trim_start();
+        let q = rest.chars().next()?;
+        if q != '\'' && q != '"' {
+            return None;
+        }
+        let inner = &rest[1..];
+        let end = inner.find(q)?;
+        Some(inner[..end].to_owned())
+    };
+    let second_arg_raw = || -> Option<&str> {
+        let open = call_src.find('(')?;
+        let comma = call_src[open + 1..].find(',')?;
+        let rest = call_src[open + 1 + comma + 1..].trim();
+        Some(rest.trim_end_matches(')').trim())
+    };
+    let second_arg_str = || -> Option<String> {
+        let rest = second_arg_raw()?;
+        let q = rest.chars().next()?;
+        if q != '\'' && q != '"' {
+            return None;
+        }
+        let inner = &rest[1..];
+        let end = inner.find(q)?;
+        Some(inner[..end].to_owned())
+    };
+
+    match method {
+        "slider" | "number" | "int" | "float" => {
+            let min = extract_num_prop("min");
+            let max = extract_num_prop("max");
+            let step = extract_num_prop("step").unwrap_or(if method == "float" { 0.1 } else { 1.0 });
+            let def = extract_num_prop("default").or_else(|| {
+                second_arg_raw().and_then(|s| {
+                    let tok: String = s
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
+                        .collect();
+                    tok.parse::<f64>().ok()
+                })
+            });
+            let value = override_val
+                .and_then(Value::as_f64)
+                .or(def)
+                .or(min)
+                .unwrap_or(10.0);
+            let integer = method == "int" || (step - step.round()).abs() < 1e-6;
+            Some(InlineInputWidget::Number {
+                value,
+                min,
+                max,
+                step: step.max(0.01),
+                integer,
+            })
+        }
+        "toggle" | "bool" | "boolean" => {
+            let def = call_src.contains("true");
+            let value = override_val.and_then(Value::as_bool).unwrap_or(def);
+            Some(InlineInputWidget::Boolean { value })
+        }
+        "block" => {
+            let def = extract_str_prop("default")
+                .or_else(second_arg_str)
+                .unwrap_or_else(|| "minecraft:stone".to_owned());
+            let value = canonical_block_id(
+                override_val
+                    .and_then(Value::as_str)
+                    .unwrap_or(&def),
+            );
+            Some(InlineInputWidget::Block { value })
+        }
+        "choice" | "select" => {
+            let mut options = Vec::new();
+            if let (Some(lb), Some(rb)) = (call_src.find('['), call_src.find(']'))
+                && rb > lb
+            {
+                let inner = &call_src[lb + 1..rb];
+                for part in inner.split(',') {
+                    let t = part.trim().trim_matches(|c| c == '\'' || c == '"');
+                    if !t.is_empty() {
+                        options.push(t.to_owned());
+                    }
+                }
+            }
+            let def = extract_str_prop("default")
+                .or_else(|| options.first().cloned())
+                .unwrap_or_default();
+            let value = override_val
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or(def);
+            Some(InlineInputWidget::Choice { value, options })
+        }
+        "text" | "string" | "username" => {
+            let def = extract_str_prop("default")
+                .or_else(second_arg_str)
+                .unwrap_or_default();
+            let value = override_val
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or(def);
+            Some(InlineInputWidget::Text { value })
+        }
+        "vec3" => {
+            let def = if let (Some(lb), Some(rb)) = (call_src.find('['), call_src.find(']'))
+                && rb > lb
+            {
+                let nums: Vec<f64> = call_src[lb + 1..rb]
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<f64>().ok())
+                    .collect();
+                if nums.len() == 3 {
+                    [nums[0], nums[1], nums[2]]
+                } else {
+                    [0.0, 0.0, 0.0]
+                }
+            } else {
+                [0.0, 0.0, 0.0]
+            };
+            let value = override_val
+                .and_then(Value::as_array)
+                .filter(|a| a.len() == 3)
+                .map(|a| {
+                    [
+                        a[0].as_f64().unwrap_or(0.0),
+                        a[1].as_f64().unwrap_or(0.0),
+                        a[2].as_f64().unwrap_or(0.0),
+                    ]
+                })
+                .unwrap_or(def);
+            Some(InlineInputWidget::Vec3 { value })
+        }
+        "palette" => {
+            let def = extract_str_prop("preset").unwrap_or_else(|| "solid".to_owned());
+            let preset = override_val
+                .and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("preset").and_then(Value::as_str))
+                })
+                .map(str::to_owned)
+                .unwrap_or(def);
+            Some(InlineInputWidget::Palette { preset })
+        }
+        "file" => {
+            let filename = override_val
+                .and_then(|v| v.get("name").and_then(Value::as_str).or_else(|| v.as_str()))
+                .map(str::to_owned);
+            Some(InlineInputWidget::File { filename })
+        }
+        _ => None,
     }
 }

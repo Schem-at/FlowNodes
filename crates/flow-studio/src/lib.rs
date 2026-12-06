@@ -10,8 +10,10 @@ pub mod host;
 pub mod icons;
 pub mod inline_values;
 pub mod node_focus;
+pub mod palette_composer;
 pub mod projection;
 pub mod runner;
+pub mod snippets;
 pub mod theme;
 pub mod viewers;
 

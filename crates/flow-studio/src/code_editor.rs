@@ -1495,6 +1495,7 @@ const TOP_LEVEL_GLOBALS: &[ApiEntry] = &[
     ApiEntry { name: "Grid", kind: CompletionItemKind::CLASS, signature: "declare const Grid", insert: "Grid.", doc: "2D scalar heightmap & erosion grid (`Grid.fromField`, `.erode`, `.toBiomes`)." },
     ApiEntry { name: "Schematic", kind: CompletionItemKind::CLASS, signature: "declare class Schematic", insert: "Schematic", doc: "Minecraft schematic container with voxel geometry, transforms, and counts." },
     ApiEntry { name: "Blocks", kind: CompletionItemKind::MODULE, signature: "declare const Blocks", insert: "Blocks.", doc: "Palette resolution, skins, pixel art, statues, measurement, and export helpers." },
+    ApiEntry { name: "Palette", kind: CompletionItemKind::CLASS, signature: "declare class Palette", insert: "Palette.", doc: "Minecraft block palettes (`concrete`, `wool`, `terracotta`, `wood`, `fromBlocks`, `gradient`, `blocks`, `sorted`)." },
     ApiEntry { name: "Calculator", kind: CompletionItemKind::MODULE, signature: "declare const Calculator", insert: "Calculator.", doc: "Math & interpolation utilities (`clamp`, `lerp`, `remap`, `distance3D`)." },
     ApiEntry { name: "Noise", kind: CompletionItemKind::MODULE, signature: "declare const Noise", insert: "Noise.", doc: "2D/3D Perlin, fractal, and Worley cellular noise generators." },
     ApiEntry { name: "Random", kind: CompletionItemKind::MODULE, signature: "declare const Random", insert: "Random.", doc: "Deterministic seeded RNG, hashing, `int`, `pick`, and `shuffle`." },
@@ -1513,102 +1514,26 @@ const TOP_LEVEL_GLOBALS: &[ApiEntry] = &[
     ApiEntry { name: "while", kind: CompletionItemKind::KEYWORD, signature: "while (condition) { ... }", insert: "while (condition) {\n  \n}", doc: "While loop statement." },
 ];
 
-struct SnippetEntry {
-    trigger: &'static str,
-    label: &'static str,
-    detail: &'static str,
-    doc: &'static str,
-    /// Lines joined with `\n{indent}` when inserted.
-    lines: &'static [&'static str],
-}
+const PALETTE_STATIC_MEMBERS: &[ApiEntry] = &[
+    ApiEntry { name: "gradient", kind: CompletionItemKind::METHOD, signature: "Palette.gradient(from: string, to: string, steps?: number, family?: string): string[]", insert: "gradient('minecraft:deepslate', 'minecraft:white_concrete', 6, 'solid')", doc: "Generates a smooth Oklab array of Minecraft block IDs between two blocks or hex colours." },
+    ApiEntry { name: "fromBlocks", kind: CompletionItemKind::METHOD, signature: "Palette.fromBlocks(blocks: string[]): Palette", insert: "fromBlocks(['minecraft:stone', 'minecraft:andesite'])", doc: "Creates a custom Palette from an array of Minecraft block IDs." },
+    ApiEntry { name: "concrete", kind: CompletionItemKind::METHOD, signature: "Palette.concrete(): Palette", insert: "concrete()", doc: "All 16 concrete blocks." },
+    ApiEntry { name: "wool", kind: CompletionItemKind::METHOD, signature: "Palette.wool(): Palette", insert: "wool()", doc: "All 16 wool blocks." },
+    ApiEntry { name: "terracotta", kind: CompletionItemKind::METHOD, signature: "Palette.terracotta(): Palette", insert: "terracotta()", doc: "Terracotta and dyed terracotta blocks." },
+    ApiEntry { name: "wood", kind: CompletionItemKind::METHOD, signature: "Palette.wood(): Palette", insert: "wood()", doc: "Wood planks and log building blocks." },
+    ApiEntry { name: "grayscale", kind: CompletionItemKind::METHOD, signature: "Palette.grayscale(): Palette", insert: "grayscale()", doc: "Monochrome neutral gray, black, and white building blocks." },
+    ApiEntry { name: "solid", kind: CompletionItemKind::METHOD, signature: "Palette.solid(): Palette", insert: "solid()", doc: "All opaque full-cube building blocks." },
+    ApiEntry { name: "all", kind: CompletionItemKind::METHOD, signature: "Palette.all(): Palette", insert: "all()", doc: "Full buildable Minecraft block palette." },
+];
 
-const CODE_SNIPPETS: &[SnippetEntry] = &[
-    SnippetEntry {
-        trigger: "for",
-        label: "for",
-        detail: "for (let i = 0; i < count; i++) { ... }",
-        doc: "Indexed `for` loop template.",
-        lines: &["for (let i = 0; i < count; i++) {", "  ", "}"],
-    },
-    SnippetEntry {
-        trigger: "forof",
-        label: "forof",
-        detail: "for (const item of items) { ... }",
-        doc: "`for..of` iteration loop.",
-        lines: &["for (const item of items) {", "  ", "}"],
-    },
-    SnippetEntry {
-        trigger: "forxyz",
-        label: "forxyz",
-        detail: "3D voxel loop (x, y, z)",
-        doc: "Nested 3D `x / y / z` voxel iteration loop.",
-        lines: &[
-            "for (let y = 0; y < height; y++) {",
-            "  for (let z = 0; z < depth; z++) {",
-            "    for (let x = 0; x < width; x++) {",
-            "      ",
-            "    }",
-            "  }",
-            "}",
-        ],
-    },
-    SnippetEntry {
-        trigger: "if",
-        label: "if",
-        detail: "if (condition) { ... }",
-        doc: "Conditional `if` block.",
-        lines: &["if (condition) {", "  ", "}"],
-    },
-    SnippetEntry {
-        trigger: "ifelse",
-        label: "ifelse",
-        detail: "if (condition) { ... } else { ... }",
-        doc: "Conditional `if / else` block.",
-        lines: &["if (condition) {", "  ", "} else {", "  ", "}"],
-    },
-    SnippetEntry {
-        trigger: "function",
-        label: "function",
-        detail: "function name(params) { ... }",
-        doc: "Declares a helper function.",
-        lines: &["function helper(x) {", "  return x;", "}"],
-    },
-    SnippetEntry {
-        trigger: "fn",
-        label: "fn",
-        detail: "function helper(x) { ... }",
-        doc: "Quick helper function template.",
-        lines: &["function helper(x) {", "  return x;", "}"],
-    },
-    SnippetEntry {
-        trigger: "try",
-        label: "try",
-        detail: "try { ... } catch (err) { ... }",
-        doc: "Error-handling `try / catch` block.",
-        lines: &["try {", "  ", "} catch (err) {", "  Logger.warn(String(err));", "}"],
-    },
-    SnippetEntry {
-        trigger: "gradient",
-        label: "gradient",
-        detail: "Material.oklabGradient('#38bdf8', '#1e3a8a', { ... })",
-        doc: "Creates a smooth Oklab block-palette gradient material.",
-        lines: &[
-            "const mat = Material.oklabGradient('#38bdf8', '#1e3a8a', {",
-            "  family: 'concrete',",
-            "  axis: 'y',",
-            "  min: -16,",
-            "  max: 16,",
-            "  dither: true,",
-            "});",
-        ],
-    },
-    SnippetEntry {
-        trigger: "voxelize",
-        label: "voxelize",
-        detail: "field.voxelize(mat, { name: 'Output' })",
-        doc: "Voxelizes an SDF Field into a Minecraft schematic.",
-        lines: &["const schematic = field.voxelize(mat, { name: 'Output' });"],
-    },
+const PALETTE_INSTANCE_MEMBERS: &[ApiEntry] = &[
+    ApiEntry { name: "blocks", kind: CompletionItemKind::METHOD, signature: "blocks(): string[]", insert: "blocks()", doc: "Returns all Minecraft block IDs in this palette as a string array." },
+    ApiEntry { name: "ids", kind: CompletionItemKind::METHOD, signature: "ids(): string[]", insert: "ids()", doc: "Alias for `blocks()`: returns all block IDs in this palette." },
+    ApiEntry { name: "sorted", kind: CompletionItemKind::METHOD, signature: "sorted(by?: 'lightness' | 'light_to_dark' | 'hue' | 'name'): string[]", insert: "sorted('lightness')", doc: "Returns this palette's block IDs ordered perceptually by Oklab lightness, hue, or name." },
+    ApiEntry { name: "gradient", kind: CompletionItemKind::METHOD, signature: "gradient(from: string, to: string, steps?: number): string[]", insert: "gradient('minecraft:black_wool', 'minecraft:white_wool', 6)", doc: "Generates an Oklab gradient of `steps` blocks drawn from this palette." },
+    ApiEntry { name: "closest", kind: CompletionItemKind::METHOD, signature: "closest(r: number, g: number, b: number): string", insert: "closest(128, 128, 128)", doc: "Returns the nearest Minecraft block ID in this palette for an RGB colour." },
+    ApiEntry { name: "len", kind: CompletionItemKind::METHOD, signature: "len(): number", insert: "len()", doc: "Number of blocks in this palette." },
+    ApiEntry { name: "forMaterial", kind: CompletionItemKind::METHOD, signature: "forMaterial(transparent?: boolean): Palette", insert: "forMaterial(false)", doc: "Filters this palette to opaque or glass blocks." },
 ];
 
 struct OptionPropEntry {
@@ -1651,18 +1576,6 @@ const BUILD_OPTION_PROPS: &[OptionPropEntry] = &[
     OptionPropEntry { name: "description", insert: "description: ''", detail: "string", doc: "Optional description metadata." },
 ];
 
-fn expand_snippet_with_indent(lines: &[&str], indent: &str) -> String {
-    let mut out = String::new();
-    for (idx, line) in lines.iter().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-            out.push_str(indent);
-        }
-        out.push_str(line);
-    }
-    out
-}
-
 /// Map a Flow port's type name to the canonical `input.<method>('<id>')` declaration line.
 pub fn input_snippet_for_port(port: &PortHint) -> String {
     let method = match port.type_name.to_ascii_lowercase().as_str() {
@@ -1698,6 +1611,7 @@ enum InferredType {
     Schematic,
     Grid,
     Material,
+    Palette,
 }
 
 #[derive(Clone, Debug)]
@@ -1832,6 +1746,7 @@ fn collect_local_decls(src: &str) -> Vec<LocalDecl> {
                         Some(InferredType::Schematic) => "const: Schematic".to_owned(),
                         Some(InferredType::Grid) => "const: Grid".to_owned(),
                         Some(InferredType::Material) => "const: Material".to_owned(),
+                        Some(InferredType::Palette) => "const: Palette".to_owned(),
                         None => "local variable".to_owned(),
                     };
                     push_decl(
@@ -1930,6 +1845,8 @@ fn infer_local_var_types(src: &str) -> HashMap<String, InferredType> {
             map.insert(var_name, InferredType::Grid);
         } else if rhs.starts_with("Material.") {
             map.insert(var_name, InferredType::Material);
+        } else if rhs.starts_with("Palette.") && !rhs.starts_with("Palette.gradient(") {
+            map.insert(var_name, InferredType::Palette);
         }
     }
     map
@@ -1994,6 +1911,7 @@ fn members_for_receiver<'a>(
         "Grid" => Some(GRID_STATIC_MEMBERS),
         "Schematic" => Some(SCHEMATIC_INSTANCE_MEMBERS),
         "Blocks" => Some(BLOCKS_MEMBERS),
+        "Palette" => Some(PALETTE_STATIC_MEMBERS),
         "Calculator" => Some(CALCULATOR_MEMBERS),
         "Noise" => Some(NOISE_MEMBERS),
         "Math" => Some(MATH_MEMBERS),
@@ -2002,6 +1920,7 @@ fn members_for_receiver<'a>(
             Some(InferredType::Schematic) => Some(SCHEMATIC_INSTANCE_MEMBERS),
             Some(InferredType::Grid) => Some(GRID_INSTANCE_MEMBERS),
             Some(InferredType::Material) => Some(MATERIAL_MEMBERS),
+            Some(InferredType::Palette) => Some(PALETTE_INSTANCE_MEMBERS),
             None => None,
         },
     }
@@ -2018,6 +1937,8 @@ fn all_api_tables() -> &'static [(&'static str, &'static [ApiEntry])] {
         ("Grid", GRID_STATIC_MEMBERS),
         ("Grid", GRID_INSTANCE_MEMBERS),
         ("Blocks", BLOCKS_MEMBERS),
+        ("Palette", PALETTE_STATIC_MEMBERS),
+        ("Palette", PALETTE_INSTANCE_MEMBERS),
         ("Calculator", CALCULATOR_MEMBERS),
         ("Noise", NOISE_MEMBERS),
         ("Math", MATH_MEMBERS),
@@ -2475,27 +2396,28 @@ pub fn compute_completions_with_mode(
         ));
     }
 
-    // C2c: Indentation-aware multi-line code snippets (`for`, `forof`, `forxyz`, `if`, `ifelse`, `fn`, `try`, `gradient`, `voxelize`)
-    for snip in CODE_SNIPPETS {
-        if snip.trigger.to_ascii_lowercase().contains(&prefix_lower)
-            || snip.label.to_ascii_lowercase().contains(&prefix_lower)
-        {
-            let expanded = expand_snippet_with_indent(snip.lines, &line_indent);
-            let rank = if snip.trigger.to_ascii_lowercase().starts_with(&prefix_lower) {
-                "0"
-            } else {
-                "2"
+    // C2c: Indentation-aware verified Flow & JS/TS snippets with real tab stops
+    for snip in crate::snippets::FLOW_SNIPPETS {
+        if let Some(score) = crate::snippets::match_snippet_score(snip, &prefix_lower) {
+            let expanded = crate::snippets::expand_snippet_template(snip.body, 0, &line_indent);
+            let rank = match score {
+                0 => "0",
+                1 => "0b",
+                2 => "1b",
+                _ => "2",
             };
-            items.push(make_completion_item(
+            let mut item = make_completion_item(
                 rope,
                 word_start..safe_offset,
                 snip.label.to_owned(),
-                expanded.clone(),
+                expanded.text.clone(),
                 CompletionItemKind::SNIPPET,
-                Some(snip.detail.to_owned()),
-                Some(format!("```ts\n{expanded}\n```\n\n{}", snip.doc)),
+                Some(format!("[{}] {}", snip.category, snip.detail)),
+                Some(format!("```ts\n{}\n```\n\n{}", expanded.text, snip.doc)),
                 rank,
-            ));
+            );
+            item.data = Some(serde_json::json!({ "snippetTrigger": snip.trigger }));
+            items.push(item);
         }
     }
 
@@ -2710,6 +2632,7 @@ pub fn compute_hover(
                     InferredType::Schematic => "Schematic / Build",
                     InferredType::Grid => "Grid",
                     InferredType::Material => "Material",
+                    InferredType::Palette => "Palette",
                 };
                 format!("```ts\nconst {word}: {name}\n```\n\nInferred native Nucleation `{name}` handle.")
             })
@@ -3032,7 +2955,7 @@ pub fn compute_code_actions(
 // 4d. Pure-Rust Auto-Formatter & `Cmd+/` Comment Toggle
 // ============================================================================
 
-/// Split `inner` on top-level commas, respecting quotes and nested `()`, `[]`, `{}`.
+/// Split `inner` on top-level commas, respecting quotes, block comments, and nested `()`, `[]`, `{}`.
 fn split_top_level_commas(inner: &str) -> Vec<String> {
     let bytes = inner.as_bytes();
     let mut parts = Vec::new();
@@ -3051,6 +2974,14 @@ fn split_top_level_commas(inner: &str) -> Vec<String> {
                 quote = None;
             }
             i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
             continue;
         }
         match b {
@@ -3073,6 +3004,68 @@ fn split_top_level_commas(inner: &str) -> Vec<String> {
         parts.push(tail.to_owned());
     }
     parts
+}
+
+/// True if `inner` contains a top-level `;` outside strings/comments (meaning it's a TS type
+/// body or statement block rather than a comma-separated JS object literal).
+fn has_top_level_semicolon(inner: &str) -> bool {
+    let bytes = inner.as_bytes();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => quote = Some(b),
+            b'{' | b'[' | b'(' => depth += 1,
+            b'}' | b']' | b')' => depth -= 1,
+            b';' if depth == 0 => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// True when `entries` are all short numeric/scalar tokens (e.g. bounds `[0, 0, 0, 12, 4, 12]`),
+/// which should stay compact on one line instead of exploding vertically.
+fn is_numeric_tuple(entries: &[String]) -> bool {
+    !entries.is_empty()
+        && entries.iter().all(|e| {
+            let t = e.trim().trim_start_matches('-').trim_start_matches('+');
+            !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        })
+}
+
+/// True if `suffix` after a closing `}` / `]` is purely closing delimiters, `;`, `,`, or a trailing comment.
+fn is_clean_closing_suffix(suffix: &str) -> bool {
+    let s = suffix.trim();
+    let code_part = match s.find("//") {
+        Some(pos) => s[..pos].trim(),
+        None => s,
+    };
+    code_part
+        .bytes()
+        .all(|b| matches!(b, b'}' | b']' | b')' | b';' | b',' | b' '))
 }
 
 /// Find a single-line `{ ... }` object literal or `[ ... ]` array literal that should be
@@ -3101,8 +3094,18 @@ fn expand_line_literals(line: &str, max_width: usize) -> Vec<String> {
             i += 1;
             continue;
         }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            break;
+        if b == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                break;
+            }
+            if bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
         }
         if matches!(b, b'\'' | b'"' | b'`') {
             quote = Some(b);
@@ -3111,17 +3114,23 @@ fn expand_line_literals(line: &str, max_width: usize) -> Vec<String> {
         }
 
         if b == b'{' || b == b'[' {
-            // For `{`, verify it is an object literal (not a statement block like `if (x) { ... }`).
+            // For `{`, verify it is an object literal (NOT an arrow function block `=> { ... }`,
+            // NOT a TypeScript `type Foo = { ...; }` body, and NOT a statement block).
             let is_object_literal = if b == b'{' {
                 let before = trimmed[..i].trim_end();
-                before.is_empty()
-                    || before.ends_with('(')
-                    || before.ends_with(',')
-                    || before.ends_with(':')
-                    || before.ends_with('=')
-                    || before.ends_with('[')
-                    || before.ends_with("return")
-                    || before.ends_with("=>")
+                let is_ts_type_decl = before.starts_with("type ")
+                    || before.starts_with("interface ")
+                    || before.starts_with("export type ")
+                    || before.starts_with("export interface ");
+                !is_ts_type_decl
+                    && (before.is_empty()
+                        || before.ends_with('(')
+                        || before.ends_with(',')
+                        || before.ends_with(':')
+                        || before.ends_with('=')
+                        || before.ends_with('[')
+                        || before.ends_with("return"))
+                    && !before.ends_with("=>")
             } else {
                 true
             };
@@ -3149,8 +3158,18 @@ fn expand_line_literals(line: &str, max_width: usize) -> Vec<String> {
                     j += 1;
                     continue;
                 }
-                if c == b'/' && j + 1 < bytes.len() && bytes[j + 1] == b'/' {
-                    break;
+                if c == b'/' && j + 1 < bytes.len() {
+                    if bytes[j + 1] == b'/' {
+                        break;
+                    }
+                    if bytes[j + 1] == b'*' {
+                        j += 2;
+                        while j + 1 < bytes.len() && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
+                            j += 1;
+                        }
+                        j = (j + 2).min(bytes.len());
+                        continue;
+                    }
                 }
                 if matches!(c, b'\'' | b'"' | b'`') {
                     inner_quote = Some(c);
@@ -3168,18 +3187,25 @@ fn expand_line_literals(line: &str, max_width: usize) -> Vec<String> {
 
             if let Some(end_idx) = close_idx {
                 let inner = trimmed[i + 1..end_idx].trim();
+                let suffix = trimmed[end_idx..].trim_start();
+                if has_top_level_semicolon(inner) || !is_clean_closing_suffix(suffix) {
+                    i = end_idx + 1;
+                    continue;
+                }
                 let entries = split_top_level_commas(inner);
                 let has_nested_obj = inner.contains('{');
                 let should_expand = if b == b'{' {
                     entries.len() >= 3
                         || (entries.len() >= 2 && (trimmed.len() > max_width || has_nested_obj))
                 } else {
-                    entries.len() >= 4 && trimmed.len() > max_width
+                    entries.len() >= 4
+                        && trimmed.len() > max_width
+                        && !is_numeric_tuple(&entries)
                 };
 
                 if should_expand {
                     let prefix = trimmed[..=i].trim_end().to_owned();
-                    let suffix = trimmed[end_idx..].trim_start().to_owned();
+                    let suffix_owned = suffix.to_owned();
                     let mut out = vec![prefix];
                     for entry in entries {
                         let entry_with_comma = if entry.ends_with(',') {
@@ -3190,7 +3216,7 @@ fn expand_line_literals(line: &str, max_width: usize) -> Vec<String> {
                         // Recursively expand any nested long object inside this entry
                         out.extend(expand_line_literals(&entry_with_comma, max_width));
                     }
-                    out.push(suffix);
+                    out.push(suffix_owned);
                     return out;
                 }
             }
@@ -3201,12 +3227,60 @@ fn expand_line_literals(line: &str, max_width: usize) -> Vec<String> {
     vec![trimmed.to_owned()]
 }
 
+/// Parse a Flow TypeScript/JavaScript script with Oxc using the same async wrapper used by
+/// diagnostics and return the first syntax error `(message, 1-based line)` if invalid.
+fn first_ts_syntax_error(src: &str) -> Option<(String, usize)> {
+    if src.trim().is_empty() {
+        return None;
+    }
+    const WRAP_HEADER: &str = "async function __flow__() {\n";
+    const WRAP_FOOTER: &str = "\n}\n";
+    let mut wrapped = String::with_capacity(WRAP_HEADER.len() + src.len() + WRAP_FOOTER.len());
+    wrapped.push_str(WRAP_HEADER);
+    wrapped.push_str(src);
+    wrapped.push_str(WRAP_FOOTER);
+
+    let allocator = oxc_allocator::Allocator::default();
+    let source_type = oxc_span::SourceType::ts();
+    let ret = oxc_parser::Parser::new(&allocator, &wrapped, source_type).parse();
+    let err = ret.diagnostics.first()?;
+    let raw_start = err
+        .labels
+        .first()
+        .map(|l| l.offset() as usize)
+        .unwrap_or(WRAP_HEADER.len());
+    let off = raw_start.saturating_sub(WRAP_HEADER.len()).min(src.len());
+    let line = src[..off].bytes().filter(|&b| b == b'\n').count() + 1;
+    Some((err.message.to_string(), line))
+}
+
+/// Safe, syntax-validated Flow TypeScript formatter.
+///
+/// - Refuses to modify syntactically invalid / half-typed code, returning a clear `Err(reason)`
+///   explaining the syntax error and line number so code is never damaged or lost.
+/// - Re-parses the formatted output with Oxc before returning to guarantee formatting never
+///   introduces a syntax error.
+pub fn try_format_flow_script(src: &str) -> Result<String, String> {
+    if let Some((msg, line)) = first_ts_syntax_error(src) {
+        return Err(format!("Cannot format: {msg} (Ln {line})"));
+    }
+    let formatted = format_flow_script_inner(src);
+    if let Some((msg, line)) = first_ts_syntax_error(&formatted) {
+        return Err(format!(
+            "Formatter left code unchanged (safety check: {msg} at Ln {line})"
+        ));
+    }
+    Ok(formatted)
+}
+
 /// Pure-Rust indentation & structure formatter for TypeScript / Psychoscript node scripts.
 ///
-/// Preserves string literals, template literals, and comments verbatim while expanding
-/// multi-property dictionaries / long arrays across lines (Prettier-style), normalizing
-/// 2-space bracket indentation, trimming trailing spaces, and collapsing excess blank lines.
+/// Returns the original source unchanged if it has syntax errors or fails post-format validation.
 pub fn format_flow_script(src: &str) -> String {
+    try_format_flow_script(src).unwrap_or_else(|_| src.to_owned())
+}
+
+fn format_flow_script_inner(src: &str) -> String {
     let normalized = src.replace("\r\n", "\n").replace('\r', "\n");
 
     // Pass 1: expand long single-line object/array literals while preserving template literals
@@ -3363,7 +3437,12 @@ pub fn format_flow_script(src: &str) -> String {
         }
         let is_case_label = !in_block_comment
             && (trimmed.starts_with("case ") || trimmed.starts_with("default:"));
-        let line_indent = (indent_level - i32::from(is_case_label)).max(0);
+        let is_chain_continuation = !in_block_comment
+            && trimmed.starts_with('.')
+            && !trimmed.starts_with("...");
+        let line_indent = (indent_level - i32::from(is_case_label)
+            + i32::from(is_chain_continuation))
+        .max(0);
 
         let prefix = "  ".repeat(line_indent as usize);
         if in_block_comment {
@@ -3623,6 +3702,253 @@ pub fn duplicate_lines(src: &str, selection: Range<usize>) -> (String, usize) {
     let new_cursor =
         (new_line_start + col_in_start.min(lines[new_start_line].len())).min(out.len());
     (out, new_cursor)
+}
+
+/// Duplicate the line(s) touched by `selection` directly above (keeping the caret on the upper copy).
+pub fn duplicate_lines_up(src: &str, selection: Range<usize>) -> (String, usize) {
+    let mut lines: Vec<&str> = src.split('\n').collect();
+    let (line_starts, start_line, end_line) = selected_line_span(src, &selection);
+    let col_in_start = selection
+        .start
+        .min(src.len())
+        .saturating_sub(line_starts[start_line]);
+    let block: Vec<&str> = lines[start_line..=end_line].to_vec();
+    for (i, line) in block.into_iter().enumerate() {
+        lines.insert(start_line + i, line);
+    }
+    let out = lines.join("\n");
+    let new_line_start: usize = lines[..start_line].iter().map(|l| l.len() + 1).sum();
+    let new_cursor = (new_line_start + col_in_start.min(lines[start_line].len())).min(out.len());
+    (out, new_cursor)
+}
+
+/// Find `(line_start, line_end)` byte offsets (excluding the trailing `\n`) for the line
+/// containing `cursor`.
+pub fn line_bounds_at(src: &str, cursor: usize) -> (usize, usize) {
+    let pos = cursor.min(src.len());
+    let bytes = src.as_bytes();
+    let mut start = pos;
+    while start > 0 && bytes[start - 1] != b'\n' {
+        start -= 1;
+    }
+    let mut end = pos;
+    while end < bytes.len() && bytes[end] != b'\n' {
+        end += 1;
+    }
+    (start, end)
+}
+
+/// Whole-line clipboard payload for `Cmd/Ctrl+C` with an empty selection (VS Code convention:
+/// the full current line ending with `\n`).
+pub fn current_line_copy_text(src: &str, cursor: usize) -> String {
+    let (start, end) = line_bounds_at(src, cursor);
+    let line = src[start..end].trim_end_matches('\r');
+    format!("{line}\n")
+}
+
+/// Whole-line cut calculation for `Cmd/Ctrl+X` with an empty selection.
+///
+/// Returns `(copied_line_with_newline, byte_range_to_delete, next_cursor_offset)`.
+pub fn compute_line_cut(src: &str, cursor: usize) -> (String, Range<usize>, usize) {
+    let copied = current_line_copy_text(src, cursor);
+    let (del_range, next_cursor) = compute_delete_lines(src, cursor..cursor);
+    (copied, del_range, next_cursor)
+}
+
+/// Delete all lines touched by `selection` (`Cmd/Ctrl+Shift+K` or empty-selection line cut).
+///
+/// Returns `(byte_range_to_delete, next_cursor_offset)`.
+pub fn compute_delete_lines(src: &str, selection: Range<usize>) -> (Range<usize>, usize) {
+    if src.is_empty() {
+        return (0..0, 0);
+    }
+    let (line_starts, start_line, end_line) = selected_line_span(src, &selection);
+    let bytes = src.as_bytes();
+    let block_start = line_starts[start_line];
+    let mut block_end = line_starts[end_line];
+    while block_end < bytes.len() && bytes[block_end] != b'\n' {
+        block_end += 1;
+    }
+    let col_in_start = selection
+        .start
+        .min(src.len())
+        .saturating_sub(block_start);
+
+    if block_end < bytes.len() {
+        // Delete through the trailing `\n`; place cursor on the line that slides into `block_start`.
+        let del_end = block_end + 1;
+        let mut next_line_end = del_end;
+        while next_line_end < bytes.len() && bytes[next_line_end] != b'\n' {
+            next_line_end += 1;
+        }
+        let next_line_len = next_line_end - del_end;
+        let next_cursor = block_start + col_in_start.min(next_line_len);
+        (block_start..del_end, next_cursor)
+    } else if block_start > 0 {
+        // Deleting the last line(s): also remove the preceding `\n`.
+        let del_start = block_start - 1;
+        let prev_line_start = line_starts[start_line - 1];
+        let prev_line_len = del_start - prev_line_start;
+        let next_cursor = prev_line_start + col_in_start.min(prev_line_len);
+        (del_start..block_end, next_cursor)
+    } else {
+        // Deleting the entire buffer.
+        (0..block_end, 0)
+    }
+}
+
+/// Compute where a whole-line paste inserts (start of current line, VS Code convention)
+/// and the cursor's column within that line so the caret stays on the original line below.
+pub fn compute_line_paste_offset(src: &str, cursor: usize) -> (usize, usize) {
+    let (line_start, _) = line_bounds_at(src, cursor);
+    let col = cursor.min(src.len()).saturating_sub(line_start);
+    (line_start, col)
+}
+
+/// Expand the selection to cover the full current line (including its trailing `\n` if any),
+/// or extend by one more line when full line(s) are already selected (`Cmd/Ctrl+L`).
+pub fn expand_line_selection(src: &str, selection: Range<usize>) -> Range<usize> {
+    let len = src.len();
+    if len == 0 {
+        return 0..0;
+    }
+    let bytes = src.as_bytes();
+    let s = selection.start.min(len);
+    let e = selection.end.min(len);
+    let (line_start, _) = line_bounds_at(src, s);
+
+    if s == line_start && e > s && e < len && bytes[e - 1] == b'\n' {
+        // Already selecting full line(s) ending right after `\n`: extend through the next line.
+        let (_, next_end) = line_bounds_at(src, e);
+        let extended_end = if next_end < len && bytes[next_end] == b'\n' {
+            next_end + 1
+        } else {
+            next_end
+        };
+        return line_start..extended_end;
+    }
+
+    let anchor_end = if e > s && bytes[e - 1] == b'\n' {
+        e - 1
+    } else {
+        e
+    };
+    let (_, end_line_end) = line_bounds_at(src, anchor_end);
+    let full_end = if end_line_end < len && bytes[end_line_end] == b'\n' {
+        end_line_end + 1
+    } else {
+        end_line_end
+    };
+    line_start..full_end
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// Find the identifier/word byte range under or immediately before `cursor` (`Cmd/Ctrl+D`).
+pub fn word_range_at(src: &str, cursor: usize) -> Option<Range<usize>> {
+    let bytes = src.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let pos = cursor.min(bytes.len());
+    let anchor = if pos < bytes.len() && is_word_byte(bytes[pos]) {
+        pos
+    } else if pos > 0 && is_word_byte(bytes[pos - 1]) {
+        pos - 1
+    } else {
+        return None;
+    };
+    let mut start = anchor;
+    while start > 0 && is_word_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = anchor + 1;
+    while end < bytes.len() && is_word_byte(bytes[end]) {
+        end += 1;
+    }
+    Some(start..end)
+}
+
+/// Find the next occurrence of `needle` in `src` starting at `after` (wrapping around),
+/// skipping any range overlapping `existing` (`Cmd/Ctrl+D` add-next-occurrence).
+pub fn next_occurrence_range(
+    src: &str,
+    needle: &str,
+    existing: &[Range<usize>],
+    after: usize,
+) -> Option<Range<usize>> {
+    if needle.is_empty() || needle.len() > src.len() {
+        return None;
+    }
+    let whole_word = needle.bytes().all(is_word_byte);
+    let is_valid = |start: usize| -> bool {
+        let end = start + needle.len();
+        if existing.iter().any(|r| r.start < end && start < r.end) {
+            return false;
+        }
+        if whole_word {
+            let bytes = src.as_bytes();
+            let left_ok = start == 0 || !is_word_byte(bytes[start - 1]);
+            let right_ok = end == bytes.len() || !is_word_byte(bytes[end]);
+            if !left_ok || !right_ok {
+                return false;
+            }
+        }
+        true
+    };
+
+    let start_at = after.min(src.len());
+    let mut search_from = start_at;
+    while search_from <= src.len().saturating_sub(needle.len()) {
+        if let Some(rel) = src[search_from..].find(needle) {
+            let idx = search_from + rel;
+            if is_valid(idx) {
+                return Some(idx..(idx + needle.len()));
+            }
+            search_from = idx + 1;
+            while search_from < src.len() && !src.is_char_boundary(search_from) {
+                search_from += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    // Wrap around from the start of the document.
+    search_from = 0;
+    while search_from < start_at && search_from <= src.len().saturating_sub(needle.len()) {
+        if let Some(rel) = src[search_from..].find(needle) {
+            let idx = search_from + rel;
+            if idx >= start_at {
+                break;
+            }
+            if is_valid(idx) {
+                return Some(idx..(idx + needle.len()));
+            }
+            search_from = idx + 1;
+            while search_from < src.len() && !src.is_char_boundary(search_from) {
+                search_from += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+/// Insert a blank line above the current line preserving indentation (`Shift+Cmd/Ctrl+Enter`).
+///
+/// Returns `(insert_range, text_to_insert, next_cursor_offset)`.
+pub fn insert_line_above_edit(src: &str, cursor: usize) -> (Range<usize>, String, usize) {
+    let (line_start, line_end) = line_bounds_at(src, cursor);
+    let indent: String = src[line_start..line_end]
+        .chars()
+        .take_while(|&c| c == ' ' || c == '\t')
+        .collect();
+    let inserted = format!("{indent}\n");
+    let next_cursor = line_start + indent.len();
+    (line_start..line_start, inserted, next_cursor)
 }
 
 /// Extract a 1-based line number from a QuickJS / TypeScript runtime error string
@@ -4233,5 +4559,173 @@ return { schematic: field!.voxelize(mat) };"#;
         let blank_rope = Rope::from("");
         let top = compute_completions_with_mode("", &blank_rope, 0, &ctx, true);
         assert!(top.iter().any(|i| i.label == "Field"));
+    }
+
+    #[test]
+    fn vscode_line_clipboard_and_selection_helpers() {
+        let src = "const a = 1;\n  const b = 2;\nconst c = a + b;";
+
+        // Empty-selection line copy returns full line ending in `\n`
+        assert_eq!(current_line_copy_text(src, 4), "const a = 1;\n");
+        assert_eq!(current_line_copy_text(src, 18), "  const b = 2;\n");
+        assert_eq!(current_line_copy_text(src, src.len()), "const c = a + b;\n");
+
+        // Empty-selection line cut deletes middle line + trailing `\n`
+        let (copied, del_range, next_cur) = compute_line_cut(src, 18);
+        assert_eq!(copied, "  const b = 2;\n");
+        let mut after_cut = src.to_owned();
+        after_cut.replace_range(del_range, "");
+        assert_eq!(after_cut, "const a = 1;\nconst c = a + b;");
+        assert_eq!(next_cur, "const a = 1;\n".len() + 5);
+
+        // Empty-selection line cut on last line removes preceding `\n`
+        let (last_copied, last_del, last_cur) = compute_line_cut(src, src.len() - 1);
+        assert_eq!(last_copied, "const c = a + b;\n");
+        let mut after_last = src.to_owned();
+        after_last.replace_range(last_del, "");
+        assert_eq!(after_last, "const a = 1;\n  const b = 2;");
+        assert!(last_cur <= after_last.len());
+
+        // Whole-line paste inserts at start of current line & preserves column
+        let (paste_off, paste_col) = compute_line_paste_offset(src, 18);
+        assert_eq!(paste_off, 13);
+        assert_eq!(paste_col, 5);
+
+        // Cmd+L selects line including `\n`, and pressing again extends to next line
+        let l1 = expand_line_selection(src, 4..4);
+        assert_eq!(&src[l1.clone()], "const a = 1;\n");
+        let l2 = expand_line_selection(src, l1);
+        assert_eq!(&src[l2.clone()], "const a = 1;\n  const b = 2;\n");
+        let l3 = expand_line_selection(src, l2);
+        assert_eq!(&src[l3.clone()], src);
+
+        // Cmd+D selects word under cursor, then finds next whole-word occurrence
+        let w1 = word_range_at(src, 7).expect("word `a`");
+        assert_eq!(&src[w1.clone()], "a");
+        let w2 = next_occurrence_range(src, "a", std::slice::from_ref(&w1), w1.end)
+            .expect("second `a`");
+        assert_eq!(&src[w2.clone()], "a");
+        assert!(w2.start > w1.end);
+
+        // Shift+Cmd+Enter inserts indented blank line above
+        let (ins_range, ins_text, ins_cur) = insert_line_above_edit(src, 18);
+        assert_eq!(ins_range, 13..13);
+        assert_eq!(ins_text, "  \n");
+        assert_eq!(ins_cur, 15);
+
+        // Shift+Alt+Up duplicates line upward keeping caret on upper copy
+        let (dup_up, dup_up_cur) = duplicate_lines_up("a\nb\nc", 2..2);
+        assert_eq!(dup_up, "a\nb\nb\nc");
+        assert_eq!(dup_up_cur, 2);
+    }
+
+    #[test]
+    fn format_is_safe_idempotent_on_examples_snippets_and_rejects_broken_code() {
+        // 1. Syntactically broken / half-typed code is left untouched with a clear error
+        let broken_cases = [
+            "const x = [ 'minecraft:white_wool',",
+            "function foo(a, b {\n  return a + b;\n}",
+            "const b = Build.create('unclosed);",
+            "if (x > 0) {\n  b.set(0, 0, 0, 'stone');",
+            "const a = ;",
+        ];
+        for broken in broken_cases {
+            let err = try_format_flow_script(broken)
+                .expect_err(&format!("expected syntax error for broken input: {broken}"));
+            assert!(err.starts_with("Cannot format:"), "got: {err}");
+            assert_eq!(
+                format_flow_script(broken),
+                broken,
+                "fallback must never alter invalid code"
+            );
+        }
+
+        // 2. Arrow functions, TypeScript types, numeric bounds, chained methods, and inline values survive intact
+        let tricky = r#"
+type Inputs = { radius: number; block: string; hollow: boolean };
+const f = (x: number) => { const y = x + 1, z = y * 2; return z; };
+const g = Grid.fromField(Field.perlin2(0.07, 11, 3), 32, 32)
+.normalize()
+.terrace(6)
+.blur(1);
+const b = Build.create('Wave');
+b.fillExpr([0, 0, 0, 12, 4, 12], 'if y <= 2.0 + sin(x * 0.5) * 1.5 { 1 } else { 0 }', ['minecraft:prismarine_bricks']);
+const blocks = ['minecraft:white_wool', 'minecraft:light_gray_wool', 'minecraft:gray_wool', 'minecraft:black_wool'];
+const c = '#0ea5e9';
+return { schematic: b };
+"#;
+        let fmt1 = try_format_flow_script(tricky).expect("tricky valid TS must format cleanly");
+        assert!(fmt1.contains("  .normalize()"), "chained method calls must keep continuation indent:\n{fmt1}");
+        assert!(
+            fmt1.contains("[0, 0, 0, 12, 4, 12]"),
+            "numeric bounds tuple must stay compact on one line:\n{fmt1}"
+        );
+        assert_eq!(
+            try_format_flow_script(&fmt1).expect("second pass"),
+            fmt1,
+            "formatter must be idempotent"
+        );
+
+        // 3. Every snippet in FLOW_SNIPPETS formats cleanly & idempotently
+        for snip in crate::snippets::FLOW_SNIPPETS {
+            let exp = crate::snippets::expand_snippet_template(snip.body, 0, "");
+            let fmt = try_format_flow_script(&exp.text).unwrap_or_else(|e| {
+                panic!("snippet `{}` failed format: {e}\n{}", snip.trigger, exp.text)
+            });
+            assert_eq!(
+                try_format_flow_script(&fmt).expect("idempotent"),
+                fmt,
+                "snippet `{}` format was not idempotent",
+                snip.trigger
+            );
+        }
+
+        // 4. Every code node across all 18 vendored reference flows formats cleanly & idempotently
+        let flows_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../flow-engine/tests/fixtures/flows");
+        if flows_dir.exists() {
+            let mut stack = vec![flows_dir];
+            let mut checked_nodes = 0usize;
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                        let raw = std::fs::read_to_string(&path).unwrap();
+                        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                        if let Some(nodes) = val.get("nodes").and_then(|n| n.as_array()) {
+                            for node in nodes {
+                                if let Some(code) = node
+                                    .get("data")
+                                    .and_then(|d| d.get("code"))
+                                    .and_then(|c| c.as_str())
+                                {
+                                    let f1 = try_format_flow_script(code).unwrap_or_else(|e| {
+                                        panic!(
+                                            "flow {} node failed format: {e}",
+                                            path.display()
+                                        )
+                                    });
+                                    let f2 = try_format_flow_script(&f1).unwrap_or_else(|e| {
+                                        panic!(
+                                            "flow {} node failed 2nd format pass: {e}",
+                                            path.display()
+                                        )
+                                    });
+                                    assert_eq!(
+                                        f1, f2,
+                                        "flow {} node format not idempotent",
+                                        path.display()
+                                    );
+                                    checked_nodes += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(checked_nodes >= 20, "expected >= 20 example code nodes, checked {checked_nodes}");
+        }
     }
 }

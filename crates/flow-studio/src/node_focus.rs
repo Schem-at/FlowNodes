@@ -213,69 +213,85 @@ pub fn build_node_focused_flow(
         .cloned()
         .collect();
 
-    // 3. Inject synthetic `input` nodes for any unwired port overrides on `target_node_id`.
+    // 3. Inject synthetic `input` nodes for any unwired or locally overridden ports on `target_node_id`.
     let slots = inspect_node_inputs(flow, target_node_id);
     for (idx, slot) in slots.iter().enumerate() {
-        if let NodeInputSlot::Unwired {
-            port_name,
-            port_type,
-            default_value,
-        } = slot
-        {
-            let override_val = unwired_overrides
-                .get(&(target_node_id.to_owned(), port_name.clone()))
-                .cloned()
-                .or_else(|| default_value.clone());
-            let Some(val) = override_val else {
-                continue;
-            };
-            let synth_id = format!("__focus_in_{idx}_{port_name}");
-            let synth_field_name = format!("__focus_{port_name}");
-            let mut field_type_json = serde_json::to_value(port_type).unwrap_or_else(|_| {
-                json!({ "kind": "string" })
-            });
-            if let Some(obj) = field_type_json.as_object_mut() {
-                // Unknown / non-input kinds degrade cleanly to a value-carrying string/number/boolean
-                if matches!(
-                    obj.get("kind").and_then(|v| v.as_str()),
-                    None | Some("unknown" | "any" | "schematic" | "image" | "grid" | "object")
-                ) {
-                    let kind = if val.is_number() {
-                        "number"
-                    } else if val.is_boolean() {
-                        "boolean"
-                    } else {
-                        "string"
-                    };
-                    obj.insert("kind".to_owned(), Value::String(kind.to_owned()));
-                }
-                obj.insert("default".to_owned(), val.clone());
+        match slot {
+            NodeInputSlot::Unwired {
+                port_name,
+                port_type,
+                default_value,
+            } => {
+                let override_val = unwired_overrides
+                    .get(&(target_node_id.to_owned(), port_name.clone()))
+                    .cloned()
+                    .or_else(|| default_value.clone());
+                let Some(val) = override_val else {
+                    continue;
+                };
+                inject_synthetic_input_node(
+                    &mut nodes,
+                    &mut edges,
+                    &format!("__focus_in_{idx}_{port_name}"),
+                    &format!("__focus_edge_in_{idx}_{port_name}"),
+                    target,
+                    idx,
+                    port_name,
+                    port_type,
+                    val,
+                );
             }
-            nodes.push(FlowNode {
-                id: synth_id.clone(),
-                node_type: "input".to_owned(),
-                position: FlowPosition {
-                    x: target.position.x - 240.0,
-                    y: target.position.y + (idx as f64) * 60.0,
-                },
-                data: json!({
-                    "field": {
-                        "name": synth_field_name,
-                        "label": port_name,
-                        "type": field_type_json,
-                    },
-                    "value": val,
-                }),
-                extra: Map::new(),
-            });
-            edges.push(FlowEdge {
-                id: format!("__focus_edge_in_{idx}_{port_name}"),
-                source: synth_id,
-                target: target_node_id.to_owned(),
-                source_handle: Some("output".to_owned()),
-                target_handle: Some(port_name.clone()),
-                extra: Map::new(),
-            });
+            NodeInputSlot::WiredFromUpstreamNode {
+                port_name,
+                port_type,
+                ..
+            } => {
+                if let Some(val) = unwired_overrides
+                    .get(&(target_node_id.to_owned(), port_name.clone()))
+                    .cloned()
+                {
+                    edges.retain(|e| {
+                        !(e.target == target_node_id
+                            && e.target_handle.as_deref().unwrap_or("input") == port_name.as_str())
+                    });
+                    inject_synthetic_input_node(
+                        &mut nodes,
+                        &mut edges,
+                        &format!("__focus_ov_{idx}_{port_name}"),
+                        &format!("__focus_edge_ov_{idx}_{port_name}"),
+                        target,
+                        idx,
+                        port_name,
+                        port_type,
+                        val,
+                    );
+                }
+            }
+            NodeInputSlot::WiredFromInputNode { .. } => {}
+        }
+    }
+
+    // Also wire any inline-code `input.*('name', ...)` overrides not yet present in `slots`.
+    for (ov_idx, ((nid, port_name), val)) in unwired_overrides.iter().enumerate() {
+        if nid != target_node_id {
+            continue;
+        }
+        let already_wired = edges.iter().any(|e| {
+            e.target == target_node_id
+                && e.target_handle.as_deref().unwrap_or("input") == port_name.as_str()
+        });
+        if !already_wired {
+            inject_synthetic_input_node(
+                &mut nodes,
+                &mut edges,
+                &format!("__focus_extra_{ov_idx}_{port_name}"),
+                &format!("__focus_edge_extra_{ov_idx}_{port_name}"),
+                target,
+                slots.len() + ov_idx,
+                port_name,
+                &FlowType::Unknown,
+                val.clone(),
+            );
         }
     }
 
@@ -328,6 +344,101 @@ pub fn build_node_focused_flow(
         interface: None,
         extra: flow.extra.clone(),
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inject_synthetic_input_node(
+    nodes: &mut Vec<FlowNode>,
+    edges: &mut Vec<FlowEdge>,
+    synth_id: &str,
+    edge_id: &str,
+    target: &FlowNode,
+    idx: usize,
+    port_name: &str,
+    port_type: &FlowType,
+    val: Value,
+) {
+    let synth_field_name = format!("__focus_{port_name}");
+    let mut field_type_json =
+        serde_json::to_value(port_type).unwrap_or_else(|_| json!({ "kind": "string" }));
+    if let Some(obj) = field_type_json.as_object_mut() {
+        if matches!(
+            obj.get("kind").and_then(|v| v.as_str()),
+            None | Some("unknown" | "any" | "schematic" | "image" | "grid" | "object")
+        ) {
+            let kind = if val.is_number() {
+                "number"
+            } else if val.is_boolean() {
+                "boolean"
+            } else if val.is_array() {
+                "vec3"
+            } else if val.is_object() && val.get("preset").is_some() {
+                "palette"
+            } else {
+                "string"
+            };
+            obj.insert("kind".to_owned(), Value::String(kind.to_owned()));
+        }
+        obj.insert("default".to_owned(), val.clone());
+    }
+    nodes.push(FlowNode {
+        id: synth_id.to_owned(),
+        node_type: "input".to_owned(),
+        position: FlowPosition {
+            x: target.position.x - 240.0,
+            y: target.position.y + (idx as f64) * 60.0,
+        },
+        data: json!({
+            "field": {
+                "name": synth_field_name,
+                "label": port_name,
+                "type": field_type_json,
+            },
+            "value": val,
+        }),
+        extra: Map::new(),
+    });
+    edges.push(FlowEdge {
+        id: edge_id.to_owned(),
+        source: synth_id.to_owned(),
+        target: target.id.clone(),
+        source_handle: Some("output".to_owned()),
+        target_handle: Some(port_name.to_owned()),
+        extra: Map::new(),
+    });
+}
+
+/// Clone `flow` and inject synthetic input nodes for any local inline-code input overrides
+/// (used in `Full Flow` runs for single-script or multi-node inline input edits).
+pub fn apply_port_overrides_to_flow(
+    flow: &FlowDocument,
+    overrides: &HashMap<(String, String), Value>,
+) -> FlowDocument {
+    if overrides.is_empty() {
+        return flow.clone();
+    }
+    let mut cloned = flow.clone();
+    for (idx, ((node_id, port_name), val)) in overrides.iter().enumerate() {
+        let Some(target) = flow.find_node(node_id) else {
+            continue;
+        };
+        cloned.edges.retain(|e| {
+            !(e.target == *node_id
+                && e.target_handle.as_deref().unwrap_or("input") == port_name.as_str())
+        });
+        inject_synthetic_input_node(
+            &mut cloned.nodes,
+            &mut cloned.edges,
+            &format!("__ov_in_{idx}_{port_name}"),
+            &format!("__ov_edge_{idx}_{port_name}"),
+            target,
+            idx,
+            port_name,
+            &FlowType::Unknown,
+            val.clone(),
+        );
+    }
+    cloned
 }
 
 /// Extract a concise human-readable summary for a single upstream output port from `trace`.

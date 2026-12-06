@@ -513,10 +513,14 @@ pub fn render_completion_popup(
 
                 div()
                     .id("studio-completion-popover")
+                    .occlude()
                     .flex()
                     .when(show_doc_side, |d| d.flex_row().items_start())
                     .when(!show_doc_side, |d| d.flex_col().items_start())
                     .gap(px(POPOVER_GAP))
+                    .on_scroll(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .child(list_card)
                     .when_some(doc_card, |d, card| d.child(card))
                     .on_mouse_down_out(move |_, window, cx| {

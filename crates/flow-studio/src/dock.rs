@@ -306,7 +306,7 @@ pub fn build_preset_layout(
     match preset {
         WorkspacePreset::Code => DockLayout::h_split()
             .child(DockLayout::tabs().panel(code.clone()), None)
-            .child(DockLayout::tabs().panel(run.clone()), Some(px(460.0))),
+            .child(DockLayout::tabs().panel(run.clone()), Some(px(520.0))),
         WorkspacePreset::Studio => DockLayout::h_split()
             .child(
                 DockLayout::v_split()

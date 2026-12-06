@@ -16,6 +16,7 @@
 //! - Clicking any inline picture or colour swatch opens an anchored quick-picker right at the value
 //!   to swap the block or colour in place while preserving quote/namespace/colour formatting.
 
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -30,11 +31,12 @@ use gpui::{
 use gpui_component::input::{EditorState, Input, InputState, RopeExt as _};
 
 use crate::block_icons::render_block_thumbnail;
-use crate::catalog::{BlockEntry, catalog};
+use crate::catalog::{BlockEntry, PALETTE_PRESETS, catalog};
 use crate::theme::{
-    FONT_MONO, FONT_SANS, accent, bg_app, bg_inset, bg_overlay, bg_panel, bg_surface,
-    bg_surface_hover, border_active, border_control, border_strong, border_subtle, text_muted,
-    text_primary, text_secondary,
+    FONT_MONO, FONT_SANS, accent, accent_ink, accent_invert_bg, accent_invert_text, accent_soft,
+    bg_app, bg_inset, bg_overlay, bg_panel, bg_surface, bg_surface_hover, border_active,
+    border_control, border_strong, border_subtle, semantic_run_bg, semantic_run_hover,
+    semantic_run_text, text_muted, text_primary, text_secondary,
 };
 
 const MAX_PILLS_PER_LINE: usize = 6;
@@ -70,6 +72,81 @@ pub enum InlineValueKind {
         format: ColorFormat,
         quote: Option<char>,
     },
+    /// Array literal of Minecraft block IDs (`['minecraft:white_wool', ...]`), single- or multi-line.
+    BlockArray {
+        blocks: Vec<String>,
+        quote: char,
+        has_namespace: bool,
+        multiline: bool,
+        line_indent: String,
+    },
+    /// Live script input declaration (`input.slider('h', ...)` or multi-node `inputs.h`).
+    InputBinding {
+        name: String,
+        method: String,
+    },
+}
+
+/// Typed live value & constraints for an inline input pill rendered beside code.
+#[derive(Clone, Debug, PartialEq)]
+pub enum InlineInputWidget {
+    Number {
+        value: f64,
+        min: Option<f64>,
+        max: Option<f64>,
+        step: f64,
+        integer: bool,
+    },
+    Boolean {
+        value: bool,
+    },
+    Choice {
+        value: String,
+        options: Vec<String>,
+    },
+    Block {
+        value: String,
+    },
+    Text {
+        value: String,
+    },
+    Vec3 {
+        value: [f64; 3],
+    },
+    Palette {
+        preset: String,
+    },
+    File {
+        filename: Option<String>,
+    },
+}
+
+/// Live binding metadata connecting an inline `input.*` / `inputs.*` pill to the flow state.
+#[derive(Clone, Debug)]
+pub struct InlineInputControlInfo {
+    pub name: String,
+    pub label: String,
+    pub widget: InlineInputWidget,
+    /// Canvas `input` field node ID if backed by a flow input node.
+    pub field_node_id: Option<String>,
+    /// True when overridden locally (unwired script input or multi-node focus override).
+    pub is_overridden: bool,
+    /// Upstream producer label if this port is wired from another node.
+    pub upstream_label: Option<String>,
+}
+
+/// Action emitted directly from an inline input pill or its anchored editor popover.
+#[derive(Clone, Debug)]
+pub enum InlineInputAction {
+    /// Set a live input's value directly (works for both canvas input nodes & local overrides).
+    SetValue {
+        name: String,
+        value: serde_json::Value,
+    },
+    /// Clear a local override or reset a canvas input node back to its default.
+    Reset { name: String },
+    /// Prompt the OS/browser file picker for a file input.
+    PickFile { name: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,13 +283,20 @@ impl InlineValueCache {
         let scanned = scan_inline_values(src);
         let mut seen = Vec::new();
         for occ in &scanned {
-            if let InlineValueKind::Block { canonical_id, .. } = &occ.kind
-                && !seen.contains(canonical_id)
-            {
-                seen.push(canonical_id.clone());
-                if seen.len() >= 16 {
-                    break;
+            match &occ.kind {
+                InlineValueKind::Block { canonical_id, .. } => {
+                    if !seen.contains(canonical_id) && seen.len() < 16 {
+                        seen.push(canonical_id.clone());
+                    }
                 }
+                InlineValueKind::BlockArray { blocks, .. } => {
+                    for bid in blocks {
+                        if !seen.contains(bid) && seen.len() < 16 {
+                            seen.push(bid.clone());
+                        }
+                    }
+                }
+                InlineValueKind::Color { .. } | InlineValueKind::InputBinding { .. } => {}
             }
         }
         self.occurrences = Arc::new(scanned);
@@ -241,6 +325,7 @@ pub fn scan_inline_values(src: &str) -> Vec<InlineValueOccurrence> {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut out = Vec::new();
+    let mut declared_inputs: HashSet<String> = HashSet::new();
     let mut i = 0usize;
     let mut line = 0usize;
     let cat = catalog();
@@ -271,6 +356,27 @@ pub fn scan_inline_values(src: &str) -> Vec<InlineValueOccurrence> {
             }
             i = (i + 2).min(len);
             continue;
+        }
+
+        // Block array literal `['minecraft:white_wool', ...]` (single- or multi-line)
+        if b == b'[' {
+            if let Some((close_idx, end_line, kind)) = scan_block_array(src, i, line, cat) {
+                let is_single_line = end_line == line;
+                out.push(InlineValueOccurrence {
+                    line,
+                    range: i..close_idx + 1,
+                    inner_range: i..close_idx + 1,
+                    kind,
+                });
+                if is_single_line {
+                    // Single-line array shows one compact Palette Strip pill instead of duplicate per-item pills.
+                    i = close_idx + 1;
+                    continue;
+                }
+                // Multi-line array: keep scanning inner lines so each block line still gets its inline picture!
+                i += 1;
+                continue;
+            }
         }
 
         // String literal `'...'`, `"..."`, or single-line template `` `...` ``
@@ -346,6 +452,49 @@ pub fn scan_inline_values(src: &str) -> Vec<InlineValueOccurrence> {
                     i += 1;
                 }
                 let word = &src[word_start..i];
+                if word == "input" && i < len && bytes[i] == b'.' {
+                    if let Some((call_end, end_line, name, method)) =
+                        scan_input_helper_call(src, word_start, i + 1, line)
+                    {
+                        declared_inputs.insert(name.clone());
+                        out.push(InlineValueOccurrence {
+                            line,
+                            range: word_start..call_end,
+                            inner_range: word_start..call_end,
+                            kind: InlineValueKind::InputBinding { name, method },
+                        });
+                        i = call_end;
+                        line = end_line;
+                        continue;
+                    }
+                } else if word == "inputs" && i < len && bytes[i] == b'.' {
+                    let prev_dot = word_start > 0 && bytes[word_start - 1] == b'.';
+                    if !prev_dot {
+                        let prop_start = i + 1;
+                        let mut prop_end = prop_start;
+                        while prop_end < len
+                            && (bytes[prop_end].is_ascii_alphanumeric() || bytes[prop_end] == b'_')
+                        {
+                            prop_end += 1;
+                        }
+                        if prop_end > prop_start {
+                            let name = src[prop_start..prop_end].to_owned();
+                            if declared_inputs.insert(name.clone()) {
+                                out.push(InlineValueOccurrence {
+                                    line,
+                                    range: word_start..prop_end,
+                                    inner_range: prop_start..prop_end,
+                                    kind: InlineValueKind::InputBinding {
+                                        name,
+                                        method: "port".to_owned(),
+                                    },
+                                });
+                            }
+                            i = prop_end;
+                            continue;
+                        }
+                    }
+                }
                 if matches!(word, "rgb" | "rgba" | "hsl" | "hsla") && i < len && bytes[i] == b'(' {
                     if let Some(close) = find_call_close(bytes, i) {
                         let call_str = &src[word_start..=close];
@@ -407,6 +556,283 @@ fn find_call_close(bytes: &[u8], open_paren: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// Scan `input.<method>('name', ...)` and return `(call_end_exclusive, end_line, name, method)`.
+fn scan_input_helper_call(
+    src: &str,
+    word_start: usize,
+    method_start: usize,
+    start_line: usize,
+) -> Option<(usize, usize, String, String)> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    // Avoid matching `foo.input.slider(...)`
+    if word_start > 0 && bytes[word_start - 1] == b'.' {
+        return None;
+    }
+    let mut j = method_start;
+    while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+        j += 1;
+    }
+    let method = &src[method_start..j];
+    if !matches!(
+        method,
+        "slider"
+            | "number"
+            | "int"
+            | "float"
+            | "toggle"
+            | "bool"
+            | "boolean"
+            | "choice"
+            | "select"
+            | "block"
+            | "text"
+            | "string"
+            | "vec3"
+            | "palette"
+            | "file"
+            | "username"
+    ) {
+        return None;
+    }
+    while j < len && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if j >= len || bytes[j] != b'(' {
+        return None;
+    }
+    let open_paren = j;
+    j += 1;
+    while j < len && bytes[j].is_ascii_whitespace() && bytes[j] != b'\n' {
+        j += 1;
+    }
+    if j >= len || (bytes[j] != b'\'' && bytes[j] != b'"') {
+        return None;
+    }
+    let q = bytes[j];
+    j += 1;
+    let name_start = j;
+    while j < len && bytes[j] != q && bytes[j] != b'\n' {
+        if bytes[j] == b'\\' {
+            j = (j + 2).min(len);
+            continue;
+        }
+        j += 1;
+    }
+    if j >= len || bytes[j] != q {
+        return None;
+    }
+    let name = src[name_start..j].trim().to_owned();
+    if name.is_empty() {
+        return None;
+    }
+    // Walk to matching `)` (bounded to 512 bytes)
+    let mut k = open_paren + 1;
+    let limit = (open_paren + 512).min(len);
+    let mut depth = 1i32;
+    let mut str_q: Option<u8> = None;
+    let mut line = start_line;
+    while k < limit {
+        let c = bytes[k];
+        if c == b'\n' {
+            line += 1;
+        }
+        if let Some(sq) = str_q {
+            if c == b'\\' && k + 1 < limit {
+                k += 2;
+                continue;
+            }
+            if c == sq {
+                str_q = None;
+            }
+            k += 1;
+            continue;
+        }
+        if c == b'\'' || c == b'"' || c == b'`' {
+            str_q = Some(c);
+        } else if c == b'(' {
+            depth += 1;
+        } else if c == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some((k + 1, line, name, method.to_owned()));
+            }
+        }
+        k += 1;
+    }
+    None
+}
+
+/// Inspect a `[` token to see whether it starts a JS/TS array literal of Minecraft block IDs
+/// (`['minecraft:white_wool', ...]`). Bounded to 64 items / 4096 bytes so scanning stays O(N).
+fn scan_block_array(
+    src: &str,
+    open_idx: usize,
+    start_line: usize,
+    cat: &crate::catalog::BlockCatalog,
+) -> Option<(usize, usize, InlineValueKind)> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let scan_limit = (open_idx + 4096).min(len);
+    let mut j = open_idx + 1;
+    let mut line = start_line;
+    let mut blocks: Vec<String> = Vec::new();
+    let mut first_quote: Option<char> = None;
+    let mut any_namespace = false;
+    let mut all_namespace = true;
+    let mut expect_value_or_close = true;
+
+    while j < scan_limit {
+        let b = bytes[j];
+        if b == b'\n' {
+            line += 1;
+            j += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            j += 1;
+            continue;
+        }
+        // Skip comments inside multi-line arrays
+        if b == b'/' && j + 1 < scan_limit && bytes[j + 1] == b'/' {
+            j += 2;
+            while j < scan_limit && bytes[j] != b'\n' {
+                j += 1;
+            }
+            continue;
+        }
+        if b == b'/' && j + 1 < scan_limit && bytes[j + 1] == b'*' {
+            j += 2;
+            while j + 1 < scan_limit && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
+                if bytes[j] == b'\n' {
+                    line += 1;
+                }
+                j += 1;
+            }
+            j = (j + 2).min(scan_limit);
+            continue;
+        }
+        if b == b']' {
+            let multiline = line > start_line;
+            // Require >= 2 blocks on single-line arrays, or >= 1 block on multi-line arrays,
+            // OR empty `[]` assigned to a clearly palette/blocks-named binding.
+            let is_palette = blocks.len() >= 2
+                || (blocks.len() == 1 && multiline)
+                || (blocks.is_empty() && preceded_by_palette_binding(src, open_idx));
+            if !is_palette {
+                return None;
+            }
+            // Capture leading indentation of the `[` line so formatting matches the file.
+            let mut ls = open_idx;
+            while ls > 0 && bytes[ls - 1] != b'\n' {
+                ls -= 1;
+            }
+            let line_indent: String = src[ls..open_idx]
+                .chars()
+                .take_while(|&c| c == ' ' || c == '\t')
+                .collect();
+            let has_namespace = if blocks.is_empty() {
+                true
+            } else {
+                any_namespace || all_namespace
+            };
+            return Some((
+                j,
+                line,
+                InlineValueKind::BlockArray {
+                    blocks,
+                    quote: first_quote.unwrap_or('\''),
+                    has_namespace,
+                    multiline,
+                    line_indent,
+                },
+            ));
+        }
+        if !expect_value_or_close {
+            if b == b',' {
+                expect_value_or_close = true;
+                j += 1;
+                continue;
+            }
+            return None;
+        }
+        if b != b'\'' && b != b'"' {
+            return None;
+        }
+        if blocks.len() >= 64 {
+            return None;
+        }
+        let q = b as char;
+        j += 1;
+        let content_start = j;
+        let mut closed = false;
+        while j < scan_limit {
+            let c = bytes[j];
+            if c == b'\\' {
+                j = (j + 2).min(scan_limit);
+                continue;
+            }
+            if c == b'\n' {
+                return None;
+            }
+            if c == b {
+                closed = true;
+                break;
+            }
+            j += 1;
+        }
+        if !closed {
+            return None;
+        }
+        let raw = &src[content_start..j];
+        j += 1;
+        // Validate every string element is a real Minecraft block ID
+        let trimmed = raw.trim();
+        let base_raw = trimmed.split('[').next().unwrap_or(trimmed);
+        let has_ns = base_raw.contains(':');
+        let canon = if has_ns {
+            base_raw.to_owned()
+        } else {
+            format!("minecraft:{base_raw}")
+        };
+        if cat.get(&canon).is_none() {
+            // Disallow non-block strings (e.g. `['oak', 'spruce']` choice lists)
+            return None;
+        }
+        if first_quote.is_none() {
+            first_quote = Some(q);
+        }
+        if has_ns {
+            any_namespace = true;
+        } else {
+            all_namespace = false;
+        }
+        blocks.push(if trimmed.contains('[') {
+            if has_ns {
+                trimmed.to_owned()
+            } else {
+                format!("minecraft:{trimmed}")
+            }
+        } else {
+            canon
+        });
+        expect_value_or_close = false;
+    }
+    None
+}
+
+fn preceded_by_palette_binding(src: &str, open_idx: usize) -> bool {
+    let prefix = src[open_idx.saturating_sub(48)..open_idx].trim_end();
+    if !prefix.ends_with('=') && !prefix.ends_with(':') {
+        return false;
+    }
+    let lower = prefix.to_ascii_lowercase();
+    lower.contains("palette")
+        || lower.contains("blocks")
+        || lower.contains("gradient")
+        || lower.contains("materials")
 }
 
 fn classify_block_string(
@@ -876,14 +1302,18 @@ pub struct InlineValuePickerState {
 
 pub type OnInlineValueClick = Rc<dyn Fn(InlineValueOccurrence, Point<Pixels>, &mut Window, &mut App)>;
 pub type OnInlineValueHover = Rc<dyn Fn(Option<Range<usize>>, &mut Window, &mut App)>;
+pub type OnInlineInputAction = Rc<dyn Fn(InlineInputAction, &mut Window, &mut App)>;
 
-/// Render the non-overlapping inline block picture & colour swatch overlay over `Editor`.
+/// Render the non-overlapping inline block picture, colour swatch, block-array palette,
+/// and live interactive input control overlay over `Editor`.
 pub fn render_inline_value_overlay(
     editor_state: WeakEntity<EditorState>,
     occurrences: Arc<Vec<InlineValueOccurrence>>,
+    live_inputs: Arc<HashMap<String, InlineInputControlInfo>>,
     hovered_range: Option<Range<usize>>,
     on_click: OnInlineValueClick,
     on_hover: OnInlineValueHover,
+    on_input_action: OnInlineInputAction,
 ) -> Option<AnyElement> {
     if occurrences.is_empty() {
         return None;
@@ -892,9 +1322,11 @@ pub fn render_inline_value_overlay(
         deferred(InlineValueOverlayElement {
             editor_state,
             occurrences,
+            live_inputs,
             hovered_range,
             on_click,
             on_hover,
+            on_input_action,
         })
         .with_priority(1)
         .into_any_element(),
@@ -916,9 +1348,11 @@ struct InlineValueOverlayPrepaint {
 struct InlineValueOverlayElement {
     editor_state: WeakEntity<EditorState>,
     occurrences: Arc<Vec<InlineValueOccurrence>>,
+    live_inputs: Arc<HashMap<String, InlineInputControlInfo>>,
     hovered_range: Option<Range<usize>>,
     on_click: OnInlineValueClick,
     on_hover: OnInlineValueHover,
+    on_input_action: OnInlineInputAction,
 }
 
 impl Element for InlineValueOverlayElement {
@@ -1050,6 +1484,15 @@ impl Element for InlineValueOverlayElement {
                 }
 
                 let show_label = group.len() == 1;
+                let has_renderable = group.iter().any(|o| match &o.kind {
+                    InlineValueKind::InputBinding { name, method } => {
+                        method != "port" || self.live_inputs.contains_key(name)
+                    }
+                    _ => true,
+                });
+                if !has_renderable {
+                    continue;
+                }
                 let shown_count = group.len().min(MAX_PILLS_PER_LINE);
                 let overflow = group.len().saturating_sub(MAX_PILLS_PER_LINE);
 
@@ -1060,8 +1503,20 @@ impl Element for InlineValueOverlayElement {
                     let lbl_len = match &group[0].kind {
                         InlineValueKind::Block { display_name, .. } => display_name.len().min(20),
                         InlineValueKind::Color { .. } => 7,
+                        InlineValueKind::BlockArray { blocks, .. } => {
+                            let icons = blocks.len().min(6);
+                            icons * 2 + 12
+                        }
+                        InlineValueKind::InputBinding { name, .. } => name.len().min(16) + 12,
                     };
-                    est_w = 24.0 + lbl_len as f32 * 6.2;
+                    est_w = match &group[0].kind {
+                        InlineValueKind::BlockArray { blocks, .. } => {
+                            let icons = blocks.len().min(6);
+                            24.0 + icons as f32 * 14.0 + 78.0
+                        }
+                        InlineValueKind::InputBinding { .. } => 148.0,
+                        _ => 24.0 + lbl_len as f32 * 6.2,
+                    };
                     let avail = f32::from(clip_bounds.right() - tail_x)
                         - LINE_TAIL_GAP
                         - VIEWPORT_RIGHT_PAD;
@@ -1104,12 +1559,14 @@ impl Element for InlineValueOverlayElement {
             let mut strip_el = build_line_pill_strip(
                 line,
                 &group[..shown_count],
+                &self.live_inputs,
                 overflow,
                 can_show_label,
                 docked,
                 strip_origin,
                 self.on_click.clone(),
                 self.on_hover.clone(),
+                self.on_input_action.clone(),
             );
             strip_el.layout_as_root(avail_space, window, cx);
             strip_el.prepaint_at(strip_origin, window, cx);
@@ -1164,12 +1621,14 @@ impl Element for InlineValueOverlayElement {
 fn build_line_pill_strip(
     line: usize,
     items: &[InlineValueOccurrence],
+    live_inputs: &HashMap<String, InlineInputControlInfo>,
     overflow: usize,
     show_label: bool,
     docked: bool,
     strip_origin: Point<Pixels>,
     on_click: OnInlineValueClick,
     on_hover: OnInlineValueHover,
+    on_input_action: OnInlineInputAction,
 ) -> AnyElement {
     let mut row = div()
         .flex()
@@ -1283,6 +1742,78 @@ fn build_line_pill_strip(
                         )
                     })
             }
+            InlineValueKind::BlockArray { blocks, .. } => {
+                let preview_count = blocks.len().min(6);
+                let extra = blocks.len().saturating_sub(preview_count);
+                let mut strip = div()
+                    .id(SharedString::from(format!("inl-val-{line}-{idx}")))
+                    .h(px(PILL_HEIGHT))
+                    .px(px(5.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .bg(rgba(accent_soft()))
+                    .border_1()
+                    .border_color(rgba(border_active()))
+                    .hover(|s| {
+                        s.bg(rgba(bg_surface_hover()))
+                            .border_color(rgba(border_strong()))
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .on_hover(move |hovered, window, cx| {
+                        on_hover_cb(hovered.then(|| hover_range.clone()), window, cx);
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_click_cb(occ_click.clone(), chip_anchor, window, cx);
+                    });
+                for bid in blocks.iter().take(preview_count) {
+                    strip = strip.child(render_block_thumbnail(bid, 13.0));
+                }
+                if extra > 0 {
+                    strip = strip.child(
+                        div()
+                            .text_size(px(9.0))
+                            .font_family(FONT_MONO)
+                            .text_color(rgba(accent_ink()))
+                            .child(format!("+{extra}")),
+                    );
+                }
+                strip.child(
+                    div()
+                        .pl(px(2.0))
+                        .text_size(px(10.0))
+                        .font_family(FONT_SANS)
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgba(accent_ink()))
+                        .child(if blocks.is_empty() {
+                            "Edit palette".to_owned()
+                        } else if show_label {
+                            format!("{} blocks · Edit", blocks.len())
+                        } else {
+                            format!("{} · Edit", blocks.len())
+                        }),
+                )
+            }
+            InlineValueKind::InputBinding { name, method } => {
+                let info = live_inputs.get(name);
+                if method == "port" && info.is_none() {
+                    continue;
+                }
+                build_inline_input_pill(
+                    line,
+                    idx,
+                    name,
+                    info,
+                    occ_click,
+                    hover_range,
+                    chip_anchor,
+                    on_click_cb,
+                    on_hover_cb,
+                    on_input_action.clone(),
+                )
+            }
         };
         row = row.child(pill);
     }
@@ -1306,6 +1837,306 @@ fn build_line_pill_strip(
     }
 
     row.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_inline_input_pill(
+    line: usize,
+    idx: usize,
+    name: &str,
+    info: Option<&InlineInputControlInfo>,
+    occ_click: InlineValueOccurrence,
+    hover_range: Range<usize>,
+    chip_anchor: Point<Pixels>,
+    on_click: OnInlineValueClick,
+    on_hover: OnInlineValueHover,
+    on_input_action: OnInlineInputAction,
+) -> gpui::Stateful<gpui::Div> {
+    let pill_id = SharedString::from(format!("inl-inp-{line}-{idx}"));
+    let is_overridden = info.is_some_and(|i| i.is_overridden);
+    let base_pill = div()
+        .id(pill_id)
+        .h(px(PILL_HEIGHT))
+        .px(px(5.0))
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .bg(rgba(if is_overridden {
+            accent_soft()
+        } else {
+            bg_inset()
+        }))
+        .border_1()
+        .border_color(rgba(if is_overridden {
+            border_active()
+        } else {
+            border_control()
+        }))
+        .hover(|s| {
+            s.bg(rgba(bg_surface_hover()))
+                .border_color(rgba(border_strong()))
+        })
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .on_hover(move |hovered, window, cx| {
+            on_hover(hovered.then(|| hover_range.clone()), window, cx);
+        });
+
+    let Some(info) = info else {
+        return base_pill
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                on_click(occ_click.clone(), chip_anchor, window, cx);
+            })
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .font_family(FONT_MONO)
+                    .text_color(rgba(text_muted()))
+                    .child(format!("{name} ▾")),
+            );
+    };
+
+    match &info.widget {
+        InlineInputWidget::Boolean { value } => {
+            let next_val = !*value;
+            let n = name.to_owned();
+            base_pill
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_input_action(
+                        InlineInputAction::SetValue {
+                            name: n.clone(),
+                            value: serde_json::Value::Bool(next_val),
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .child(
+                    div()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(rgba(if *value { accent() } else { border_strong() })),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_family(FONT_MONO)
+                        .text_color(rgba(text_primary()))
+                        .child(if *value {
+                            format!("{name}: on")
+                        } else {
+                            format!("{name}: off")
+                        }),
+                )
+        }
+        InlineInputWidget::Number {
+            value,
+            min,
+            max,
+            step,
+            integer,
+        } => {
+            let st = step.max(0.01);
+            let clamp = |v: f64| -> serde_json::Value {
+                let mut x = v;
+                if let Some(lo) = *min {
+                    x = x.max(lo);
+                }
+                if let Some(hi) = *max {
+                    x = x.min(hi);
+                }
+                if *integer {
+                    serde_json::Value::from(x.round() as i64)
+                } else {
+                    serde_json::Value::from((x * 1000.0).round() / 1000.0)
+                }
+            };
+            let dec_val = clamp(*value - st);
+            let inc_val = clamp(*value + st);
+            let val_str = if *integer {
+                format!("{}", value.round() as i64)
+            } else {
+                format!("{:.2}", value)
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .to_owned()
+            };
+            let n_dec = name.to_owned();
+            let n_inc = name.to_owned();
+            let cb_dec = on_input_action.clone();
+            let cb_inc = on_input_action;
+            base_pill
+                .px(px(2.0))
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("inl-inp-dec-{line}-{idx}")))
+                        .w(px(15.0))
+                        .h(px(14.0))
+                        .rounded(px(3.0))
+                        .hover(|s| s.bg(rgba(bg_panel())))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.0))
+                        .font_family(FONT_MONO)
+                        .text_color(rgba(text_secondary()))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            cb_dec(
+                                InlineInputAction::SetValue {
+                                    name: n_dec.clone(),
+                                    value: dec_val.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        })
+                        .child("−"),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("inl-inp-val-{line}-{idx}")))
+                        .px(px(3.0))
+                        .text_size(px(10.0))
+                        .font_family(FONT_MONO)
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgba(text_primary()))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_click(occ_click.clone(), chip_anchor, window, cx);
+                        })
+                        .child(format!("= {val_str}")),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("inl-inp-inc-{line}-{idx}")))
+                        .w(px(15.0))
+                        .h(px(14.0))
+                        .rounded(px(3.0))
+                        .hover(|s| s.bg(rgba(bg_panel())))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.0))
+                        .font_family(FONT_MONO)
+                        .text_color(rgba(text_secondary()))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            cb_inc(
+                                InlineInputAction::SetValue {
+                                    name: n_inc.clone(),
+                                    value: inc_val.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        })
+                        .child("+"),
+                )
+        }
+        InlineInputWidget::Block { value } => {
+            let short = catalog()
+                .get(value)
+                .map(|e| e.display_name.clone())
+                .unwrap_or_else(|| value.strip_prefix("minecraft:").unwrap_or(value).to_owned());
+            let short = if short.len() > 18 {
+                format!("{}…", &short[..17])
+            } else {
+                short
+            };
+            base_pill
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_click(occ_click.clone(), chip_anchor, window, cx);
+                })
+                .child(render_block_thumbnail(value, 13.0))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_family(FONT_SANS)
+                        .text_color(rgba(text_primary()))
+                        .child(short),
+                )
+        }
+        InlineInputWidget::Choice { value, .. } => base_pill
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                on_click(occ_click.clone(), chip_anchor, window, cx);
+            })
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .font_family(FONT_MONO)
+                    .text_color(rgba(text_primary()))
+                    .child(format!("= {value} ▾")),
+            ),
+        InlineInputWidget::Text { value } => {
+            let shown = if value.len() > 16 {
+                format!("\"{}…\"", &value[..15])
+            } else {
+                format!("\"{value}\"")
+            };
+            base_pill
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_click(occ_click.clone(), chip_anchor, window, cx);
+                })
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_family(FONT_MONO)
+                        .text_color(rgba(text_primary()))
+                        .child(format!("= {shown}")),
+                )
+        }
+        InlineInputWidget::Vec3 { value } => base_pill
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                on_click(occ_click.clone(), chip_anchor, window, cx);
+            })
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .font_family(FONT_MONO)
+                    .text_color(rgba(text_primary()))
+                    .child(format!("[{:.0}, {:.0}, {:.0}]", value[0], value[1], value[2])),
+            ),
+        InlineInputWidget::Palette { preset } => base_pill
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                on_click(occ_click.clone(), chip_anchor, window, cx);
+            })
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .font_family(FONT_MONO)
+                    .text_color(rgba(accent_ink()))
+                    .child(format!("palette: {preset} ▾")),
+            ),
+        InlineInputWidget::File { filename } => {
+            let n = name.to_owned();
+            base_pill
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_input_action(InlineInputAction::PickFile { name: n.clone() }, window, cx);
+                })
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_family(FONT_SANS)
+                        .text_color(rgba(text_primary()))
+                        .child(
+                            filename
+                                .clone()
+                                .unwrap_or_else(|| "Choose file…".to_owned()),
+                        ),
+                )
+        }
+    }
 }
 
 /// Crisp colour swatch box with a subtle checkerboard base when translucent (`a < 255`).
@@ -1361,14 +2192,18 @@ pub fn render_inline_value_picker(
     picker: &InlineValuePickerState,
     search_input: &Entity<InputState>,
     script_blocks: &[String],
+    live_inputs: &HashMap<String, InlineInputControlInfo>,
     on_pick_block: OnPickBlock,
     on_pick_color: OnPickColor,
+    on_input_action: OnInlineInputAction,
     on_dismiss: OnDismissPicker,
 ) -> AnyElement {
-    let popup_w = 304.0f32;
+    let popup_w = 308.0f32;
     let popup_h = match &picker.occurrence.kind {
         InlineValueKind::Block { .. } => 318.0f32,
         InlineValueKind::Color { .. } => 272.0f32,
+        InlineValueKind::BlockArray { .. } => 272.0f32,
+        InlineValueKind::InputBinding { .. } => 318.0f32,
     };
 
     let body = match &picker.occurrence.kind {
@@ -1503,6 +2338,8 @@ pub fn render_inline_value_picker(
 
             let dismiss_x = on_dismiss.clone();
             div()
+                .id("inl-pk-blk-card")
+                .occlude()
                 .w(px(popup_w))
                 .max_h(px(popup_h))
                 .rounded(px(8.0))
@@ -1515,6 +2352,9 @@ pub fn render_inline_value_picker(
                 .flex_col()
                 .gap(px(7.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_scroll(|_, _, cx| {
                     cx.stop_propagation();
                 })
                 .child(
@@ -1601,6 +2441,17 @@ pub fn render_inline_value_picker(
                 )
                 .into_any_element()
         }
+        InlineValueKind::BlockArray { .. } => div().into_any_element(),
+        InlineValueKind::InputBinding { name, .. } => render_inline_input_editor_card(
+            popup_w,
+            popup_h,
+            name,
+            live_inputs.get(name),
+            picker,
+            search_input,
+            on_input_action,
+            on_dismiss.clone(),
+        ),
         InlineValueKind::Color { rgba: cur_col, format, .. } => {
             let cur_col = *cur_col;
             let fmt = *format;
@@ -1646,6 +2497,8 @@ pub fn render_inline_value_picker(
             let apply_custom_cb = on_pick_color.clone();
 
             div()
+                .id("inl-pk-col-card")
+                .occlude()
                 .w(px(popup_w))
                 .rounded(px(8.0))
                 .bg(rgba(bg_overlay()))
@@ -1657,6 +2510,9 @@ pub fn render_inline_value_picker(
                 .flex_col()
                 .gap(px(8.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_scroll(|_, _, cx| {
                     cx.stop_propagation();
                 })
                 .child(
@@ -1783,6 +2639,566 @@ pub fn render_inline_value_picker(
     })
     .with_priority(3)
     .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_inline_input_editor_card(
+    popup_w: f32,
+    popup_h: f32,
+    name: &str,
+    info: Option<&InlineInputControlInfo>,
+    picker: &InlineValuePickerState,
+    search_input: &Entity<InputState>,
+    on_input_action: OnInlineInputAction,
+    on_dismiss: OnDismissPicker,
+) -> AnyElement {
+    let title = info
+        .map(|i| i.label.clone())
+        .unwrap_or_else(|| name.to_owned());
+    let upstream_badge = info.and_then(|i| i.upstream_label.clone());
+    let is_overridden = info.is_some_and(|i| i.is_overridden);
+    let dismiss_x = on_dismiss.clone();
+    let reset_name = name.to_owned();
+    let reset_cb = on_input_action.clone();
+
+    let mut card = div()
+        .id("inl-pk-input-card")
+        .occlude()
+        .w(px(popup_w))
+        .max_h(px(popup_h))
+        .rounded(px(8.0))
+        .bg(rgba(bg_overlay()))
+        .border_1()
+        .border_color(rgba(border_strong()))
+        .shadow_lg()
+        .p(px(9.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_scroll(|_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_family(FONT_SANS)
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgba(text_primary()))
+                                .truncate()
+                                .child(title),
+                        )
+                        .when_some(upstream_badge, |el, up| {
+                            el.child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(3.0))
+                                    .bg(rgba(bg_inset()))
+                                    .text_size(px(9.5))
+                                    .font_family(FONT_MONO)
+                                    .text_color(rgba(text_muted()))
+                                    .child(up),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(is_overridden, |el| {
+                            el.child(
+                                div()
+                                    .id("inl-inp-reset")
+                                    .px(px(5.0))
+                                    .py(px(1.5))
+                                    .rounded(px(3.0))
+                                    .cursor_pointer()
+                                    .bg(rgba(bg_inset()))
+                                    .hover(|s| s.bg(rgba(bg_surface_hover())))
+                                    .text_size(px(10.0))
+                                    .text_color(rgba(text_secondary()))
+                                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        reset_cb(
+                                            InlineInputAction::Reset {
+                                                name: reset_name.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                    .child("Reset"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("inl-inp-close")
+                                .px(px(4.0))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgba(text_muted()))
+                                .hover(|s| s.text_color(rgba(text_primary())))
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    dismiss_x(window, cx);
+                                })
+                                .child("×"),
+                        ),
+                ),
+        );
+
+    let Some(info) = info else {
+        return card
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgba(text_muted()))
+                    .child("Run once to sync this input control."),
+            )
+            .into_any_element();
+    };
+
+    match &info.widget {
+        InlineInputWidget::Number {
+            value,
+            min,
+            max,
+            step,
+            integer,
+        } => {
+            let lo = min.unwrap_or(0.0);
+            let hi = max.unwrap_or((lo + 20.0).max(*value + 10.0));
+            let span = (hi - lo).max(0.0001);
+            let frac = ((*value - lo) / span).clamp(0.0, 1.0);
+            let st = step.max(0.01);
+            let snap = |v: f64| -> serde_json::Value {
+                let mut x = v.clamp(lo, hi);
+                if min.is_none() && max.is_none() {
+                    x = v;
+                }
+                if *integer {
+                    serde_json::Value::from(x.round() as i64)
+                } else {
+                    serde_json::Value::from((x * 1000.0).round() / 1000.0)
+                }
+            };
+
+            // Quick visual stop marks along [min..max] so clicking anywhere sets the value smoothly
+            let mut ticks = div().flex().items_center().gap(px(3.0)).w_full();
+            let stop_count = 9usize;
+            for s_idx in 0..stop_count {
+                let t = s_idx as f64 / (stop_count - 1) as f64;
+                let raw = lo + t * span;
+                let snapped = (raw / st).round() * st;
+                let v = snap(snapped);
+                let active = (t - frac).abs() < 0.08;
+                let n_c = name.to_owned();
+                let cb = on_input_action.clone();
+                ticks = ticks.child(
+                    div()
+                        .id(SharedString::from(format!("inl-num-tick-{s_idx}")))
+                        .flex_1()
+                        .h(px(20.0))
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .bg(rgba(if active {
+                            accent_invert_bg()
+                        } else {
+                            bg_inset()
+                        }))
+                        .hover(|s| s.bg(rgba(bg_surface_hover())))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(9.5))
+                        .font_family(FONT_MONO)
+                        .text_color(rgba(if active {
+                            accent_invert_text()
+                        } else {
+                            text_muted()
+                        }))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            cb(
+                                InlineInputAction::SetValue {
+                                    name: n_c.clone(),
+                                    value: v.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        })
+                        .child(if *integer {
+                            format!("{}", snapped.round() as i64)
+                        } else {
+                            format!("{snapped:.1}")
+                        }),
+                );
+            }
+
+            let parsed_num = picker.search_query.trim().parse::<f64>().ok();
+            let is_integer = *integer;
+            let n_apply = name.to_owned();
+            let cb_apply = on_input_action;
+            card = card
+                .when(min.is_some() && max.is_some(), |el| el.child(ticks))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().flex_1().child(Input::new(search_input)))
+                        .child(
+                            div()
+                                .id("inl-inp-num-apply")
+                                .h(px(26.0))
+                                .px(px(9.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .bg(rgba(semantic_run_bg()))
+                                .hover(|s| s.bg(rgba(semantic_run_hover())))
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgba(semantic_run_text()))
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(num) = parsed_num {
+                                        let v = if is_integer {
+                                            serde_json::Value::from(num.round() as i64)
+                                        } else {
+                                            serde_json::Value::from(num)
+                                        };
+                                        cb_apply(
+                                            InlineInputAction::SetValue {
+                                                name: n_apply.clone(),
+                                                value: v,
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })
+                                .child("Set"),
+                        ),
+                );
+        }
+        InlineInputWidget::Choice { value, options } => {
+            let mut list = div()
+                .id("inl-inp-choice-list")
+                .max_h(px(210.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(3.0));
+            for (ix, opt) in options.iter().enumerate() {
+                let is_cur = opt == value;
+                let n_c = name.to_owned();
+                let opt_c = opt.clone();
+                let cb = on_input_action.clone();
+                let dismiss_c = on_dismiss.clone();
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("inl-inp-opt-{ix}")))
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .bg(rgba(if is_cur {
+                            accent_soft()
+                        } else {
+                            bg_panel()
+                        }))
+                        .border_1()
+                        .border_color(rgba(if is_cur {
+                            border_active()
+                        } else {
+                            border_subtle()
+                        }))
+                        .hover(|s| s.bg(rgba(bg_surface_hover())))
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.5))
+                        .font_family(FONT_MONO)
+                        .text_color(rgba(if is_cur {
+                            accent_ink()
+                        } else {
+                            text_primary()
+                        }))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            cb(
+                                InlineInputAction::SetValue {
+                                    name: n_c.clone(),
+                                    value: serde_json::Value::String(opt_c.clone()),
+                                },
+                                window,
+                                cx,
+                            );
+                            dismiss_c(window, cx);
+                        })
+                        .child(opt.clone()),
+                );
+            }
+            card = card.child(list);
+        }
+        InlineInputWidget::Block { value } => {
+            let query = picker.search_query.trim();
+            let results: Vec<&BlockEntry> = if query.is_empty() {
+                catalog().all().iter().take(48).collect()
+            } else {
+                catalog().search(query, None, None, 48)
+            };
+            let mut list = div()
+                .id("inl-inp-blk-list")
+                .max_h(px(200.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+            for (ix, blk) in results.into_iter().enumerate() {
+                let is_cur = blk.id == value.as_str();
+                let n_c = name.to_owned();
+                let bid = blk.id.to_owned();
+                let cb = on_input_action.clone();
+                let dismiss_c = on_dismiss.clone();
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("inl-inp-blk-{ix}")))
+                        .h(px(26.0))
+                        .px(px(6.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .bg(rgba(if is_cur {
+                            accent_soft()
+                        } else {
+                            0x000000_00
+                        }))
+                        .hover(|s| s.bg(rgba(bg_surface_hover())))
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            cb(
+                                InlineInputAction::SetValue {
+                                    name: n_c.clone(),
+                                    value: serde_json::Value::String(bid.clone()),
+                                },
+                                window,
+                                cx,
+                            );
+                            dismiss_c(window, cx);
+                        })
+                        .child(render_block_thumbnail(blk.id, 17.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgba(text_primary()))
+                                .truncate()
+                                .child(blk.display_name.clone()),
+                        ),
+                );
+            }
+            card = card
+                .child(div().w_full().child(Input::new(search_input)))
+                .child(list);
+        }
+        InlineInputWidget::Palette { preset } => {
+            let mut list = div()
+                .id("inl-inp-pal-list")
+                .max_h(px(210.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.0));
+            for p in PALETTE_PRESETS {
+                let is_cur = p.id == preset.as_str();
+                let n_c = name.to_owned();
+                let pid = p.id.to_owned();
+                let cb = on_input_action.clone();
+                let dismiss_c = on_dismiss.clone();
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("inl-inp-pal-{}", p.id)))
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .bg(rgba(if is_cur {
+                            accent_soft()
+                        } else {
+                            bg_panel()
+                        }))
+                        .border_1()
+                        .border_color(rgba(if is_cur {
+                            border_active()
+                        } else {
+                            border_subtle()
+                        }))
+                        .hover(|s| s.bg(rgba(bg_surface_hover())))
+                        .text_size(px(11.0))
+                        .text_color(rgba(if is_cur {
+                            accent_ink()
+                        } else {
+                            text_primary()
+                        }))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            cb(
+                                InlineInputAction::SetValue {
+                                    name: n_c.clone(),
+                                    value: serde_json::json!({ "preset": pid }),
+                                },
+                                window,
+                                cx,
+                            );
+                            dismiss_c(window, cx);
+                        })
+                        .child(p.label),
+                );
+            }
+            card = card.child(list);
+        }
+        InlineInputWidget::Text { .. } | InlineInputWidget::Vec3 { .. } => {
+            let is_vec3 = matches!(info.widget, InlineInputWidget::Vec3 { .. });
+            let n_apply = name.to_owned();
+            let raw = picker.search_query.clone();
+            let cb_apply = on_input_action;
+            let dismiss_c = on_dismiss;
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().flex_1().child(Input::new(search_input)))
+                    .child(
+                        div()
+                            .id("inl-inp-txt-apply")
+                            .h(px(26.0))
+                            .px(px(9.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .bg(rgba(semantic_run_bg()))
+                            .hover(|s| s.bg(rgba(semantic_run_hover())))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgba(semantic_run_text()))
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
+                                let val = if is_vec3 {
+                                    let nums: Vec<f64> = raw
+                                        .trim_matches(|c| c == '[' || c == ']' || c == ' ')
+                                        .split(',')
+                                        .filter_map(|s| s.trim().parse::<f64>().ok())
+                                        .collect();
+                                    if nums.len() == 3 {
+                                        serde_json::json!(nums)
+                                    } else {
+                                        return;
+                                    }
+                                } else {
+                                    serde_json::Value::String(raw.clone())
+                                };
+                                cb_apply(
+                                    InlineInputAction::SetValue {
+                                        name: n_apply.clone(),
+                                        value: val,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                                dismiss_c(window, cx);
+                            })
+                            .child("Set"),
+                    ),
+            );
+        }
+        InlineInputWidget::Boolean { value } => {
+            let next_val = !*value;
+            let n = name.to_owned();
+            card = card.child(
+                div()
+                    .id("inl-inp-bool-btn")
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .bg(rgba(bg_panel()))
+                    .border_1()
+                    .border_color(rgba(border_control()))
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.5))
+                    .text_color(rgba(text_primary()))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_input_action(
+                            InlineInputAction::SetValue {
+                                name: n.clone(),
+                                value: serde_json::Value::Bool(next_val),
+                            },
+                            window,
+                            cx,
+                        );
+                    })
+                    .child(if *value {
+                        "Currently: true (click to set false)"
+                    } else {
+                        "Currently: false (click to set true)"
+                    }),
+            );
+        }
+        InlineInputWidget::File { filename } => {
+            let n = name.to_owned();
+            card = card.child(
+                div()
+                    .id("inl-inp-file-btn")
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .bg(rgba(bg_panel()))
+                    .border_1()
+                    .border_color(rgba(border_control()))
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.5))
+                    .text_color(rgba(text_primary()))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_input_action(InlineInputAction::PickFile { name: n.clone() }, window, cx);
+                    })
+                    .child(
+                        filename
+                            .clone()
+                            .map(|f| format!("Replace {f}…"))
+                            .unwrap_or_else(|| "Choose file…".to_owned()),
+                    ),
+            );
+        }
+    }
+
+    card.into_any_element()
 }
 
 struct AnchoredValuePickerElement {
@@ -1973,5 +3389,105 @@ const near = Palette.concrete().closest(16, 185, 129);
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(found.len(), 1000);
         assert!(ms < 25.0, "500-line scan took {ms:.2}ms");
+    }
+
+    #[test]
+    fn detects_single_and_multiline_block_arrays() {
+        let src = r#"
+const wool = ['minecraft:white_wool', 'minecraft:light_gray_wool', 'minecraft:gray_wool'];
+const blocks_to_use = [
+  'minecraft:deepslate',
+  'minecraft:stone_bricks',
+  'minecraft:polished_diorite',
+];
+const emptyPalette = [];
+const labels = ['oak', 'spruce', 'birch'];
+"#;
+        let found = scan_inline_values(src);
+        let arrays: Vec<&Vec<String>> = found
+            .iter()
+            .filter_map(|o| match &o.kind {
+                InlineValueKind::BlockArray { blocks, .. } => Some(blocks),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            arrays.len(),
+            3,
+            "should detect single-line, multi-line, and empty palette arrays, ignoring non-block choice lists"
+        );
+        assert_eq!(arrays[0].len(), 3);
+        assert_eq!(arrays[0][0], "minecraft:white_wool");
+        assert_eq!(arrays[1].len(), 3);
+        assert_eq!(arrays[1][1], "minecraft:stone_bricks");
+        assert!(arrays[2].is_empty());
+
+        // Multi-line array keeps individual block occurrences for inner lines too
+        let inner_blocks: Vec<&str> = found
+            .iter()
+            .filter_map(|o| match &o.kind {
+                InlineValueKind::Block { canonical_id, .. } => Some(canonical_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            inner_blocks,
+            vec![
+                "minecraft:deepslate",
+                "minecraft:stone_bricks",
+                "minecraft:polished_diorite"
+            ]
+        );
+    }
+
+    #[test]
+    fn detects_inline_input_calls_and_multinode_inputs_ports() {
+        let single_script = r#"
+const h = input.slider('height', { min: 2, max: 20, step: 1, default: 6 });
+const mat = input.block('wall', 'minecraft:stone_bricks');
+const hollow = input.toggle('hollow', true);
+b.box(0, 0, 0, 2, h, 2, mat);
+"#;
+        let found = scan_inline_values(single_script);
+        let inputs: Vec<(&str, &str)> = found
+            .iter()
+            .filter_map(|o| match &o.kind {
+                InlineValueKind::InputBinding { name, method } => {
+                    Some((name.as_str(), method.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            inputs,
+            vec![("height", "slider"), ("wall", "block"), ("hollow", "toggle")]
+        );
+        // `input.block('wall', 'minecraft:stone_bricks')` should NOT emit a duplicate plain Block pill
+        assert!(
+            !found
+                .iter()
+                .any(|o| matches!(o.kind, InlineValueKind::Block { .. })),
+            "input.block default should be unified into its InputBinding pill"
+        );
+
+        let multi_node = r#"
+function generate(inputs) {
+  const r = inputs.radius + inputs.radius;
+  const blk = inputs.material;
+  return { schematic: Field.sphere(r).voxelize(blk) };
+}
+"#;
+        let found_multi = scan_inline_values(multi_node);
+        let multi_inputs: Vec<&str> = found_multi
+            .iter()
+            .filter_map(|o| match &o.kind {
+                InlineValueKind::InputBinding { name, method } if method == "port" => {
+                    Some(name.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        // Deduplicated: `inputs.radius` appears twice in code -> emitted once!
+        assert_eq!(multi_inputs, vec!["radius", "material"]);
     }
 }
