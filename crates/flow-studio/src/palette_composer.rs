@@ -387,6 +387,8 @@ pub struct PaletteComposerState {
     /// Byte range in `code_input` to replace (`[...]` for an existing array, or `cur..cur` for new).
     pub target_range: Range<usize>,
     pub anchor: Point<Pixels>,
+    /// Right boundary of the code editor panel so the composer never extends over the 3D WebGL overlay.
+    pub container_right: Option<Pixels>,
     pub blocks: Vec<String>,
     pub selected_idx: Option<usize>,
     pub hovered_block: Option<String>,
@@ -436,6 +438,7 @@ pub type OnPaletteComposerAction = Rc<dyn Fn(PaletteComposerAction, &mut Window,
 
 struct AnchoredComposerElement {
     anchor: Point<Pixels>,
+    container_right: Option<Pixels>,
     max_width: f32,
     max_height: f32,
     content: AnyElement,
@@ -477,7 +480,11 @@ impl Element for AnchoredComposerElement {
     ) -> Self::PrepaintState {
         let vp = window.viewport_size();
         let pad = px(12.0);
-        let w = px(self.max_width).min((vp.width - pad * 2.0).max(px(280.0)));
+        let right_edge = self
+            .container_right
+            .map(|r| r.min(vp.width))
+            .unwrap_or(vp.width);
+        let w = px(self.max_width).min((right_edge - pad * 2.0).max(px(280.0)));
         let h_est = px(self.max_height).min((vp.height - pad * 2.0).max(px(260.0)));
 
         let avail = Size {
@@ -490,7 +497,7 @@ impl Element for AnchoredComposerElement {
         let x = self
             .anchor
             .x
-            .min((vp.width - w - pad).max(pad))
+            .min((right_edge - w - pad).max(pad))
             .max(pad);
         let below_y = self.anchor.y + px(4.0);
         let y = if below_y + real_h + pad <= vp.height {
@@ -1083,6 +1090,7 @@ pub fn render_palette_composer(
 
     deferred(AnchoredComposerElement {
         anchor: state.anchor,
+        container_right: state.container_right,
         max_width: 448.0,
         max_height: 540.0,
         content: card,

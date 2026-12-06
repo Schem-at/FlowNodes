@@ -2177,10 +2177,12 @@ impl FlowStudioView {
             line_indent,
         } = occ.kind
         {
+            let container_right = Some(self.code_input.read(cx).input_bounds().right());
             self.inline_picker = None;
             self.palette_composer = Some(PaletteComposerState {
                 target_range: occ.range,
                 anchor,
+                container_right,
                 blocks,
                 selected_idx: None,
                 hovered_block: None,
@@ -2280,9 +2282,11 @@ impl FlowStudioView {
             .chars()
             .take_while(|&c| c == ' ' || c == '\t')
             .collect();
+        let container_right = Some(self.code_input.read(cx).input_bounds().right());
         self.palette_composer = Some(PaletteComposerState {
             target_range: cursor..cursor,
             anchor,
+            container_right,
             blocks: Vec::new(),
             selected_idx: None,
             hovered_block: None,
