@@ -3499,6 +3499,134 @@ pub fn toggle_line_comments(src: &str, selection: Range<usize>) -> (String, usiz
     (out, new_cursor)
 }
 
+/// Compute the `[start_line, end_line]` inclusive 0-based line indices spanned by `selection`.
+fn selected_line_span(src: &str, selection: &Range<usize>) -> (Vec<usize>, usize, usize) {
+    let mut line_starts = vec![0usize];
+    for (idx, b) in src.bytes().enumerate() {
+        if b == b'\n' {
+            line_starts.push(idx + 1);
+        }
+    }
+    let len = src.len();
+    let sel_start = selection.start.min(len);
+    let sel_end = selection.end.min(len);
+    let start_line = line_starts
+        .partition_point(|&s| s <= sel_start)
+        .saturating_sub(1);
+    let end_anchor = if sel_end > sel_start
+        && src.as_bytes().get(sel_end.saturating_sub(1)) == Some(&b'\n')
+    {
+        sel_end.saturating_sub(1)
+    } else {
+        sel_end
+    };
+    let end_line = line_starts
+        .partition_point(|&s| s <= end_anchor)
+        .saturating_sub(1)
+        .max(start_line);
+    (line_starts, start_line, end_line)
+}
+
+/// Move the line(s) touched by `selection` up (`delta = -1`) or down (`delta = 1`),
+/// returning the updated text and updated cursor byte offset.
+pub fn move_lines(src: &str, selection: Range<usize>, delta: isize) -> (String, usize) {
+    let mut lines: Vec<&str> = src.split('\n').collect();
+    if lines.len() <= 1 || delta == 0 {
+        return (src.to_owned(), selection.start.min(src.len()));
+    }
+    let (line_starts, start_line, end_line) = selected_line_span(src, &selection);
+    let col_in_start = selection
+        .start
+        .min(src.len())
+        .saturating_sub(line_starts[start_line]);
+
+    if delta < 0 {
+        if start_line == 0 {
+            return (src.to_owned(), selection.start.min(src.len()));
+        }
+        let above = lines.remove(start_line - 1);
+        lines.insert(end_line, above);
+        let new_start_line = start_line - 1;
+        let out = lines.join("\n");
+        let new_line_start: usize = lines[..new_start_line].iter().map(|l| l.len() + 1).sum();
+        let new_cursor =
+            (new_line_start + col_in_start.min(lines[new_start_line].len())).min(out.len());
+        (out, new_cursor)
+    } else {
+        if end_line + 1 >= lines.len() {
+            return (src.to_owned(), selection.start.min(src.len()));
+        }
+        let below = lines.remove(end_line + 1);
+        lines.insert(start_line, below);
+        let new_start_line = start_line + 1;
+        let out = lines.join("\n");
+        let new_line_start: usize = lines[..new_start_line].iter().map(|l| l.len() + 1).sum();
+        let new_cursor =
+            (new_line_start + col_in_start.min(lines[new_start_line].len())).min(out.len());
+        (out, new_cursor)
+    }
+}
+
+/// Duplicate the line(s) touched by `selection` directly below, returning the updated
+/// text and the cursor byte offset placed on the duplicated copy.
+pub fn duplicate_lines(src: &str, selection: Range<usize>) -> (String, usize) {
+    let mut lines: Vec<&str> = src.split('\n').collect();
+    let (line_starts, start_line, end_line) = selected_line_span(src, &selection);
+    let col_in_start = selection
+        .start
+        .min(src.len())
+        .saturating_sub(line_starts[start_line]);
+    let block: Vec<&str> = lines[start_line..=end_line].to_vec();
+    let block_len = block.len();
+    for (i, line) in block.into_iter().enumerate() {
+        lines.insert(end_line + 1 + i, line);
+    }
+    let out = lines.join("\n");
+    let new_start_line = start_line + block_len;
+    let new_line_start: usize = lines[..new_start_line].iter().map(|l| l.len() + 1).sum();
+    let new_cursor =
+        (new_line_start + col_in_start.min(lines[new_start_line].len())).min(out.len());
+    (out, new_cursor)
+}
+
+/// Extract a 1-based line number from a QuickJS / TypeScript runtime error string
+/// (e.g., `at <eval>:42:7`, `line 18`, `node.ts:9:3`), if present.
+pub fn extract_error_line(error_msg: &str) -> Option<usize> {
+    let bytes = error_msg.as_bytes();
+    let lower = error_msg.to_ascii_lowercase();
+    if let Some(pos) = lower.find("line ") {
+        let rest = &lower[pos + 5..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse::<usize>()
+            && n > 0
+        {
+            return Some(n);
+        }
+    }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start {
+                let next_ok = end == bytes.len()
+                    || matches!(bytes[end], b':' | b')' | b' ' | b'\n' | b'\r' | b',');
+                if next_ok
+                    && let Ok(n) = error_msg[start..end].parse::<usize>()
+                    && n > 0
+                {
+                    return Some(n);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 #[derive(Clone, Debug)]
 struct InputPortCall {
     port_name: String,
@@ -4018,5 +4146,23 @@ return { schematic: field!.voxelize(mat) };"#;
         let good_rope = Rope::from(good_ts);
         let (_, good_summary) = analyze_flow_script(&good_rope, &EditorNodeContext::default());
         assert_eq!(good_summary.errors, 0);
+
+        // Move lines up/down and duplicate lines
+        let lines_src = "const a = 1;\nconst b = 2;\nconst c = 3;";
+        let (moved_down, cur_down) = move_lines(lines_src, 2..2, 1);
+        assert_eq!(moved_down, "const b = 2;\nconst a = 1;\nconst c = 3;");
+        assert_eq!(cur_down, "const b = 2;\n".len() + 2);
+        let (moved_up, cur_up) = move_lines(&moved_down, cur_down..cur_down, -1);
+        assert_eq!(moved_up, lines_src);
+        assert_eq!(cur_up, 2);
+
+        let (dup, dup_cur) = duplicate_lines(lines_src, 15..15);
+        assert_eq!(dup, "const a = 1;\nconst b = 2;\nconst b = 2;\nconst c = 3;");
+        assert_eq!(dup_cur, "const a = 1;\nconst b = 2;\n".len() + 2);
+
+        // Runtime error line extraction
+        assert_eq!(extract_error_line("ReferenceError: x is not defined at <eval>:17:5"), Some(17));
+        assert_eq!(extract_error_line("SyntaxError on line 42: unexpected token"), Some(42));
+        assert_eq!(extract_error_line("Script cancelled"), None);
     }
 }

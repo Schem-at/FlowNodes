@@ -47,11 +47,16 @@ fn configure_studio_theme(cx: &mut gpui::App) {
     gpui_component::init(cx);
     register_cross_platform_editor_keybindings(cx);
     gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
+    let pal = crate::theme::current_palette();
+    let hl = crate::theme::build_highlight_theme(&pal);
     gpui_component::Theme::update(cx, |theme| {
         theme.font_family = crate::theme::FONT_SANS.into();
         theme.mono_font_family = crate::theme::FONT_MONO.into();
-        theme.colors.border = gpui::rgba(crate::theme::border_subtle()).into();
-        theme.colors.drag_border = gpui::rgba(crate::theme::tab_active_indicator()).into();
+        theme.colors.background = gpui::rgba(pal.bg_panel).into();
+        theme.colors.foreground = gpui::rgba(pal.text_primary).into();
+        theme.colors.border = gpui::rgba(pal.border_subtle).into();
+        theme.colors.drag_border = gpui::rgba(pal.tab_active_indicator).into();
+        theme.highlight_theme = hl;
     });
 }
 
@@ -66,7 +71,8 @@ fn register_cross_platform_editor_keybindings(cx: &mut gpui::App) {
         Copy, Cut, DeleteToBeginningOfLine, DeleteToNextWordEnd, DeleteToPreviousWordStart,
         MoveEnd, MoveHome, MoveToEnd, MoveToNextWord, MoveToPreviousWord, MoveToStart, Paste, Redo,
         Replace, Search, SelectAll, SelectToEnd, SelectToEndOfLine, SelectToNextWordEnd,
-        SelectToPreviousWordStart, SelectToStart, SelectToStartOfLine, ToggleCodeActions, Undo,
+        SelectToPreviousWordStart, SelectToStart, SelectToStartOfLine, ShowCompletions,
+        ToggleCodeActions, Undo,
     };
 
     const CTX: &str = "Input";
@@ -83,9 +89,12 @@ fn register_cross_platform_editor_keybindings(cx: &mut gpui::App) {
         KeyBinding::new("cmd-c", Copy, Some(CTX)),
         KeyBinding::new("cmd-x", Cut, Some(CTX)),
         KeyBinding::new("cmd-v", Paste, Some(CTX)),
-        // Search, Replace & Quick Fixes
+        // Search, Replace, Completions & Quick Fixes
         KeyBinding::new("cmd-f", Search, Some(CTX)),
+        KeyBinding::new("ctrl-f", Search, Some(CTX)),
         KeyBinding::new("cmd-alt-f", Replace, Some(CTX)),
+        KeyBinding::new("ctrl-h", Replace, Some(CTX)),
+        KeyBinding::new("ctrl-space", ShowCompletions, Some(CTX)),
         KeyBinding::new("cmd-.", ToggleCodeActions, Some(CTX)),
         KeyBinding::new("ctrl-.", ToggleCodeActions, Some(CTX)),
         // macOS line / document / word navigation & deletion on Web

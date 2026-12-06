@@ -6,7 +6,7 @@ use gpui::{
 };
 use gpui_component::dock::{DockArea, DockEvent, DockLayout, DockPlacement, InsertTarget, PanelId};
 use gpui_component::input::{
-    Editor, EditorState, Input, InputEvent, InputState, ToggleCodeActions,
+    Editor, EditorState, Input, InputEvent, InputState, Search, ToggleCodeActions,
 };
 use gpui_graph::{GraphCanvasEvent, GraphCanvasView, GraphHooks, NodeId, Vec2};
 use serde_json::Value;
@@ -24,8 +24,8 @@ use crate::bundle::pack_flow_bundle;
 use crate::catalog::{PALETTE_PRESETS, PaletteChoice, canonical_block_id, catalog};
 use crate::code_editor::{
     EditorNodeContext, PortHint, ScriptDiagnosticsSummary, active_signature_hint,
-    analyze_flow_script, configure_flow_editor, format_flow_script, input_snippet_for_port,
-    toggle_line_comments,
+    analyze_flow_script, configure_flow_editor, duplicate_lines, extract_error_line,
+    format_flow_script, input_snippet_for_port, move_lines, toggle_line_comments,
 };
 use crate::dock::{
     GraphDockPanel, PanelVisibility, StudioContentPanel, StudioPanelKind, WorkspacePreset,
@@ -81,16 +81,24 @@ pub struct FlowStudioView {
     // Dockable workspace layout
     dock_area: Entity<DockArea>,
     graph_panel: Entity<GraphDockPanel>,
+    code_panel: Entity<StudioContentPanel>,
     inspect_panel: Entity<StudioContentPanel>,
     run_panel: Entity<StudioContentPanel>,
     panel_visibility: PanelVisibility,
     active_preset: Option<WorkspacePreset>,
+    /// Preset to return to when exiting Code focus mode via `← Graph` or `Cmd+Shift+G`.
+    return_from_code_preset: Option<WorkspacePreset>,
     // Editor & Inspector inputs
     code_input: Entity<EditorState>,
     editor_node_ctx: Arc<RwLock<EditorNodeContext>>,
     editor_diag_summary: ScriptDiagnosticsSummary,
     editor_diag_jump_ix: usize,
     editor_soft_wrap: bool,
+    editor_font_size: f32,
+    goto_line_open: bool,
+    goto_line_input: Entity<InputState>,
+    code_ports_drawer_open: bool,
+    dismissed_runtime_error_gen: Option<u64>,
     value_input: Entity<InputState>,
     block_search_input: Entity<InputState>,
     field_name_input: Entity<InputState>,
@@ -286,6 +294,25 @@ impl FlowStudioView {
             cx.new(|cx| InputState::new(window, cx).placeholder("Section title"));
         let add_node_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search nodes..."));
+        let goto_line_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Line number (e.g. 42)"));
+
+        cx.subscribe_in(
+            &goto_line_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let raw = input.read(cx).value().trim().to_owned();
+                    if let Ok(line_num) = raw.parse::<usize>()
+                        && line_num > 0
+                    {
+                        this.goto_line_open = false;
+                        this.jump_to_code_line(line_num, window, cx);
+                    }
+                }
+            },
+        )
+        .detach();
 
         cx.subscribe_in(
             &canvas,
@@ -302,14 +329,44 @@ impl FlowStudioView {
                     this.add_menu = None;
                     this.examples_menu_open = false;
                     this.sync_inspector_from_selection(window, cx);
+                    // When a custom code node is clicked while the Code panel is docked in a
+                    // tabbed pane (e.g. Studio/Split), bring the Code tab forward seamlessly.
+                    let selected_code_id = {
+                        let sel = &canvas.read(cx).graph.selection.nodes;
+                        if sel.len() == 1 {
+                            sel.iter().next().and_then(|nid| {
+                                let sid = nid.as_str();
+                                this.flow
+                                    .find_node(sid)
+                                    .filter(|n| n.node_type == "code" && !n.is_preset_node())
+                                    .map(|_| sid.to_owned())
+                            })
+                        } else {
+                            None
+                        }
+                    };
+                    if selected_code_id.is_some()
+                        && is_panel_in_dock(this.dock_area.read(cx), &this.code_panel)
+                    {
+                        this.focus_panel(StudioPanelKind::Code, window, cx);
+                    }
                     cx.notify();
                 }
-                GraphCanvasEvent::NodeDoubleClicked(_id) => {
+                GraphCanvasEvent::NodeDoubleClicked(id) => {
                     this.add_menu = None;
                     this.examples_menu_open = false;
-                    this.focus_panel(StudioPanelKind::Inspect, window, cx);
-                    this.sync_inspector_from_selection(window, cx);
-                    cx.notify();
+                    let sid = id.as_str().to_owned();
+                    let is_code = this
+                        .flow
+                        .find_node(&sid)
+                        .is_some_and(|n| n.node_type == "code");
+                    if is_code {
+                        this.enter_code_focus(sid, window, cx);
+                    } else {
+                        this.focus_panel(StudioPanelKind::Inspect, window, cx);
+                        this.sync_inspector_from_selection(window, cx);
+                        cx.notify();
+                    }
                 }
                 GraphCanvasEvent::SectionCollapseToggled { .. } => {
                     sync_graph_to_flow(&canvas.read(cx).graph, &this.projection, &mut this.flow);
@@ -652,6 +709,14 @@ impl FlowStudioView {
                 panel_visibility.flag(StudioPanelKind::Graph),
             )
         });
+        let code_panel = cx.new(|cx| {
+            StudioContentPanel::new(
+                StudioPanelKind::Code,
+                &studio_entity,
+                panel_visibility.flag(StudioPanelKind::Code),
+                cx,
+            )
+        });
         let inspect_panel = cx.new(|cx| {
             StudioContentPanel::new(
                 StudioPanelKind::Inspect,
@@ -668,9 +733,15 @@ impl FlowStudioView {
                 cx,
             )
         });
+        let initial_preset = Self::preferred_preset_for_doc(&flow);
         let dock_area = create_studio_dock_area(window, cx);
-        let initial_layout =
-            build_preset_layout(WorkspacePreset::Studio, &graph_panel, &inspect_panel, &run_panel);
+        let initial_layout = build_preset_layout(
+            initial_preset,
+            &graph_panel,
+            &code_panel,
+            &inspect_panel,
+            &run_panel,
+        );
         dock_area.update(cx, |area, cx| {
             area.set_center(initial_layout, window, cx);
         });
@@ -696,15 +767,22 @@ impl FlowStudioView {
             inspect_viewer,
             dock_area,
             graph_panel,
+            code_panel,
             inspect_panel,
             run_panel,
             panel_visibility,
-            active_preset: Some(WorkspacePreset::Studio),
+            active_preset: Some(initial_preset),
+            return_from_code_preset: None,
             code_input,
             editor_node_ctx,
             editor_diag_summary: ScriptDiagnosticsSummary::default(),
             editor_diag_jump_ix: 0,
             editor_soft_wrap: true,
+            editor_font_size: 13.0,
+            goto_line_open: false,
+            goto_line_input,
+            code_ports_drawer_open: false,
+            dismissed_runtime_error_gen: None,
             value_input,
             block_search_input,
             field_name_input,
@@ -750,7 +828,23 @@ impl FlowStudioView {
             status,
         };
         studio.sync_inspector_from_selection(window, cx);
+        studio.ensure_active_code_node(window, cx);
         studio
+    }
+
+    /// Single-script flows (exactly one editable custom code node) open directly in
+    /// full-height `Code` mode; multi-node / visual-preset graphs open in `Studio`.
+    fn preferred_preset_for_doc(doc: &FlowDocument) -> WorkspacePreset {
+        let custom_code_count = doc
+            .nodes
+            .iter()
+            .filter(|n| n.node_type == "code" && !n.is_preset_node())
+            .count();
+        if custom_code_count == 1 {
+            WorkspacePreset::Code
+        } else {
+            WorkspacePreset::Studio
+        }
     }
 
     /// Apply a dark or light theme (plus optional host hex color overrides) live across
@@ -767,11 +861,15 @@ impl FlowStudioView {
             StudioThemeMode::Light => gpui_component::ThemeMode::Light,
         };
         gpui_component::Theme::change(gpui_mode, None, cx);
+        let hl = crate::theme::build_highlight_theme(&pal);
         gpui_component::Theme::update(cx, |theme| {
             theme.font_family = FONT_SANS.into();
             theme.mono_font_family = FONT_MONO.into();
+            theme.colors.background = gpui::rgba(pal.bg_panel).into();
+            theme.colors.foreground = gpui::rgba(pal.text_primary).into();
             theme.colors.border = gpui::rgba(pal.border_subtle).into();
             theme.colors.drag_border = gpui::rgba(pal.tab_active_indicator).into();
+            theme.highlight_theme = hl;
         });
         let graph_theme = pal.to_graph_theme();
         self.canvas.update(cx, |canvas, cx| {
@@ -842,6 +940,7 @@ impl FlowStudioView {
             &self.new_port_name_input,
             &self.section_label_input,
             &self.add_node_search_input,
+            &self.goto_line_input,
         ];
         self.code_input.focus_handle(cx).contains_focused(window, cx)
             || fields
@@ -855,15 +954,104 @@ impl FlowStudioView {
         self.canvas.focus_handle(cx).contains_focused(window, cx)
     }
 
-    /// Graph shortcuts work wherever the keyboard is, as long as it is not in a text field:
-    /// after clicking a panel, a button or the 3D view, Delete and undo still act on the graph.
+    /// Workspace & graph shortcuts: global Cmd shortcuts work anywhere, while bare keys
+    /// (Enter on a selected code node, Delete, F, Space) act on the canvas when not typing.
     fn offer_key_to_canvas(
         &mut self,
         event: &gpui::KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.canvas_has_keyboard(window, cx) || self.typing(window, cx) {
+        let mods = &event.keystroke.modifiers;
+        let cmd = mods.platform || mods.control;
+        let key = event.keystroke.key.as_str();
+
+        if cmd && !mods.alt {
+            if key == "enter" {
+                cx.stop_propagation();
+                self.run_current_flow(window, cx);
+                return;
+            }
+            if !mods.shift {
+                match key {
+                    "1" => {
+                        cx.stop_propagation();
+                        self.apply_workspace_preset(WorkspacePreset::Code, window, cx);
+                        self.code_input.update(cx, |ed, cx| ed.focus(window, cx));
+                        return;
+                    }
+                    "2" => {
+                        cx.stop_propagation();
+                        self.apply_workspace_preset(WorkspacePreset::Studio, window, cx);
+                        return;
+                    }
+                    "3" => {
+                        cx.stop_propagation();
+                        self.apply_workspace_preset(WorkspacePreset::Default, window, cx);
+                        return;
+                    }
+                    "4" => {
+                        cx.stop_propagation();
+                        self.apply_workspace_preset(WorkspacePreset::Split, window, cx);
+                        return;
+                    }
+                    _ => {}
+                }
+            } else if key.eq_ignore_ascii_case("g") {
+                cx.stop_propagation();
+                if self.active_preset == Some(WorkspacePreset::Code) {
+                    self.return_to_graph_from_code(window, cx);
+                } else {
+                    let target = self
+                        .editing_code_node
+                        .clone()
+                        .or_else(|| self.code_nodes_ordered().into_iter().next().map(|(id, _, _)| id));
+                    if let Some(nid) = target {
+                        self.enter_code_focus(nid, window, cx);
+                    } else {
+                        self.apply_workspace_preset(WorkspacePreset::Code, window, cx);
+                    }
+                }
+                return;
+            }
+        }
+
+        if key == "escape" && self.goto_line_open {
+            cx.stop_propagation();
+            self.goto_line_open = false;
+            self.code_input.update(cx, |ed, cx| ed.focus(window, cx));
+            cx.notify();
+            return;
+        }
+
+        if self.typing(window, cx) {
+            return;
+        }
+
+        // Pressing Enter with a single code node selected on the canvas opens it in Code mode.
+        if key == "enter" && !cmd && !mods.alt && !mods.shift {
+            let selected_code = {
+                let sel = &self.canvas.read(cx).graph.selection.nodes;
+                if sel.len() == 1 {
+                    sel.iter().next().and_then(|nid| {
+                        let sid = nid.as_str();
+                        self.flow
+                            .find_node(sid)
+                            .filter(|n| n.node_type == "code")
+                            .map(|_| sid.to_owned())
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some(nid) = selected_code {
+                cx.stop_propagation();
+                self.enter_code_focus(nid, window, cx);
+                return;
+            }
+        }
+
+        if self.canvas_has_keyboard(window, cx) {
             return;
         }
         if self
@@ -965,19 +1153,36 @@ impl FlowStudioView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let layout =
-            build_preset_layout(preset, &self.graph_panel, &self.inspect_panel, &self.run_panel);
+        if preset == WorkspacePreset::Code
+            && self.active_preset != Some(WorkspacePreset::Code)
+            && self.active_preset.is_some()
+        {
+            self.return_from_code_preset = self.active_preset;
+        } else if preset != WorkspacePreset::Code {
+            self.return_from_code_preset = None;
+        }
+        let layout = build_preset_layout(
+            preset,
+            &self.graph_panel,
+            &self.code_panel,
+            &self.inspect_panel,
+            &self.run_panel,
+        );
         self.dock_area.update(cx, |area, cx| {
             area.set_zoomed_out(window, cx);
             area.set_center(layout, window, cx);
         });
         self.active_preset = Some(preset);
+        if preset == WorkspacePreset::Code {
+            self.ensure_active_code_node(window, cx);
+        }
         cx.notify();
     }
 
     fn panel_id_for(&self, kind: StudioPanelKind) -> PanelId {
         match kind {
             StudioPanelKind::Graph => PanelId::from(self.graph_panel.entity_id()),
+            StudioPanelKind::Code => PanelId::from(self.code_panel.entity_id()),
             StudioPanelKind::Inspect => PanelId::from(self.inspect_panel.entity_id()),
             StudioPanelKind::Run => PanelId::from(self.run_panel.entity_id()),
         }
@@ -1006,11 +1211,15 @@ impl FlowStudioView {
             return;
         }
 
-        // Reopen a closed Inspect or Run panel alongside its sibling (or as a right split beside Graph).
+        // Reopen a closed Code, Inspect, or Run panel alongside its sibling (or beside Graph).
         let (panel_to_add, sibling_id) = match kind {
+            StudioPanelKind::Code => (
+                self.code_panel.clone(),
+                PanelId::from(self.inspect_panel.entity_id()),
+            ),
             StudioPanelKind::Inspect => (
                 self.inspect_panel.clone(),
-                PanelId::from(self.run_panel.entity_id()),
+                PanelId::from(self.code_panel.entity_id()),
             ),
             StudioPanelKind::Run => (
                 self.run_panel.clone(),
@@ -1122,10 +1331,251 @@ impl FlowStudioView {
         let pos = positions[idx];
         self.editor_diag_jump_ix = (idx + 1) % positions.len();
         self.code_input.update(cx, |editor, cx| {
+            editor.focus(window, cx);
             editor.set_cursor_position(pos, window, cx);
         });
-        self.status = format!("Jumped to diagnostic at Ln {}, Col {}", pos.line + 1, pos.character + 1);
+        self.status = format!(
+            "Jumped to diagnostic at Ln {}, Col {}",
+            pos.line + 1,
+            pos.character + 1
+        );
         cx.notify();
+    }
+
+    fn move_active_code_lines(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let (src, sel) = {
+            let ed = self.code_input.read(cx);
+            (ed.value().to_string(), ed.selected_range())
+        };
+        let (updated, new_cursor_off) = move_lines(&src, sel, delta);
+        if updated == src {
+            return;
+        }
+        let next_pos = gpui_component::input::RopeExt::offset_to_position(
+            &gpui_component::input::Rope::from(updated.as_str()),
+            new_cursor_off,
+        );
+        self.code_input.update(cx, |editor, cx| {
+            editor.replace_all(updated, window, cx);
+            editor.set_cursor_position(next_pos, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn duplicate_active_code_lines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (src, sel) = {
+            let ed = self.code_input.read(cx);
+            (ed.value().to_string(), ed.selected_range())
+        };
+        let (updated, new_cursor_off) = duplicate_lines(&src, sel);
+        let next_pos = gpui_component::input::RopeExt::offset_to_position(
+            &gpui_component::input::Rope::from(updated.as_str()),
+            new_cursor_off,
+        );
+        self.code_input.update(cx, |editor, cx| {
+            editor.replace_all(updated, window, cx);
+            editor.set_cursor_position(next_pos, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn jump_to_code_line(
+        &mut self,
+        one_based_line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let line_count = self.code_input.read(cx).value().lines().count().max(1);
+        let clamped = one_based_line.clamp(1, line_count);
+        let pos = gpui_component::input::Position {
+            line: (clamped - 1) as u32,
+            character: 0,
+        };
+        self.code_input.update(cx, |editor, cx| {
+            editor.focus(window, cx);
+            editor.set_cursor_position(pos, window, cx);
+        });
+        self.status = format!("Jumped to line {clamped}");
+        cx.notify();
+    }
+
+    fn open_goto_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cur_line = self.code_input.read(cx).cursor_position().line + 1;
+        self.goto_line_open = true;
+        self.goto_line_input.update(cx, |inp, cx| {
+            inp.set_value(cur_line.to_string(), window, cx);
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn adjust_editor_font_size(&mut self, next_size: f32, cx: &mut Context<Self>) {
+        let clamped = next_size.clamp(11.0, 20.0);
+        if (clamped - self.editor_font_size).abs() > 0.05 {
+            self.editor_font_size = clamped;
+            self.status = format!("Editor font size: {:.0}px", clamped);
+            cx.notify();
+        }
+    }
+
+    /// Return all code nodes in the flow ordered left-to-right on the graph (custom scripts
+    /// first when mixing custom and visual presets, preserving document order on ties).
+    fn code_nodes_ordered(&self) -> Vec<(String, String, bool)> {
+        let mut nodes: Vec<(bool, i64, usize, String, String)> = self
+            .flow
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.node_type == "code")
+            .map(|(ix, n)| {
+                let x_ord = (n.position.x * 10.0).round() as i64;
+                (n.is_preset_node(), x_ord, ix, n.id.clone(), n.label())
+            })
+            .collect();
+        nodes.sort_by_key(|(is_preset, x_ord, ix, _, _)| (*is_preset, *x_ord, *ix));
+        nodes
+            .into_iter()
+            .map(|(is_preset, _, _, id, label)| (id, label, is_preset))
+            .collect()
+    }
+
+    /// Load a specific code node into `code_input`, updating LSP port hints, node label input,
+    /// and diagnostics without altering the workspace layout.
+    fn load_code_node_into_editor(
+        &mut self,
+        node_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(node) = self.flow.find_node(node_id).cloned() else {
+            return;
+        };
+        if node.node_type != "code" {
+            return;
+        }
+        let code = node.code().unwrap_or("").to_owned();
+        let ports = extract_node_ports(&node);
+        if let Ok(mut guard) = self.editor_node_ctx.write() {
+            *guard = EditorNodeContext {
+                node_id: node.id.clone(),
+                node_title: node.label(),
+                inputs: ports
+                    .inputs
+                    .into_iter()
+                    .map(|p| PortHint {
+                        id: p.id,
+                        label: p.label,
+                        type_name: p.flow_type.display_name(),
+                    })
+                    .collect(),
+                outputs: ports
+                    .outputs
+                    .into_iter()
+                    .map(|p| PortHint {
+                        id: p.id,
+                        label: p.label,
+                        type_name: p.flow_type.display_name(),
+                    })
+                    .collect(),
+            };
+        }
+        self.editing_code_node = Some(node.id.clone());
+        self.editing_node_id = Some(node.id.clone());
+        let lbl = node.label();
+        if self.node_label_input.read(cx).value().as_ref() != lbl.as_str() {
+            self.suppress_editor_sync = true;
+            self.node_label_input.update(cx, |inp, cx| {
+                inp.set_value(lbl, window, cx);
+            });
+            self.suppress_editor_sync = false;
+        }
+        if self.code_input.read(cx).value().as_ref() != code.as_str() {
+            self.suppress_editor_sync = true;
+            self.code_input.update(cx, |input, cx| {
+                input.set_value(code, window, cx);
+            });
+            self.suppress_editor_sync = false;
+        }
+        self.refresh_code_diagnostics(cx);
+    }
+
+    /// Guarantee `editing_code_node` points to an existing code node in `self.flow` whenever
+    /// the flow contains at least one code node.
+    fn ensure_active_code_node(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cur) = self.editing_code_node.clone()
+            && self
+                .flow
+                .find_node(&cur)
+                .is_some_and(|n| n.node_type == "code")
+        {
+            return;
+        }
+        if let Some((first_id, _, _)) = self.code_nodes_ordered().into_iter().next() {
+            self.load_code_node_into_editor(&first_id, window, cx);
+        } else {
+            self.editing_code_node = None;
+        }
+    }
+
+    /// Promote a code node into full-height `Code` mode, remembering the prior graph layout
+    /// so `← Graph` / `Cmd+Shift+G` returns without losing graph context.
+    fn enter_code_focus(
+        &mut self,
+        node_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_preset != Some(WorkspacePreset::Code) {
+            self.return_from_code_preset =
+                Some(self.active_preset.unwrap_or(WorkspacePreset::Studio));
+        }
+        self.canvas.update(cx, |c, cx| {
+            c.graph.selection.select_only_node(NodeId::new(node_id.clone()));
+            cx.notify();
+        });
+        self.load_code_node_into_editor(&node_id, window, cx);
+        if self.active_preset != Some(WorkspacePreset::Code) {
+            let layout = build_preset_layout(
+                WorkspacePreset::Code,
+                &self.graph_panel,
+                &self.code_panel,
+                &self.inspect_panel,
+                &self.run_panel,
+            );
+            self.dock_area.update(cx, |area, cx| {
+                area.set_zoomed_out(window, cx);
+                area.set_center(layout, window, cx);
+            });
+            self.active_preset = Some(WorkspacePreset::Code);
+        } else {
+            self.focus_panel(StudioPanelKind::Code, window, cx);
+        }
+        self.code_input.update(cx, |ed, cx| ed.focus(window, cx));
+        cx.notify();
+    }
+
+    fn return_to_graph_from_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self
+            .return_from_code_preset
+            .take()
+            .unwrap_or(WorkspacePreset::Studio);
+        self.apply_workspace_preset(target, window, cx);
+    }
+
+    fn add_new_code_node_and_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_x = self
+            .flow
+            .nodes
+            .iter()
+            .map(|n| n.position.x)
+            .fold(120.0_f64, f64::max)
+            + 320.0;
+        let new_node = create_node_from_template(&self.flow, NodeTemplate::Code, next_x, 180.0);
+        let new_id = new_node.id.clone();
+        self.flow.nodes.push(new_node);
+        self.mark_dirty();
+        self.reproject_canvas(false, cx);
+        self.enter_code_focus(new_id, window, cx);
     }
 
     fn insert_input_port_snippet(
@@ -1203,6 +1653,10 @@ impl FlowStudioView {
         self.add_menu = None;
         self.examples_menu_open = false;
         self.fp_immersive_mode = false;
+        self.goto_line_open = false;
+        self.code_ports_drawer_open = false;
+        self.dismissed_runtime_error_gen = None;
+        self.return_from_code_preset = None;
         self.input_file_previews.clear();
         #[cfg(target_arch = "wasm32")]
         {
@@ -1215,6 +1669,9 @@ impl FlowStudioView {
         });
         self.reproject_canvas(true, cx);
         self.sync_inspector_from_selection(window, cx);
+        self.ensure_active_code_node(window, cx);
+        let preferred = Self::preferred_preset_for_doc(&self.flow);
+        self.apply_workspace_preset(preferred, window, cx);
         // Auto is on by default, so a flow shows its result as soon as it opens.
         self.schedule_auto_run_if_enabled(cx);
         cx.notify();
@@ -2986,9 +3443,11 @@ impl FlowStudioView {
         let run_tool_id = self.flow_id.clone();
         let has_samples = !self.samples.is_empty();
         let examples_open = self.examples_menu_open;
+        let code_in_dock = is_panel_in_dock(self.dock_area.read(cx), &self.code_panel);
         let inspect_in_dock = is_panel_in_dock(self.dock_area.read(cx), &self.inspect_panel);
         let run_in_dock = is_panel_in_dock(self.dock_area.read(cx), &self.run_panel);
         let active_preset = self.active_preset;
+        let in_code_mode = active_preset == Some(WorkspacePreset::Code);
 
         type ClickCb = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>;
         let layout_seg_btn =
@@ -3172,8 +3631,8 @@ impl FlowStudioView {
                             .gap(px(6.0))
                             .overflow_hidden()
                             .min_w_0()
-                            .child(
-                                // Secondary + Node button
+                            .children((!in_code_mode).then(|| {
+                                // Secondary + Node button (shown in Graph / Studio / Split modes)
                                 div()
                                     .id("btn-add-node")
                                     .h(px(32.0))
@@ -3233,10 +3692,10 @@ impl FlowStudioView {
                                             text_primary()
                                         },
                                     ))
-                                    .child("Node"),
-                            )
-                            .child(
-                                // Ghost Undo / Redo / Fit / Snap icon controls
+                                    .child("Node")
+                            }))
+                            .children((!in_code_mode).then(|| {
+                                // Ghost Undo / Redo / Fit / Snap canvas controls
                                 div()
                                     .flex_shrink_0()
                                     .flex()
@@ -3281,9 +3740,9 @@ impl FlowStudioView {
                                             this.canvas
                                                 .update(cx, |c, cx| c.toggle_snap_to_grid(cx));
                                         }),
-                                    )),
-                            )
-                            .children((selected_count >= 2).then(|| {
+                                    ))
+                            }))
+                            .children((!in_code_mode && selected_count >= 2).then(|| {
                                 toolbar_btn_with_icon(
                                     "btn-merge",
                                     StudioIcon::Merge,
@@ -3293,9 +3752,9 @@ impl FlowStudioView {
                                     cx.listener(|this, _, _, cx| this.merge_selected_nodes(cx)),
                                 )
                             }))
-                            .child(divider())
+                            .children((!in_code_mode).then(divider))
                             .child(
-                                // OpenSchematic Segmented layout switcher (surface-muted track, ink active pill)
+                                // OpenSchematic Segmented layout switcher: Code | Studio | Graph | Split
                                 div()
                                     .flex_shrink_0()
                                     .h(px(32.0))
@@ -3305,6 +3764,34 @@ impl FlowStudioView {
                                     .rounded(px(6.0))
                                     .bg(rgba(bg_inset()))
                                     .gap(px(2.0))
+                                    .child(layout_seg_btn(
+                                        "btn-layout-code",
+                                        StudioIcon::Code,
+                                        WorkspacePreset::Code.label(),
+                                        active_preset == Some(WorkspacePreset::Code),
+                                        Box::new(cx.listener(|this, _, window, cx| {
+                                            this.apply_workspace_preset(
+                                                WorkspacePreset::Code,
+                                                window,
+                                                cx,
+                                            );
+                                            this.code_input
+                                                .update(cx, |ed, cx| ed.focus(window, cx));
+                                        })),
+                                    ))
+                                    .child(layout_seg_btn(
+                                        "btn-layout-studio",
+                                        StudioIcon::LayoutStudio,
+                                        WorkspacePreset::Studio.label(),
+                                        active_preset == Some(WorkspacePreset::Studio),
+                                        Box::new(cx.listener(|this, _, window, cx| {
+                                            this.apply_workspace_preset(
+                                                WorkspacePreset::Studio,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                    ))
                                     .child(layout_seg_btn(
                                         "btn-layout-default",
                                         StudioIcon::LayoutTabbed,
@@ -3330,22 +3817,21 @@ impl FlowStudioView {
                                                 cx,
                                             );
                                         })),
-                                    ))
-                                    .child(layout_seg_btn(
-                                        "btn-layout-studio",
-                                        StudioIcon::LayoutStudio,
-                                        WorkspacePreset::Studio.label(),
-                                        active_preset == Some(WorkspacePreset::Studio),
-                                        Box::new(cx.listener(|this, _, window, cx| {
-                                            this.apply_workspace_preset(
-                                                WorkspacePreset::Studio,
-                                                window,
-                                                cx,
-                                            );
-                                        })),
                                     )),
                             )
-                            .children((!inspect_in_dock).then(|| {
+                            .children((!code_in_dock).then(|| {
+                                toolbar_btn_with_icon(
+                                    "btn-reopen-code",
+                                    StudioIcon::Code,
+                                    "Code",
+                                    true,
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.focus_panel(StudioPanelKind::Code, window, cx);
+                                    }),
+                                )
+                            }))
+                            .children((!in_code_mode && !inspect_in_dock).then(|| {
                                 toolbar_btn_with_icon(
                                     "btn-reopen-inspect",
                                     StudioIcon::Sliders,
@@ -4942,6 +5428,1225 @@ impl FlowStudioView {
         )
     }
 
+    pub(crate) fn render_code_panel(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let code_nodes = self.code_nodes_ordered();
+        let active_id = self
+            .editing_code_node
+            .clone()
+            .filter(|id| {
+                self.flow
+                    .find_node(id)
+                    .is_some_and(|n| n.node_type == "code")
+            })
+            .or_else(|| code_nodes.first().map(|(id, _, _)| id.clone()));
+
+        let Some(active_id) = active_id else {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(12.0))
+                .p(px(24.0))
+                .bg(rgba(bg_panel()))
+                .child(icon(StudioIcon::Code, 28.0, text_muted()))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgba(text_primary()))
+                        .child("No script node in this flow"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgba(text_muted()))
+                        .child("Create a TypeScript script node to write code directly alongside live inputs and 3D output."),
+                )
+                .child(
+                    div()
+                        .id("code-empty-new-script")
+                        .h(px(32.0))
+                        .px(px(12.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .bg(rgba(accent_invert_bg()))
+                        .hover(|s| s.opacity(0.9))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(12.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgba(accent_invert_text()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.add_new_code_node_and_focus(window, cx);
+                        }))
+                        .child(icon(StudioIcon::Plus, 13.0, accent_invert_text()))
+                        .child("New Script"),
+                )
+                .into_any_element();
+        };
+
+        let Some(node) = self.flow.find_node(&active_id).cloned() else {
+            return div().size_full().bg(rgba(bg_panel())).into_any_element();
+        };
+        let is_preset = node.is_preset_node();
+        let ports = extract_node_ports(&node);
+        let in_count = ports.inputs.len();
+        let out_count = ports.outputs.len();
+
+        // Diagnostics badge
+        let diag = &self.editor_diag_summary;
+        let has_diags = !diag.positions.is_empty();
+        let (diag_label, diag_color) = if diag.errors > 0 {
+            (
+                format!(
+                    "{} err{}",
+                    diag.errors,
+                    if diag.warnings > 0 {
+                        format!(", {} warn", diag.warnings)
+                    } else {
+                        String::new()
+                    }
+                ),
+                semantic_err(),
+            )
+        } else if diag.warnings > 0 {
+            (format!("{} warn", diag.warnings), semantic_warn())
+        } else {
+            ("OK".to_owned(), semantic_ok())
+        };
+
+        // Cursor, selection, line count, and signature hint
+        let (sig_hint, cursor_pos, line_count, sel_len) = {
+            let st = self.code_input.read(cx);
+            let src = st.value();
+            let sel = st.selected_range();
+            let lines = src.as_ref().split('\n').count().max(1);
+            (
+                active_signature_hint(src.as_ref(), st.cursor()),
+                st.cursor_position(),
+                lines,
+                sel.end.saturating_sub(sel.start),
+            )
+        };
+
+        let wrap_on = self.editor_soft_wrap;
+        let font_sz = self.editor_font_size;
+        let is_zoomed = self.dock_area.read(cx).is_zoomed();
+        let in_code_mode = self.active_preset == Some(WorkspacePreset::Code);
+        let show_return_to_graph = in_code_mode && self.return_from_code_preset.is_some();
+
+        // Active runtime error for this node (if last run failed and wasn't dismissed)
+        let runtime_err: Option<(u64, String, Option<usize>)> = self.last_run.as_ref().and_then(|r| {
+            if self.dismissed_runtime_error_gen == Some(r.generation) {
+                return None;
+            }
+            let node_err = r
+                .trace
+                .get(&active_id)
+                .and_then(|t| t.error.clone())
+                .or_else(|| if !r.success { r.error.clone() } else { None })?;
+            let line = extract_error_line(&node_err);
+            Some((r.generation, node_err, line))
+        });
+
+        // Script file tabs across all code nodes in the flow
+        let script_tabs: Vec<gpui::AnyElement> = code_nodes
+            .iter()
+            .enumerate()
+            .map(|(ix, (nid, label, preset))| {
+                let is_active = nid == &active_id;
+                let nid_click = nid.clone();
+                let trace_entry = self.last_run.as_ref().and_then(|r| r.trace.get(nid));
+                let dot_col = match trace_entry {
+                    Some(t) if t.error.is_some() || t.status == "error" => semantic_err(),
+                    Some(t) if t.status == "ok" => semantic_ok(),
+                    _ if is_active => accent(),
+                    _ => dot_color(),
+                };
+                let ms_badge = if is_active {
+                    trace_entry
+                        .filter(|t| t.ms > 0.0)
+                        .map(|t| format!("{:.1}ms", t.ms))
+                } else {
+                    None
+                };
+                div()
+                    .id(SharedString::from(format!("code-script-tab-{ix}")))
+                    .relative()
+                    .h_full()
+                    .px(px(10.0))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .border_r_1()
+                    .border_color(rgba(border_subtle()))
+                    .bg(if is_active {
+                        rgba(bg_panel())
+                    } else {
+                        rgba(bg_app())
+                    })
+                    .hover(move |s| {
+                        if is_active {
+                            s.bg(rgba(bg_panel()))
+                        } else {
+                            s.bg(rgba(bg_surface()))
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.canvas.update(cx, |c, cx| {
+                            c.graph
+                                .selection
+                                .select_only_node(NodeId::new(nid_click.clone()));
+                            cx.notify();
+                        });
+                        this.load_code_node_into_editor(&nid_click, window, cx);
+                        this.code_input.update(cx, |ed, cx| ed.focus(window, cx));
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(5.5))
+                            .h(px(5.5))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgba(dot_col)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(if is_active {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::MEDIUM
+                            })
+                            .text_color(if is_active {
+                                rgba(text_primary())
+                            } else {
+                                rgba(text_muted())
+                            })
+                            .whitespace_nowrap()
+                            .child(label.clone()),
+                    )
+                    .when(*preset, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(rgba(text_muted()))
+                                .child("preset"),
+                        )
+                    })
+                    .children(ms_badge.map(|ms| {
+                        div()
+                            .text_size(px(10.5))
+                            .font_family(FONT_MONO)
+                            .text_color(rgba(text_muted()))
+                            .child(ms)
+                    }))
+                    .when(is_active, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left(px(0.0))
+                                .right(px(0.0))
+                                .bottom_0()
+                                .h(px(1.5))
+                                .bg(rgba(accent())),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
+        // Compact icon button helper for IDE action bar
+        let ide_icon_btn = |id: &'static str,
+                            ic: StudioIcon,
+                            active: bool,
+                            ic_color: u32,
+                            on_click: Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>| {
+            div()
+                .id(id)
+                .w(px(24.0))
+                .h(px(24.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(if active {
+                    rgba(bg_surface_active())
+                } else {
+                    rgba(0x00000000)
+                })
+                .border_1()
+                .border_color(if active {
+                    rgba(border_active())
+                } else {
+                    rgba(0x00000000)
+                })
+                .hover(|s| {
+                    s.bg(rgba(bg_surface_hover()))
+                        .border_color(rgba(border_control()))
+                })
+                .active(|s| s.opacity(0.8))
+                .on_click(move |ev, win, app| on_click(ev, win, app))
+                .child(icon(ic, 12.5, ic_color))
+        };
+
+        let header_bar = div()
+            .h(px(36.0))
+            .w_full()
+            .flex_shrink_0()
+            .bg(rgba(bg_app()))
+            .border_b_1()
+            .border_color(rgba(border_subtle()))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                // Left: optional `← Graph` breadcrumb + script tabs + `+` add script
+                div()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .children(show_return_to_graph.then(|| {
+                        div()
+                            .id("code-btn-back-graph")
+                            .h_full()
+                            .px(px(10.0))
+                            .border_r_1()
+                            .border_color(rgba(border_subtle()))
+                            .cursor_pointer()
+                            .bg(rgba(bg_app()))
+                            .hover(|s| s.bg(rgba(bg_surface())))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgba(text_secondary()))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.return_to_graph_from_code(window, cx);
+                            }))
+                            .child(icon(StudioIcon::ArrowLeft, 12.0, text_muted()))
+                            .child("Graph")
+                    }))
+                    .children(script_tabs)
+                    .child(
+                        div()
+                            .id("code-btn-add-script-tab")
+                            .w(px(28.0))
+                            .h_full()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(rgba(bg_surface())))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_new_code_node_and_focus(window, cx);
+                            }))
+                            .child(icon(StudioIcon::Plus, 12.0, text_muted())),
+                    ),
+            )
+            .child(
+                // Right: Diagnostic badge + IDE tools (Find, Go to line, Quick Fix, Format, Wrap, Font size, Maximize)
+                div()
+                    .px(px(8.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .id("code-diag-pill")
+                            .h(px(22.0))
+                            .px(px(7.0))
+                            .rounded(px(4.0))
+                            .bg(rgba(bg_panel()))
+                            .border_1()
+                            .border_color(if has_diags {
+                                rgba(border_control())
+                            } else {
+                                rgba(border_subtle())
+                            })
+                            .when(has_diags, |s| {
+                                s.cursor_pointer()
+                                    .hover(|h| {
+                                        h.bg(rgba(bg_surface_hover()))
+                                            .border_color(rgba(border_strong()))
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.jump_to_next_diagnostic(window, cx);
+                                    }))
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.0))
+                            .font_family(FONT_MONO)
+                            .text_color(rgba(diag_color))
+                            .child(
+                                div()
+                                    .w(px(5.0))
+                                    .h(px(5.0))
+                                    .rounded_full()
+                                    .bg(rgba(diag_color)),
+                            )
+                            .child(diag_label),
+                    )
+                    .child(ide_icon_btn(
+                        "code-btn-find",
+                        StudioIcon::Search,
+                        false,
+                        text_secondary(),
+                        Box::new(cx.listener(|this, _, window, cx| {
+                            this.code_input.update(cx, |ed, cx| ed.focus(window, cx));
+                            window.dispatch_action(Box::new(Search), cx);
+                        })),
+                    ))
+                    .child(ide_icon_btn(
+                        "code-btn-goto-line",
+                        StudioIcon::Hash,
+                        self.goto_line_open,
+                        if self.goto_line_open {
+                            text_primary()
+                        } else {
+                            text_secondary()
+                        },
+                        Box::new(cx.listener(|this, _, window, cx| {
+                            if this.goto_line_open {
+                                this.goto_line_open = false;
+                                this.code_input.update(cx, |ed, cx| ed.focus(window, cx));
+                                cx.notify();
+                            } else {
+                                this.open_goto_line(window, cx);
+                            }
+                        })),
+                    ))
+                    .child(ide_icon_btn(
+                        "code-btn-quickfix",
+                        StudioIcon::Lightbulb,
+                        false,
+                        if has_diags {
+                            semantic_warn()
+                        } else {
+                            text_muted()
+                        },
+                        Box::new(cx.listener(|this, _, window, cx| {
+                            this.code_input.update(cx, |ed, cx| ed.focus(window, cx));
+                            window.dispatch_action(Box::new(ToggleCodeActions), cx);
+                        })),
+                    ))
+                    .child(
+                        div()
+                            .id("code-btn-format")
+                            .h(px(24.0))
+                            .px(px(7.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .bg(rgba(bg_panel()))
+                            .border_1()
+                            .border_color(rgba(border_subtle()))
+                            .hover(|s| {
+                                s.bg(rgba(bg_surface_hover()))
+                                    .border_color(rgba(border_strong()))
+                            })
+                            .active(|s| s.opacity(0.8))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.0))
+                            .text_color(rgba(text_secondary()))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.format_active_code_editor(window, cx);
+                            }))
+                            .child(icon(StudioIcon::Wand, 11.5, text_secondary()))
+                            .child("Format"),
+                    )
+                    .child(ide_icon_btn(
+                        "code-btn-wrap",
+                        StudioIcon::WrapText,
+                        wrap_on,
+                        if wrap_on { text_primary() } else { text_muted() },
+                        Box::new(cx.listener(|this, _, window, cx| {
+                            this.editor_soft_wrap = !this.editor_soft_wrap;
+                            let next = this.editor_soft_wrap;
+                            this.code_input.update(cx, |editor, cx| {
+                                editor.set_soft_wrap(next, window, cx);
+                            });
+                            cx.notify();
+                        })),
+                    ))
+                    .child(
+                        // Compact font-size stepper (A- / A+)
+                        div()
+                            .flex()
+                            .items_center()
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(rgba(border_subtle()))
+                            .bg(rgba(bg_panel()))
+                            .child(
+                                div()
+                                    .id("code-btn-font-dec")
+                                    .h(px(22.0))
+                                    .px(px(5.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgba(bg_surface_hover())))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.5))
+                                    .font_family(FONT_MONO)
+                                    .text_color(rgba(text_muted()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.adjust_editor_font_size(
+                                            this.editor_font_size - 1.0,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("A-"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(1.0))
+                                    .h(px(12.0))
+                                    .bg(rgba(border_subtle())),
+                            )
+                            .child(
+                                div()
+                                    .id("code-btn-font-inc")
+                                    .h(px(22.0))
+                                    .px(px(5.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgba(bg_surface_hover())))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.5))
+                                    .font_family(FONT_MONO)
+                                    .text_color(rgba(text_secondary()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.adjust_editor_font_size(
+                                            this.editor_font_size + 1.0,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("A+"),
+                            ),
+                    )
+                    .child(ide_icon_btn(
+                        "code-btn-wide",
+                        if is_zoomed {
+                            StudioIcon::Minimize
+                        } else {
+                            StudioIcon::Maximize
+                        },
+                        is_zoomed,
+                        if is_zoomed {
+                            text_primary()
+                        } else {
+                            text_secondary()
+                        },
+                        Box::new(cx.listener(|this, _, window, cx| {
+                            this.toggle_panel_zoom(StudioPanelKind::Code, window, cx);
+                        })),
+                    )),
+            );
+
+        // Optional inline Go-to-Line bar
+        let goto_bar = self.goto_line_open.then(|| {
+            div()
+                .h(px(34.0))
+                .px(px(12.0))
+                .flex_shrink_0()
+                .bg(rgba(bg_surface()))
+                .border_b_1()
+                .border_color(rgba(border_subtle()))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgba(text_secondary()))
+                        .child(format!("GO TO LINE (1–{line_count})")),
+                )
+                .child(div().w(px(140.0)).child(Input::new(&self.goto_line_input)))
+                .child(
+                    div()
+                        .id("code-goto-submit")
+                        .h(px(24.0))
+                        .px(px(9.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .bg(rgba(accent_invert_bg()))
+                        .hover(|s| s.opacity(0.9))
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgba(accent_invert_text()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let raw = this.goto_line_input.read(cx).value().trim().to_owned();
+                            if let Ok(line_num) = raw.parse::<usize>()
+                                && line_num > 0
+                            {
+                                this.goto_line_open = false;
+                                this.jump_to_code_line(line_num, window, cx);
+                            }
+                        }))
+                        .child("Jump"),
+                )
+                .child(
+                    div()
+                        .id("code-goto-close")
+                        .ml_auto()
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(rgba(text_muted()))
+                        .hover(|s| s.text_color(rgba(text_primary())))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.goto_line_open = false;
+                            this.code_input.update(cx, |ed, cx| ed.focus(window, cx));
+                            cx.notify();
+                        }))
+                        .child("×"),
+                )
+        });
+
+        // Optional preset source notice
+        let preset_banner = is_preset.then(|| {
+            div()
+                .px(px(12.0))
+                .py(px(5.0))
+                .flex_shrink_0()
+                .bg(rgba(bg_inset()))
+                .border_b_1()
+                .border_color(rgba(border_subtle()))
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(11.0))
+                .text_color(rgba(text_muted()))
+                .child("Built-in visual preset source — editing turns this node into a custom TypeScript script.")
+        });
+
+        // Compact 28px Inputs & Ports quick-bar (collapsible Ports & Rename drawer below when toggled)
+        let wired_input_hints: Vec<PortHint> = self
+            .editor_node_ctx
+            .read()
+            .map(|g| g.inputs.clone())
+            .unwrap_or_default();
+        let input_chips: Vec<gpui::AnyElement> = wired_input_hints
+            .into_iter()
+            .enumerate()
+            .map(|(idx, port)| {
+                let port_for_click = port.clone();
+                div()
+                    .id(SharedString::from(format!("code-port-chip-{idx}")))
+                    .h(px(20.0))
+                    .px(px(6.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .bg(rgba(bg_inset()))
+                    .border_1()
+                    .border_color(rgba(border_subtle()))
+                    .hover(|s| {
+                        s.bg(rgba(bg_surface_hover()))
+                            .border_color(rgba(border_control()))
+                    })
+                    .active(|s| s.opacity(0.8))
+                    .flex()
+                    .items_center()
+                    .gap(px(3.5))
+                    .text_size(px(11.0))
+                    .font_family(FONT_MONO)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.insert_input_port_snippet(&port_for_click, window, cx);
+                    }))
+                    .child(icon(StudioIcon::Plus, 9.5, text_muted()))
+                    .child(
+                        div()
+                            .text_color(rgba(text_primary()))
+                            .child(port.id.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgba(text_muted()))
+                            .child(format!(":{}", port.type_name)),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let ports_drawer_open = self.code_ports_drawer_open;
+        let sub_strip = div()
+            .min_h(px(28.0))
+            .px(px(12.0))
+            .py(px(4.0))
+            .flex_shrink_0()
+            .bg(rgba(bg_panel()))
+            .border_b_1()
+            .border_color(rgba(border_subtle()))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgba(text_muted()))
+                            .pr(px(3.0))
+                            .child(if input_chips.is_empty() {
+                                "NO WIRED INPUTS"
+                            } else {
+                                "INPUTS"
+                            }),
+                    )
+                    .children(input_chips),
+            )
+            .child(
+                div()
+                    .id("code-btn-ports-drawer")
+                    .h(px(20.0))
+                    .px(px(7.0))
+                    .flex_shrink_0()
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .bg(if ports_drawer_open {
+                        rgba(bg_surface_active())
+                    } else {
+                        rgba(bg_inset())
+                    })
+                    .border_1()
+                    .border_color(if ports_drawer_open {
+                        rgba(border_active())
+                    } else {
+                        rgba(border_subtle())
+                    })
+                    .hover(|s| {
+                        s.bg(rgba(bg_surface_hover()))
+                            .border_color(rgba(border_control()))
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(10.5))
+                    .font_family(FONT_MONO)
+                    .text_color(rgba(text_secondary()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.code_ports_drawer_open = !this.code_ports_drawer_open;
+                        cx.notify();
+                    }))
+                    .child(format!("Ports {in_count}→{out_count}"))
+                    .child(icon(
+                        if ports_drawer_open {
+                            StudioIcon::ChevronUp
+                        } else {
+                            StudioIcon::ChevronDown
+                        },
+                        10.5,
+                        text_muted(),
+                    )),
+            );
+
+        // Expandable inline Ports & Rename drawer (collapsed by default so code owns ~90% of height)
+        let ports_drawer = ports_drawer_open.then(|| {
+            let nid_sync = active_id.clone();
+            let nid_add_in = active_id.clone();
+            let nid_add_out = active_id.clone();
+            let make_port_pill = |p: &crate::flow_doc::NodePortDef, is_out: bool, idx: usize| {
+                let nid_del = active_id.clone();
+                let pname = p.id.clone();
+                let dir = if is_out { "out" } else { "in" };
+                div()
+                    .id(SharedString::from(format!("cd-port-{dir}-{idx}-{}", p.id)))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(rgba(bg_panel()))
+                    .border_1()
+                    .border_color(rgba(border_subtle()))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.0))
+                    .font_family(FONT_MONO)
+                    .child(
+                        div()
+                            .w(px(5.5))
+                            .h(px(5.5))
+                            .rounded_full()
+                            .bg(rgba(p.flow_type.color_rgba())),
+                    )
+                    .child(div().text_color(rgba(text_primary())).child(p.id.clone()))
+                    .child(
+                        div()
+                            .text_color(rgba(text_muted()))
+                            .child(p.flow_type.display_name()),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("cd-port-del-{dir}-{idx}")))
+                            .cursor_pointer()
+                            .text_color(rgba(text_muted()))
+                            .hover(|s| s.text_color(rgba(semantic_err())))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                remove_code_node_port(&mut this.flow, &nid_del, is_out, &pname);
+                                this.mark_dirty();
+                                this.reproject_canvas(false, cx);
+                                this.load_code_node_into_editor(&nid_del, window, cx);
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    )
+            };
+            let in_pills: Vec<_> = ports
+                .inputs
+                .iter()
+                .enumerate()
+                .map(|(i, p)| make_port_pill(p, false, i))
+                .collect();
+            let out_pills: Vec<_> = ports
+                .outputs
+                .iter()
+                .enumerate()
+                .map(|(i, p)| make_port_pill(p, true, i))
+                .collect();
+
+            div()
+                .id("code-ports-drawer")
+                .max_h(px(190.0))
+                .overflow_y_scroll()
+                .flex_shrink_0()
+                .px(px(12.0))
+                .py(px(8.0))
+                .bg(rgba(bg_inset()))
+                .border_b_1()
+                .border_color(rgba(border_subtle()))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgba(text_muted()))
+                                        .child("SCRIPT NAME"),
+                                )
+                                .child(div().w(px(220.0)).child(Input::new(&self.node_label_input))),
+                        )
+                        .child(
+                            div()
+                                .id("cd-btn-sync-ports")
+                                .h(px(24.0))
+                                .px(px(8.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .bg(rgba(bg_panel()))
+                                .border_1()
+                                .border_color(rgba(border_control()))
+                                .hover(|s| s.bg(rgba(bg_surface_hover())))
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.0))
+                                .text_color(rgba(text_primary()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(n) = this.flow.find_node_mut(&nid_sync) {
+                                        let (ic, oc) = sync_code_node_ports_from_source(n);
+                                        this.mark_dirty();
+                                        this.reproject_canvas(false, cx);
+                                        this.load_code_node_into_editor(&nid_sync, window, cx);
+                                        this.status = format!(
+                                            "Synced ports from code ({ic} in, {oc} out)"
+                                        );
+                                        cx.notify();
+                                    }
+                                }))
+                                .child("Sync from Code"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgba(text_muted()))
+                                .child("IN:"),
+                        )
+                        .children(in_pills)
+                        .child(
+                            div()
+                                .pl(px(8.0))
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgba(text_muted()))
+                                .child("OUT:"),
+                        )
+                        .children(out_pills),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().w(px(180.0)).child(Input::new(&self.new_port_name_input)))
+                        .child(
+                            div()
+                                .id("cd-btn-add-in")
+                                .h(px(24.0))
+                                .px(px(8.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .bg(rgba(bg_panel()))
+                                .border_1()
+                                .border_color(rgba(border_control()))
+                                .hover(|s| s.bg(rgba(bg_surface_hover())))
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.0))
+                                .text_color(rgba(text_primary()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let raw = this
+                                        .new_port_name_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .to_owned();
+                                    let name = if raw.is_empty() {
+                                        format!("in_{}", in_count + 1)
+                                    } else {
+                                        raw
+                                    };
+                                    if let Some(n) = this.flow.find_node_mut(&nid_add_in) {
+                                        set_code_node_port(
+                                            n,
+                                            false,
+                                            &name,
+                                            flow_type_from_port_tag("unknown"),
+                                        );
+                                        this.new_port_name_input
+                                            .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+                                        this.mark_dirty();
+                                        this.reproject_canvas(false, cx);
+                                        this.load_code_node_into_editor(&nid_add_in, window, cx);
+                                        cx.notify();
+                                    }
+                                }))
+                                .child("+ In"),
+                        )
+                        .child(
+                            div()
+                                .id("cd-btn-add-out")
+                                .h(px(24.0))
+                                .px(px(8.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .bg(rgba(bg_panel()))
+                                .border_1()
+                                .border_color(rgba(border_control()))
+                                .hover(|s| s.bg(rgba(bg_surface_hover())))
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.0))
+                                .text_color(rgba(text_primary()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let raw = this
+                                        .new_port_name_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .to_owned();
+                                    let name = if raw.is_empty() {
+                                        format!("out_{}", out_count + 1)
+                                    } else {
+                                        raw
+                                    };
+                                    if let Some(n) = this.flow.find_node_mut(&nid_add_out) {
+                                        set_code_node_port(
+                                            n,
+                                            true,
+                                            &name,
+                                            flow_type_from_port_tag("unknown"),
+                                        );
+                                        this.new_port_name_input
+                                            .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+                                        this.mark_dirty();
+                                        this.reproject_canvas(false, cx);
+                                        this.load_code_node_into_editor(&nid_add_out, window, cx);
+                                        cx.notify();
+                                    }
+                                }))
+                                .child("+ Out"),
+                        ),
+                )
+        });
+
+        // Runtime error strip pinned inside the Code panel when the script failed
+        let error_strip = runtime_err.map(|(run_gen, msg, err_line)| {
+            div()
+                .px(px(12.0))
+                .py(px(6.0))
+                .flex_shrink_0()
+                .bg(rgba(semantic_err_bg()))
+                .border_t_1()
+                .border_color(rgba(semantic_err_border()))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(rgba(semantic_err())),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_size(px(11.5))
+                                .font_family(FONT_MONO)
+                                .text_color(rgba(semantic_err_text()))
+                                .truncate()
+                                .child(msg),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .children(err_line.map(|ln| {
+                            div()
+                                .id("code-err-jump-line")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .bg(rgba(bg_panel()))
+                                .border_1()
+                                .border_color(rgba(semantic_err_border()))
+                                .hover(|s| s.bg(rgba(bg_surface_hover())))
+                                .text_size(px(10.5))
+                                .font_family(FONT_MONO)
+                                .text_color(rgba(semantic_err_text()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.jump_to_code_line(ln, window, cx);
+                                }))
+                                .child(format!("Ln {ln}"))
+                        }))
+                        .child(
+                            div()
+                                .id("code-err-dismiss")
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgba(semantic_err_text()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.dismissed_runtime_error_gen = Some(run_gen);
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        ),
+                )
+        });
+
+        // Main flush code editor surface
+        let editor_surface = div()
+            .flex_1()
+            .min_h(px(120.0))
+            .w_full()
+            .bg(rgba(bg_panel()))
+            .on_key_down(cx.listener(
+                |this, event: &gpui::KeyDownEvent, window, cx| {
+                    let mods = &event.keystroke.modifiers;
+                    let cmd = mods.platform || mods.control;
+                    let key = event.keystroke.key.as_str();
+                    if mods.alt && !cmd {
+                        if mods.shift && key == "down" {
+                            cx.stop_propagation();
+                            this.duplicate_active_code_lines(window, cx);
+                            return;
+                        }
+                        if !mods.shift && key == "up" {
+                            cx.stop_propagation();
+                            this.move_active_code_lines(-1, window, cx);
+                            return;
+                        }
+                        if !mods.shift && key == "down" {
+                            cx.stop_propagation();
+                            this.move_active_code_lines(1, window, cx);
+                            return;
+                        }
+                        if !mods.shift && key.eq_ignore_ascii_case("z") {
+                            cx.stop_propagation();
+                            this.editor_soft_wrap = !this.editor_soft_wrap;
+                            let next = this.editor_soft_wrap;
+                            this.code_input
+                                .update(cx, |ed, cx| ed.set_soft_wrap(next, window, cx));
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    if !cmd {
+                        return;
+                    }
+                    if key == "enter" {
+                        cx.stop_propagation();
+                        this.run_current_flow(window, cx);
+                    } else if key == "/" {
+                        cx.stop_propagation();
+                        this.toggle_active_code_comments(window, cx);
+                    } else if mods.shift && key.eq_ignore_ascii_case("f") {
+                        cx.stop_propagation();
+                        this.format_active_code_editor(window, cx);
+                    } else if mods.shift && key.eq_ignore_ascii_case("d") {
+                        cx.stop_propagation();
+                        this.duplicate_active_code_lines(window, cx);
+                    } else if !mods.shift && !mods.alt && key.eq_ignore_ascii_case("g") {
+                        cx.stop_propagation();
+                        this.open_goto_line(window, cx);
+                    } else if key == "=" || key == "+" {
+                        cx.stop_propagation();
+                        this.adjust_editor_font_size(this.editor_font_size + 1.0, cx);
+                    } else if key == "-" {
+                        cx.stop_propagation();
+                        this.adjust_editor_font_size(this.editor_font_size - 1.0, cx);
+                    } else if key == "0" && !mods.shift {
+                        cx.stop_propagation();
+                        this.adjust_editor_font_size(13.0, cx);
+                    }
+                },
+            ))
+            .child(
+                Editor::new(&self.code_input)
+                    .appearance(false)
+                    .bordered(false)
+                    .text_size(px(font_sz))
+                    .h_full(),
+            );
+
+        // Rich IDE footer
+        let footer = div()
+            .h(px(26.0))
+            .px(px(12.0))
+            .flex_shrink_0()
+            .bg(rgba(bg_app()))
+            .border_t_1()
+            .border_color(rgba(border_subtle()))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(11.0))
+                    .font_family(FONT_MONO)
+                    .text_color(if sig_hint.is_some() {
+                        rgba(text_primary())
+                    } else {
+                        rgba(text_muted())
+                    })
+                    .truncate()
+                    .child(sig_hint.unwrap_or_else(|| {
+                        "⌘↵ Run · ⌘F Find · ⌘G Line · ⌥↑↓ Move · ⌘⇧D Dup · ⌘/ Comment · ⌘⇧F Format"
+                            .to_owned()
+                    })),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .text_size(px(11.0))
+                    .font_family(FONT_MONO)
+                    .text_color(rgba(text_muted()))
+                    .child(format!("{line_count} ln"))
+                    .children((sel_len > 0).then(|| div().child(format!("{sel_len} sel"))))
+                    .child(
+                        div()
+                            .id("code-footer-pos")
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .hover(|s| {
+                                s.bg(rgba(bg_surface_hover()))
+                                    .text_color(rgba(text_primary()))
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_goto_line(window, cx);
+                            }))
+                            .child(format!(
+                                "Ln {}, Col {}",
+                                cursor_pos.line + 1,
+                                cursor_pos.character + 1
+                            )),
+                    ),
+            );
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgba(bg_panel()))
+            .overflow_hidden()
+            .child(header_bar)
+            .children(preset_banner)
+            .children(goto_bar)
+            .child(sub_strip)
+            .children(ports_drawer)
+            .child(editor_surface)
+            .children(error_strip)
+            .child(footer)
+            .into_any_element()
+    }
+
     pub(crate) fn render_inspector_panel(&self, cx: &Context<Self>) -> gpui::AnyElement {
         let selected: Vec<NodeId> = self
             .canvas
@@ -5547,8 +7252,6 @@ impl FlowStudioView {
         );
 
         let is_code_node = node.node_type == "code";
-        let showing_code_editor =
-            is_code_node && (!node.is_preset_node() || self.code_editor_expanded.contains(&sel_id));
         let mut panel = div()
             .id("inspector-scroll-panel")
             .w_full()
@@ -5558,8 +7261,7 @@ impl FlowStudioView {
             .flex()
             .flex_col()
             .gap_2()
-            .when(showing_code_editor, |el| el.overflow_hidden())
-            .when(!showing_code_editor, |el| el.overflow_y_scroll())
+            .overflow_y_scroll()
             .child(
                 div()
                     .flex()
@@ -5609,61 +7311,53 @@ impl FlowStudioView {
 
         if is_code_node {
             let is_preset = node.is_preset_node();
-            let show_code = showing_code_editor;
+            let nid_open = sel_id.clone();
+            let line_count = node.code().map(|c| c.lines().count()).unwrap_or(0);
+            panel = panel.child(
+                div()
+                    .id("inspect-btn-open-code")
+                    .h(px(34.0))
+                    .px(px(12.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .bg(rgba(accent_invert_bg()))
+                    .hover(|s| s.opacity(0.9))
+                    .active(|s| s.opacity(0.85))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(12.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgba(accent_invert_text()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.enter_code_focus(nid_open.clone(), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(icon(StudioIcon::Code, 13.5, accent_invert_text()))
+                            .child(if is_preset {
+                                "Edit Source in Code"
+                            } else {
+                                "Open in Code Editor"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_family(FONT_MONO)
+                            .opacity(0.8)
+                            .child(format!("{line_count} ln  ↵")),
+                    ),
+            );
 
             if let Some(params_card) = self.render_code_node_parameters(&node, &ports, cx) {
                 panel = panel.child(params_card);
             }
 
-            if is_preset {
-                let nid_toggle = sel_id.clone();
-                panel = panel.child(
-                    div()
-                        .id("btn-toggle-preset-code")
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .bg(rgba(bg_surface()))
-                        .hover(|s| s.bg(rgba(bg_surface_hover())).border_color(rgba(border_strong())))
-                        .border_1()
-                        .border_color(rgba(border_control()))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.code_editor_expanded.remove(&nid_toggle) {
-                                this.code_editor_expanded.insert(nid_toggle.clone());
-                            }
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .text_color(rgba(text_primary()))
-                                .child(icon(StudioIcon::Code, 13.0, text_secondary()))
-                                .child(if show_code {
-                                    "Hide Source Code"
-                                } else {
-                                    "View / Edit Source Code"
-                                }),
-                        )
-                        .child(icon(
-                            if show_code {
-                                StudioIcon::ChevronUp
-                            } else {
-                                StudioIcon::ChevronDown
-                            },
-                            12.0,
-                            text_muted(),
-                        )),
-                );
-            }
-
-            if show_code {
+            {
             let ports_open = self.ports_editor_open;
             let in_count = ports.inputs.len();
             let out_count = ports.outputs.len();
@@ -6118,406 +7812,6 @@ impl FlowStudioView {
                         )
                     }),
             );
-
-            let diag = &self.editor_diag_summary;
-            let (diag_label, diag_color) = if diag.errors > 0 {
-                (
-                    format!(
-                        "{} err{}",
-                        diag.errors,
-                        if diag.warnings > 0 {
-                            format!(", {} warn", diag.warnings)
-                        } else {
-                            String::new()
-                        }
-                    ),
-                    semantic_err(),
-                )
-            } else if diag.warnings > 0 {
-                (format!("{} warn", diag.warnings), semantic_warn())
-            } else {
-                ("OK".to_owned(), semantic_ok())
-            };
-
-            let (sig_hint, cursor_pos) = {
-                let st = self.code_input.read(cx);
-                let src = st.value();
-                (
-                    active_signature_hint(src.as_ref(), st.cursor()),
-                    st.cursor_position(),
-                )
-            };
-            let wrap_on = self.editor_soft_wrap;
-            let is_zoomed = self.dock_area.read(cx).is_zoomed();
-            let has_diags = !self.editor_diag_summary.positions.is_empty();
-            let wired_input_hints: Vec<PortHint> = self
-                .editor_node_ctx
-                .read()
-                .map(|g| g.inputs.clone())
-                .unwrap_or_default();
-
-            let diag_pill = div()
-                .id("code-diag-pill")
-                .h(px(22.0))
-                .px(px(7.0))
-                .rounded(px(5.0))
-                .bg(rgba(bg_surface()))
-                .border_1()
-                .border_color(if has_diags {
-                    rgba(border_control())
-                } else {
-                    rgba(border_subtle())
-                })
-                .when(has_diags, |s| {
-                    s.cursor_pointer()
-                        .hover(|h| h.bg(rgba(bg_surface_hover())).border_color(rgba(border_strong())))
-                        .active(|a| a.opacity(0.8))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.jump_to_next_diagnostic(window, cx);
-                        }))
-                })
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .text_xs()
-                .font_family(FONT_MONO)
-                .text_color(rgba(diag_color))
-                .child(
-                    div()
-                        .w(px(5.5))
-                        .h(px(5.5))
-                        .rounded_full()
-                        .bg(rgba(diag_color)),
-                )
-                .child(diag_label);
-
-            let input_chip_bar = (!wired_input_hints.is_empty()).then(|| {
-                let chips: Vec<_> = wired_input_hints
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, port)| {
-                        let port_for_click = port.clone();
-                        div()
-                            .id(SharedString::from(format!("code-port-chip-{idx}")))
-                            .h(px(22.0))
-                            .px(px(7.0))
-                            .rounded(px(5.0))
-                            .cursor_pointer()
-                            .bg(rgba(bg_inset()))
-                            .border_1()
-                            .border_color(rgba(border_subtle()))
-                            .hover(|s| {
-                                s.bg(rgba(bg_surface_hover()))
-                                    .border_color(rgba(border_control()))
-                            })
-                            .active(|s| s.opacity(0.8))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .text_xs()
-                            .font_family(FONT_MONO)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.insert_input_port_snippet(&port_for_click, window, cx);
-                            }))
-                            .child(icon(StudioIcon::Plus, 10.0, text_muted()))
-                            .child(
-                                div()
-                                    .text_color(rgba(text_primary()))
-                                    .child(port.id.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_color(rgba(text_muted()))
-                                    .child(format!(":{}", port.type_name)),
-                            )
-                    })
-                    .collect();
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(text_muted()))
-                            .pr_1()
-                            .child("Inputs:"),
-                    )
-                    .children(chips)
-            });
-
-            panel = panel
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(rgba(text_secondary()))
-                                        .child(icon(StudioIcon::Code, 13.0, text_muted()))
-                                        .child("TypeScript"),
-                                )
-                                .child(diag_pill),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(
-                                    // Quick Fixes (Cmd+.)
-                                    div()
-                                        .id("code-btn-quickfix")
-                                        .w(px(24.0))
-                                        .h(px(24.0))
-                                        .rounded(px(5.0))
-                                        .cursor_pointer()
-                                        .border_1()
-                                        .border_color(if has_diags {
-                                            rgba(border_control())
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .bg(if has_diags {
-                                            rgba(bg_surface())
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .hover(|s| {
-                                            s.bg(rgba(bg_surface_hover()))
-                                                .border_color(rgba(border_strong()))
-                                        })
-                                        .active(|s| s.opacity(0.8))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.code_input.update(cx, |editor, cx| {
-                                                editor.focus(window, cx);
-                                            });
-                                            window.dispatch_action(
-                                                Box::new(ToggleCodeActions),
-                                                cx,
-                                            );
-                                        }))
-                                        .child(icon(
-                                            StudioIcon::Lightbulb,
-                                            13.0,
-                                            if has_diags {
-                                                semantic_warn()
-                                            } else {
-                                                text_muted()
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    // Auto-Format (Cmd+Shift+F)
-                                    div()
-                                        .id("code-btn-format")
-                                        .h(px(24.0))
-                                        .px(px(7.0))
-                                        .rounded(px(5.0))
-                                        .cursor_pointer()
-                                        .bg(rgba(bg_surface()))
-                                        .hover(|s| {
-                                            s.bg(rgba(bg_surface_hover()))
-                                                .border_color(rgba(border_strong()))
-                                        })
-                                        .active(|s| s.opacity(0.8))
-                                        .border_1()
-                                        .border_color(rgba(border_control()))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .text_xs()
-                                        .text_color(rgba(text_secondary()))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.format_active_code_editor(window, cx);
-                                        }))
-                                        .child(icon(StudioIcon::Wand, 12.0, text_secondary()))
-                                        .child("Format"),
-                                )
-                                .child(
-                                    // Soft Wrap icon toggle
-                                    div()
-                                        .id("code-btn-wrap")
-                                        .w(px(24.0))
-                                        .h(px(24.0))
-                                        .rounded(px(5.0))
-                                        .cursor_pointer()
-                                        .bg(if wrap_on {
-                                            rgba(bg_surface_active())
-                                        } else {
-                                            rgba(bg_surface())
-                                        })
-                                        .hover(|s| {
-                                            s.bg(rgba(bg_surface_hover()))
-                                                .border_color(rgba(border_strong()))
-                                        })
-                                        .active(|s| s.opacity(0.8))
-                                        .border_1()
-                                        .border_color(if wrap_on {
-                                            rgba(border_active())
-                                        } else {
-                                            rgba(border_control())
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.editor_soft_wrap = !this.editor_soft_wrap;
-                                            let next = this.editor_soft_wrap;
-                                            this.code_input.update(cx, |editor, cx| {
-                                                editor.set_soft_wrap(next, window, cx);
-                                            });
-                                            cx.notify();
-                                        }))
-                                        .child(icon(
-                                            StudioIcon::WrapText,
-                                            13.0,
-                                            if wrap_on {
-                                                text_primary()
-                                            } else {
-                                                text_muted()
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    // Maximize / Restore editor pane
-                                    div()
-                                        .id("code-btn-wide")
-                                        .w(px(24.0))
-                                        .h(px(24.0))
-                                        .rounded(px(5.0))
-                                        .cursor_pointer()
-                                        .bg(if is_zoomed {
-                                            rgba(bg_surface_active())
-                                        } else {
-                                            rgba(bg_surface())
-                                        })
-                                        .hover(|s| {
-                                            s.bg(rgba(bg_surface_hover()))
-                                                .border_color(rgba(border_strong()))
-                                        })
-                                        .active(|s| s.opacity(0.8))
-                                        .border_1()
-                                        .border_color(if is_zoomed {
-                                            rgba(border_active())
-                                        } else {
-                                            rgba(border_control())
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.toggle_panel_zoom(
-                                                StudioPanelKind::Inspect,
-                                                window,
-                                                cx,
-                                            );
-                                        }))
-                                        .child(icon(
-                                            if is_zoomed {
-                                                StudioIcon::Minimize
-                                            } else {
-                                                StudioIcon::Maximize
-                                            },
-                                            12.5,
-                                            if is_zoomed {
-                                                text_primary()
-                                            } else {
-                                                text_secondary()
-                                            },
-                                        )),
-                                ),
-                        ),
-                )
-                .children(input_chip_bar)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h(px(240.0))
-                        .on_key_down(cx.listener(
-                            |this, event: &gpui::KeyDownEvent, window, cx| {
-                                let cmd = event.keystroke.modifiers.platform
-                                    || event.keystroke.modifiers.control;
-                                if !cmd {
-                                    return;
-                                }
-                                let key = event.keystroke.key.as_str();
-                                if key == "enter" {
-                                    cx.stop_propagation();
-                                    this.run_current_flow(window, cx);
-                                } else if key == "/" {
-                                    cx.stop_propagation();
-                                    this.toggle_active_code_comments(window, cx);
-                                } else if event.keystroke.modifiers.shift
-                                    && key.eq_ignore_ascii_case("f")
-                                {
-                                    cx.stop_propagation();
-                                    this.format_active_code_editor(window, cx);
-                                }
-                            },
-                        ))
-                        .child(Editor::new(&self.code_input).h_full()),
-                )
-                .child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(4.0))
-                        .bg(rgba(bg_inset()))
-                        .border_1()
-                        .border_color(rgba(border_subtle()))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .when(sig_hint.is_some(), |el| el.font_family(FONT_MONO))
-                                .text_color(if sig_hint.is_some() {
-                                    rgba(text_primary())
-                                } else {
-                                    rgba(text_muted())
-                                })
-                                .truncate()
-                                .child(sig_hint.unwrap_or_else(|| {
-                                    "Cmd+Enter Run • Cmd+Shift+F Format • Cmd+/ Comment • Cmd+. Fix • Cmd+Click Def"
-                                        .to_owned()
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .font_family(FONT_MONO)
-                                .text_color(rgba(text_muted()))
-                                .child(format!(
-                                    "Ln {}, Col {}",
-                                    cursor_pos.line + 1,
-                                    cursor_pos.character + 1
-                                )),
-                        ),
-                );
             }
         } else if matches!(node.node_type.as_str(), "output" | "preview" | "export") {
             if node.node_type != "export" {
@@ -8319,16 +9613,28 @@ impl Render for FlowStudioView {
                                     .child(SharedString::from(self.status.clone())),
                             ),
                     )
-                    .child(
-                        div()
+                    .child({
+                        let in_code = self.active_preset == Some(WorkspacePreset::Code);
+                        let mut hints = div()
                             .flex()
                             .items_center()
                             .gap(px(12.0))
-                            .flex_shrink_0()
-                            .child(kbd_hint("Space", "Pan"))
-                            .child(kbd_hint("F", "Frame"))
-                            .child(kbd_hint("⌘↵", "Run")),
-                    )
+                            .flex_shrink_0();
+                        if in_code {
+                            hints = hints
+                                .child(kbd_hint("⌘F", "Find"))
+                                .child(kbd_hint("⌘G", "Line"))
+                                .child(kbd_hint("⌘2", "Graph"))
+                                .child(kbd_hint("⌘↵", "Run"));
+                        } else {
+                            hints = hints
+                                .child(kbd_hint("Space", "Pan"))
+                                .child(kbd_hint("F", "Frame"))
+                                .child(kbd_hint("⌘1", "Code"))
+                                .child(kbd_hint("⌘↵", "Run"));
+                        }
+                        hints
+                    })
             })
             .children(add_palette)
             .children(examples_menu)

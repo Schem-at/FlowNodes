@@ -42,6 +42,8 @@ pub enum StudioIcon {
     Eye,
     Compass,
     PanelRight,
+    Search,
+    Hash,
 }
 
 impl StudioIcon {
@@ -79,6 +81,8 @@ impl StudioIcon {
             Self::Eye => "studio/eye.svg",
             Self::Compass => "studio/compass.svg",
             Self::PanelRight => "studio/panel-right.svg",
+            Self::Search => "studio/search.svg",
+            Self::Hash => "studio/hash.svg",
         }
     }
 
@@ -116,10 +120,12 @@ impl StudioIcon {
             Self::Eye => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>"##,
             Self::Compass => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>"##,
             Self::PanelRight => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/></svg>"##,
+            Self::Search => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>"##,
+            Self::Hash => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="20" y1="9" y2="9"/><line x1="4" x2="20" y1="15" y2="15"/><line x1="10" x2="8" y1="3" y2="21"/><line x1="16" x2="14" y1="3" y2="21"/></svg>"##,
         }
     }
 
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 34] = [
         Self::Undo,
         Self::Redo,
         Self::Plus,
@@ -152,6 +158,8 @@ impl StudioIcon {
         Self::Eye,
         Self::Compass,
         Self::PanelRight,
+        Self::Search,
+        Self::Hash,
     ];
 }
 

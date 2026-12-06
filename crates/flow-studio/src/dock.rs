@@ -32,6 +32,7 @@ use crate::theme::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StudioPanelKind {
     Graph,
+    Code,
     Inspect,
     Run,
 }
@@ -40,6 +41,7 @@ impl StudioPanelKind {
     pub const fn panel_name(self) -> &'static str {
         match self {
             Self::Graph => "flow.graph",
+            Self::Code => "flow.code",
             Self::Inspect => "flow.inspect",
             Self::Run => "flow.run",
         }
@@ -48,6 +50,7 @@ impl StudioPanelKind {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Graph => "Graph",
+            Self::Code => "Code",
             Self::Inspect => "Inspect",
             Self::Run => "Run & Outputs",
         }
@@ -56,20 +59,21 @@ impl StudioPanelKind {
     pub const fn closable(self) -> bool {
         match self {
             Self::Graph => false,
-            Self::Inspect | Self::Run => true,
+            Self::Code | Self::Inspect | Self::Run => true,
         }
     }
 
-    /// Graph hides its tab bar when it is the sole panel in its pane so the canvas
-    /// remains distraction-free; dropping another panel onto Graph still shows tabs
-    /// or creates a split.
+    /// Graph and Code hide the dock tab bar when alone in their pane (Graph stays distraction-free;
+    /// Code renders its own IDE script-tab and action bar flush at the top). When tabbed with
+    /// another panel (e.g. Code + Inspect in Studio/Split), the dock tab bar appears automatically.
     pub const fn hide_title_bar_when_alone(self) -> bool {
-        matches!(self, Self::Graph)
+        matches!(self, Self::Graph | Self::Code)
     }
 
     pub fn from_panel_name(name: &str) -> Option<Self> {
         match name {
             "flow.graph" => Some(Self::Graph),
+            "flow.code" => Some(Self::Code),
             "flow.inspect" => Some(Self::Inspect),
             "flow.run" => Some(Self::Run),
             _ => None,
@@ -80,20 +84,23 @@ impl StudioPanelKind {
 /// Built-in one-click workspace layout presets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspacePreset {
-    /// Classic: Graph on the left, tabbed `Inspect` / `Run & Outputs` on the right.
-    Default,
-    /// Stacked split: Graph on the left, `Run & Outputs` on top and `Inspect` below on the right.
-    Split,
-    /// Studio: Graph top-left, wide `Inspect` / code editor bottom-left, `Run & Outputs` on the right.
+    /// Code-first: full-height `Code` editor on the left, `Run & Outputs` (inputs + 3D view) on the right.
+    Code,
+    /// Studio: Graph top-left, tabbed `Code` / `Inspect` bottom-left, `Run & Outputs` on the right.
     Studio,
+    /// Graph-first: full-height Graph on the left, tabbed `Run & Outputs` / `Code` / `Inspect` on the right.
+    Default,
+    /// Stacked split: Graph on the left, `Run & Outputs` on top and tabbed `Code` / `Inspect` below on the right.
+    Split,
 }
 
 impl WorkspacePreset {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Default => "Tabbed",
-            Self::Split => "Split",
+            Self::Code => "Code",
             Self::Studio => "Studio",
+            Self::Default => "Graph",
+            Self::Split => "Split",
         }
     }
 }
@@ -103,6 +110,7 @@ impl WorkspacePreset {
 #[derive(Clone, Default)]
 pub struct PanelVisibility {
     pub graph: Rc<Cell<bool>>,
+    pub code: Rc<Cell<bool>>,
     pub inspect: Rc<Cell<bool>>,
     pub run: Rc<Cell<bool>>,
 }
@@ -111,6 +119,7 @@ impl PanelVisibility {
     pub fn flag(&self, kind: StudioPanelKind) -> Rc<Cell<bool>> {
         match kind {
             StudioPanelKind::Graph => self.graph.clone(),
+            StudioPanelKind::Code => self.code.clone(),
             StudioPanelKind::Inspect => self.inspect.clone(),
             StudioPanelKind::Run => self.run.clone(),
         }
@@ -119,6 +128,7 @@ impl PanelVisibility {
     pub fn is_visible(&self, kind: StudioPanelKind) -> bool {
         match kind {
             StudioPanelKind::Graph => self.graph.get(),
+            StudioPanelKind::Code => self.code.get(),
             StudioPanelKind::Inspect => self.inspect.get(),
             StudioPanelKind::Run => self.run.get(),
         }
@@ -269,6 +279,7 @@ impl Render for StudioContentPanel {
         };
         let kind = self.kind;
         let body = studio.update(cx, |studio, studio_cx| match kind {
+            StudioPanelKind::Code => studio.render_code_panel(studio_cx),
             StudioPanelKind::Inspect => studio.render_inspector_panel(studio_cx),
             StudioPanelKind::Run => studio.render_run_panel(studio_cx),
             StudioPanelKind::Graph => div().size_full().into_any_element(),
@@ -288,37 +299,51 @@ impl Render for StudioContentPanel {
 pub fn build_preset_layout(
     preset: WorkspacePreset,
     graph: &Entity<GraphDockPanel>,
+    code: &Entity<StudioContentPanel>,
     inspect: &Entity<StudioContentPanel>,
     run: &Entity<StudioContentPanel>,
 ) -> DockLayout {
     match preset {
+        WorkspacePreset::Code => DockLayout::h_split()
+            .child(DockLayout::tabs().panel(code.clone()), None)
+            .child(DockLayout::tabs().panel(run.clone()), Some(px(460.0))),
+        WorkspacePreset::Studio => DockLayout::h_split()
+            .child(
+                DockLayout::v_split()
+                    .child(DockLayout::tabs().panel(graph.clone()), None)
+                    .child(
+                        DockLayout::tabs()
+                            .panel(code.clone())
+                            .panel(inspect.clone())
+                            .active_index(0),
+                        Some(px(300.0)),
+                    ),
+                None,
+            )
+            .child(DockLayout::tabs().panel(run.clone()), Some(px(450.0))),
         WorkspacePreset::Default => DockLayout::h_split()
             .child(DockLayout::tabs().panel(graph.clone()), None)
             .child(
                 DockLayout::tabs()
-                    .panel(inspect.clone())
                     .panel(run.clone())
-                    .active_index(1),
-                Some(px(440.0)),
+                    .panel(code.clone())
+                    .panel(inspect.clone())
+                    .active_index(0),
+                Some(px(450.0)),
             ),
         WorkspacePreset::Split => DockLayout::h_split()
             .child(DockLayout::tabs().panel(graph.clone()), None)
             .child(
                 DockLayout::v_split()
                     .child(DockLayout::tabs().panel(run.clone()), None)
-                    .child(DockLayout::tabs().panel(inspect.clone()), None),
+                    .child(
+                        DockLayout::tabs()
+                            .panel(code.clone())
+                            .panel(inspect.clone())
+                            .active_index(0),
+                        None,
+                    ),
                 Some(px(460.0)),
-            ),
-        WorkspacePreset::Studio => DockLayout::h_split()
-            .child(
-                DockLayout::v_split()
-                    .child(DockLayout::tabs().panel(graph.clone()), None)
-                    .child(DockLayout::tabs().panel(inspect.clone()), Some(px(260.0))),
-                None,
-            )
-            .child(
-                DockLayout::tabs().panel(run.clone()),
-                Some(px(450.0)),
             ),
     }
 }
@@ -385,6 +410,7 @@ fn panel_display_title(panel: &std::sync::Arc<dyn BasePanelView>, cx: &App) -> S
 
 fn panel_icon(panel: &std::sync::Arc<dyn BasePanelView>, cx: &App) -> StudioIcon {
     match StudioPanelKind::from_panel_name(panel.panel_name(cx)) {
+        Some(StudioPanelKind::Code) => StudioIcon::Code,
         Some(StudioPanelKind::Inspect) => StudioIcon::Sliders,
         Some(StudioPanelKind::Run) => StudioIcon::Terminal,
         Some(StudioPanelKind::Graph) | None => StudioIcon::Layers,

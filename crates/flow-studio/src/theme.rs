@@ -405,6 +405,25 @@ pub fn set_theme(mode: StudioThemeMode, overrides: Option<&Map<String, Value>>) 
     pal
 }
 
+/// Build a `gpui_component` syntax & editor highlight theme matched to the active
+/// OpenSchematic Artisan palette (both Dark and Light modes).
+pub fn build_highlight_theme(
+    pal: &StudioPalette,
+) -> std::sync::Arc<gpui_component::highlighter::HighlightTheme> {
+    let base = match pal.mode {
+        StudioThemeMode::Dark => gpui_component::highlighter::HighlightTheme::default_dark(),
+        StudioThemeMode::Light => gpui_component::highlighter::HighlightTheme::default_light(),
+    };
+    let mut ht = (*base).clone();
+    ht.style.editor_background = Some(rgba(pal.bg_panel).into());
+    ht.style.editor_gutter_background = Some(rgba(pal.bg_panel).into());
+    ht.style.editor_active_line = Some(rgba(pal.bg_surface).into());
+    ht.style.editor_foreground = Some(rgba(pal.text_primary).into());
+    ht.style.editor_line_number = Some(rgba(pal.text_muted).into());
+    ht.style.editor_active_line_number = Some(rgba(pal.text_primary).into());
+    std::sync::Arc::new(ht)
+}
+
 /// Render an OpenSchematic 1px dashed horizontal divider rule inside a tile/panel.
 pub fn dashed_rule(color_rgba: u32) -> AnyElement {
     let color: gpui::Hsla = rgba(color_rgba).into();
