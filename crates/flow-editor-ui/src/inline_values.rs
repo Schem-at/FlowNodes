@@ -30,12 +30,13 @@ use gpui::{
 };
 use gpui_component::input::{EditorState, Input, InputState, RopeExt as _};
 
-use crate::block_icons::render_block_thumbnail;
-use crate::catalog::{BlockEntry, PALETTE_PRESETS, catalog};
-use crate::item_icons::{
+use flow_editor_core::catalog::{BlockEntry, PALETTE_PRESETS, catalog};
+use flow_editor_core::item_catalog::{
     ItemCategory, MUSIC_DISCS, canonical_item_id, comparator_signal_for_slots, is_known_item_id,
-    pretty_item_label, render_item_thumbnail, search_items,
+    pretty_item_label, search_items,
 };
+
+use crate::icon_provider::{render_block_thumbnail, render_item_thumbnail};
 use crate::theme::{
     FONT_MONO, FONT_SANS, accent, accent_ink, accent_invert_bg, accent_invert_text, accent_soft,
     bg_app, bg_inset, bg_overlay, bg_panel, bg_surface, bg_surface_hover, border_active,
@@ -797,7 +798,7 @@ fn scan_container_call(
                 let filler = opts_arg
                     .and_then(|o| extract_js_string_prop(o, "signalItem"))
                     .unwrap_or_else(|| "minecraft:redstone".to_owned());
-                items = crate::item_icons::items_for_signal(slots, sig, &filler);
+                items = flow_editor_core::item_catalog::items_for_signal(slots, sig, &filler);
             }
         }
         "setFurnace" => {
@@ -1260,7 +1261,7 @@ fn scan_block_array(
     src: &str,
     open_idx: usize,
     start_line: usize,
-    cat: &crate::catalog::BlockCatalog,
+    cat: &flow_editor_core::catalog::BlockCatalog,
 ) -> Option<(usize, usize, InlineValueKind)> {
     let bytes = src.as_bytes();
     let len = bytes.len();
@@ -1429,7 +1430,7 @@ fn classify_block_string(
     quote_start: usize,
     raw: &str,
     quote: char,
-    cat: &crate::catalog::BlockCatalog,
+    cat: &flow_editor_core::catalog::BlockCatalog,
 ) -> Option<InlineValueKind> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 140 || trimmed.contains(char::is_whitespace) {
@@ -1476,7 +1477,7 @@ fn classify_block_string(
     };
 
     // Skip air variants so clearing voxels stays visually quiet.
-    if crate::catalog::BlockCatalog::is_air(&canonical_id) {
+    if flow_editor_core::catalog::BlockCatalog::is_air(&canonical_id) {
         return None;
     }
 

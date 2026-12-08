@@ -24,7 +24,7 @@ use gpui::{
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputState};
 
-use crate::block_icons::render_block_thumbnail;
+use crate::icon_provider::render_block_thumbnail;
 use crate::theme::{
     FONT_MONO, FONT_SANS, accent_ink, accent_invert_bg, accent_invert_text, accent_soft, bg_inset,
     bg_overlay, bg_panel, bg_surface, bg_surface_hover, border_active, border_control,
@@ -212,24 +212,6 @@ pub enum ReferenceModalAction {
     SelectGuideSection(&'static str),
 }
 
-/// Fetch and decode a host docs PNG image lazily on WASM. Returns `None` if offline or non-PNG.
-#[cfg(target_arch = "wasm32")]
-pub async fn fetch_doc_image_web(path: String) -> Option<(Arc<RenderImage>, u32, u32)> {
-    use wasm_bindgen::JsCast;
-    use wasm_bindgen_futures::JsFuture;
-
-    let win = web_sys::window()?;
-    let resp_val = JsFuture::from(win.fetch_with_str(&path)).await.ok()?;
-    let resp = resp_val.dyn_into::<web_sys::Response>().ok()?;
-    if !resp.ok() {
-        return None;
-    }
-    let buf_promise = resp.array_buffer().ok()?;
-    let buf = JsFuture::from(buf_promise).await.ok()?;
-    let bytes = js_sys::Uint8Array::new(&buf).to_vec();
-    decode_doc_image_bytes(&bytes)
-}
-
 /// Decode raw PNG/JPEG/WebP bytes into a GPUI `RenderImage` (downscaled if huge to stay light on memory).
 pub fn decode_doc_image_bytes(bytes: &[u8]) -> Option<(Arc<RenderImage>, u32, u32)> {
     let dyn_img = image::load_from_memory(bytes).ok()?;
@@ -240,7 +222,7 @@ pub fn decode_doc_image_bytes(bytes: &[u8]) -> Option<(Arc<RenderImage>, u32, u3
     };
     let rgba = resized.to_rgba8();
     let (w, h) = rgba.dimensions();
-    let render = crate::viewers::rgba_to_render_image(w, h, rgba.into_raw())?;
+    let render = crate::preview_provider::rgba_to_render_image(w, h, rgba.into_raw())?;
     Some((render, w, h))
 }
 

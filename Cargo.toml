@@ -4,6 +4,7 @@ members = [
     "crates/gpui-graph",
     "crates/flow-api-spec",
     "crates/flow-editor-core",
+    "crates/flow-editor-ui",
     "crates/flow-engine",
     "crates/flow-studio",
 ]

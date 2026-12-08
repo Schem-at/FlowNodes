@@ -852,6 +852,118 @@ impl SchematicModel {
     }
 }
 
+/// Website / desktop host plug-in implementing [`flow_editor_ui::PreviewProvider`] using
+/// `nucleation` + `schematic-mesher` (`wgpu` on native, WebGL2 on `wasm32`).
+///
+/// Lives in `flow-studio` so `flow-editor-core` and `flow-editor-ui` never link the mesher.
+#[derive(Default)]
+pub struct MesherPreviewProvider {
+    builds: std::sync::RwLock<std::collections::HashMap<flow_editor_core::preview::BuildId, Arc<SchematicModel>>>,
+}
+
+impl MesherPreviewProvider {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl flow_editor_ui::PreviewProvider for MesherPreviewProvider {
+    fn capabilities(&self) -> flow_editor_core::preview::PreviewCapabilities {
+        flow_editor_core::preview::PreviewCapabilities {
+            world_preview: false,
+            panel_images: true,
+            interactive_orbit: true,
+            y_slice: true,
+            first_person: true,
+        }
+    }
+
+    fn load_build(
+        &self,
+        build_id: flow_editor_core::preview::BuildId,
+        source: flow_editor_core::preview::BuildSource,
+    ) -> Result<flow_editor_core::preview::BuildSummary, flow_editor_core::preview::PreviewError> {
+        use flow_editor_core::preview::{BuildSource, BuildSummary, PreviewError};
+
+        let model = match source {
+            BuildSource::Bytes { bytes, format } => SchematicModel::from_bytes_with_hint(&bytes, &format)
+                .map_err(|e| PreviewError::Failed(e.to_string()))?,
+            #[cfg(not(target_arch = "wasm32"))]
+            BuildSource::ArtifactPath { path, format } => {
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| PreviewError::Failed(e.to_string()))?;
+                SchematicModel::from_bytes_with_hint(&bytes, &format)
+                    .map_err(|e| PreviewError::Failed(e.to_string()))?
+            }
+            #[cfg(target_arch = "wasm32")]
+            BuildSource::ArtifactPath { .. } => return Err(PreviewError::Unsupported),
+            BuildSource::HostHandle(_) => return Err(PreviewError::Unsupported),
+        };
+
+        let summary = BuildSummary {
+            dims: model.dims,
+            min_y: model.min_y,
+            voxel_count: model.voxel_count,
+            unique_blocks: model.unique_blocks,
+            palette_top: model.palette_top.clone(),
+        };
+        if let Ok(mut guard) = self.builds.write() {
+            guard.insert(build_id, Arc::new(model));
+        }
+        Ok(summary)
+    }
+
+    fn release_build(&self, build_id: flow_editor_core::preview::BuildId) {
+        if let Ok(mut guard) = self.builds.write() {
+            guard.remove(&build_id);
+        }
+    }
+
+    fn render_preview(
+        &self,
+        request: flow_editor_core::preview::PreviewRequest,
+    ) -> Result<flow_editor_ui::PreviewFrame, flow_editor_core::preview::PreviewError> {
+        use flow_editor_core::preview::{PreviewError, PreviewProjection};
+
+        let model = self
+            .builds
+            .read()
+            .ok()
+            .and_then(|g| g.get(&request.build_id).cloned())
+            .ok_or(PreviewError::NotFound(request.build_id))?;
+
+        let max_y = (model.dims[1] - 1).max(0);
+        let cam = CameraState {
+            yaw_deg: request.camera.yaw_deg,
+            pitch_deg: request.camera.pitch_deg,
+            zoom: request.camera.zoom,
+            y_slice: request.camera.y_slice.unwrap_or(max_y).clamp(0, max_y),
+            orthographic: request.camera.projection == PreviewProjection::Orthographic,
+            show_grid: request.camera.show_grid,
+            pan: request.camera.pan,
+            first_person: false,
+            fp_pos: [0.0; 3],
+            fp_speed: 12.0,
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let image = model
+            .render_image(&cam)
+            .ok_or_else(|| PreviewError::Failed("GPU renderer unavailable".into()))?;
+        #[cfg(target_arch = "wasm32")]
+        let image = model
+            .render_snapshot(&cam, request.width, request.height)
+            .ok_or_else(|| PreviewError::Failed("WebGL snapshot unavailable".into()))?;
+
+        Ok(flow_editor_ui::PreviewFrame {
+            request_id: request.request_id,
+            width: request.width,
+            height: request.height,
+            image,
+        })
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;

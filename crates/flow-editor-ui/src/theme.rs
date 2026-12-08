@@ -1,9 +1,11 @@
 //! Centralized OpenSchematic Artisan design tokens for `flow-studio` with runtime
 //! Dark / Light switching and host-supplied hex color overrides.
 
-use gpui::{AnyElement, IntoElement as _, PathBuilder, Styled as _, canvas, point, px, rgba};
+use gpui::{AnyElement, Hsla, IntoElement as _, PathBuilder, Styled as _, canvas, point, px, rgba};
+#[cfg(feature = "graph")]
 use gpui_graph::GraphTheme;
 use serde_json::{Map, Value};
+use std::cell::Cell;
 use std::sync::RwLock;
 
 // --- Typography (Open Mono everywhere, matching openschematic.org) ---
@@ -322,6 +324,71 @@ impl StudioPalette {
         if let Some(c) = get("nodeBorder") { self.node_border = Some(c); }
     }
 
+    /// Derive a [`StudioPalette`] from the active GPUI `gpui_component::Theme` (for example,
+    /// `panel-lib`'s `ScopedTheme` in OpenSchematic Dark or Light mode) without mutating global
+    /// application theme state.
+    pub fn from_gpui_theme(theme: &gpui_component::Theme) -> Self {
+        let mut pal = if theme.is_dark() {
+            Self::dark()
+        } else {
+            Self::light()
+        };
+        let to_u32 = |c: Hsla| -> Option<u32> {
+            let rgb = c.to_rgb();
+            if rgb.a <= 0.001 {
+                return None;
+            }
+            let r = (rgb.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+            let g = (rgb.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+            let b = (rgb.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+            let a = (rgb.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+            Some((r << 24) | (g << 16) | (b << 8) | a)
+        };
+        if let Some(bg) = to_u32(theme.background) {
+            pal.bg_panel = bg;
+            pal.bg_overlay = bg;
+        }
+        if let Some(sec) = to_u32(theme.secondary) {
+            pal.bg_surface = sec;
+            pal.bg_inset = sec;
+        }
+        if let Some(hov) = to_u32(theme.secondary_hover) {
+            pal.bg_surface_hover = hov;
+        }
+        if let Some(act) = to_u32(theme.secondary_active) {
+            pal.bg_surface_active = act;
+        }
+        if let Some(pop) = to_u32(theme.popover) {
+            pal.bg_overlay = pop;
+        }
+        if let Some(bdr) = to_u32(theme.border) {
+            pal.border_subtle = bdr;
+            pal.border_control = bdr;
+        }
+        if let Some(fg) = to_u32(theme.foreground) {
+            pal.text_primary = fg;
+        }
+        if let Some(mf) = to_u32(theme.muted_foreground) {
+            pal.text_muted = mf;
+        }
+        if let Some(acc) = to_u32(theme.primary) {
+            pal.accent = acc;
+            pal.accent_ink = acc;
+        }
+        if let Some(ok) = to_u32(theme.success) {
+            pal.semantic_ok = ok;
+        }
+        if let Some(warn) = to_u32(theme.warning) {
+            pal.semantic_warn = warn;
+        }
+        if let Some(err) = to_u32(theme.danger) {
+            pal.semantic_err = err;
+            pal.semantic_err_border = err;
+        }
+        pal
+    }
+
+    #[cfg(feature = "graph")]
     pub fn to_graph_theme(&self) -> GraphTheme {
         let mut gt = match self.mode {
             StudioThemeMode::Dark => GraphTheme::dark(),
@@ -375,7 +442,31 @@ pub fn parse_hex_rgba(raw: &str) -> Option<u32> {
 
 static ACTIVE_PALETTE: RwLock<StudioPalette> = RwLock::new(StudioPalette::dark());
 
+thread_local! {
+    static SCOPED_PALETTE: Cell<Option<StudioPalette>> = const { Cell::new(None) };
+}
+
+/// Scope a specific [`StudioPalette`] for the duration of `f` (e.g. inside an embeddable
+/// view's `render` method), allowing multiple panels with different `ScopedTheme`s to render
+/// concurrently without mutating global app state.
+pub fn with_palette<R>(pal: StudioPalette, f: impl FnOnce() -> R) -> R {
+    SCOPED_PALETTE.with(|cell| {
+        let prev = cell.replace(Some(pal));
+        struct Reset<'a>(&'a Cell<Option<StudioPalette>>, Option<StudioPalette>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.replace(self.1);
+            }
+        }
+        let _guard = Reset(cell, prev);
+        f()
+    })
+}
+
 pub fn current_palette() -> StudioPalette {
+    if let Some(scoped) = SCOPED_PALETTE.with(|cell| cell.get()) {
+        return scoped;
+    }
     ACTIVE_PALETTE
         .read()
         .map(|g| *g)

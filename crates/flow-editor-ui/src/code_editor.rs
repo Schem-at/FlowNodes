@@ -31,7 +31,7 @@ use lsp_types::{
     LocationLink, MarkupContent, MarkupKind, TextEdit, Uri,
 };
 
-use crate::catalog::catalog;
+use flow_editor_core::catalog::catalog;
 
 /// Metadata about a single input or output port on the currently selected code node.
 #[derive(Clone, Debug, Default)]
@@ -1587,7 +1587,7 @@ pub fn compute_completions_with_mode(
                 .unwrap_or(typed)
                 .to_ascii_lowercase();
             let has_ns = typed.starts_with("minecraft:");
-            let items: Vec<CompletionItem> = crate::item_icons::MUSIC_DISCS
+            let items: Vec<CompletionItem> = flow_editor_core::item_catalog::MUSIC_DISCS
                 .iter()
                 .enumerate()
                 .filter(|(_, (short, full))| {
@@ -1635,8 +1635,8 @@ pub fn compute_completions_with_mode(
         if looks_like_item_ctx && (explicit || typed.len() >= 1 || typed.starts_with("minecraft:")) {
             let has_ns = typed.starts_with("minecraft:");
             let clean_q = typed.strip_prefix("minecraft:").unwrap_or(typed);
-            let matches = crate::item_icons::search_items(
-                crate::item_icons::ItemCategory::All,
+            let matches = flow_editor_core::item_catalog::search_items(
+                flow_editor_core::item_catalog::ItemCategory::All,
                 clean_q,
                 32,
             );
@@ -1968,9 +1968,10 @@ pub fn compute_completions_with_mode(
     }
 
     // C2c: Indentation-aware verified Flow & JS/TS snippets with real tab stops
-    for snip in crate::snippets::FLOW_SNIPPETS {
-        if let Some(score) = crate::snippets::match_snippet_score(snip, &prefix_lower) {
-            let expanded = crate::snippets::expand_snippet_template(snip.body, 0, &line_indent);
+    for snip in flow_editor_core::snippets::FLOW_SNIPPETS {
+        if let Some(score) = flow_editor_core::snippets::match_snippet_score(snip, &prefix_lower) {
+            let expanded =
+                flow_editor_core::snippets::expand_snippet_template(snip.body, 0, &line_indent);
             let rank = match score {
                 0 => "0",
                 1 => "0b",
@@ -4426,8 +4427,8 @@ return { schematic: b };
         );
 
         // 3. Every snippet in FLOW_SNIPPETS formats cleanly & idempotently
-        for snip in crate::snippets::FLOW_SNIPPETS {
-            let exp = crate::snippets::expand_snippet_template(snip.body, 0, "");
+        for snip in flow_editor_core::snippets::FLOW_SNIPPETS {
+            let exp = flow_editor_core::snippets::expand_snippet_template(snip.body, 0, "");
             let fmt = try_format_flow_script(&exp.text).unwrap_or_else(|e| {
                 panic!("snippet `{}` failed format: {e}\n{}", snip.trigger, exp.text)
             });

@@ -27,8 +27,9 @@ use nucleation::blockpedia::{
 };
 use nucleation::building::BlockPalette;
 
-use crate::block_icons::render_block_thumbnail;
-use crate::catalog::{BlockEntry, canonical_block_id, catalog};
+use flow_editor_core::catalog::{BlockEntry, canonical_block_id, catalog};
+
+use crate::icon_provider::render_block_thumbnail;
 use crate::theme::{
     FONT_MONO, FONT_SANS, accent_ink, accent_invert_bg, accent_invert_text, accent_soft, bg_inset,
     bg_overlay, bg_panel, bg_surface, bg_surface_hover, border_active, border_control,
@@ -198,7 +199,7 @@ pub fn browse_blocks(
     let mut items: Vec<&'static BlockEntry> = cat
         .all()
         .iter()
-        .filter(|e| !crate::catalog::BlockCatalog::is_air(e.id) && category.matches(e))
+        .filter(|e| !flow_editor_core::catalog::BlockCatalog::is_air(e.id) && category.matches(e))
         .filter(|e| {
             // Keep creative-inventory browse focused on placeable building blocks
             !e.id.contains("command")

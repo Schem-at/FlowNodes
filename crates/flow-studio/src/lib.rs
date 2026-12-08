@@ -2,23 +2,40 @@ pub mod app;
 pub mod block_icons;
 pub use flow_editor_core::bundle;
 pub use flow_editor_core::catalog;
-pub mod code_editor;
-pub mod completion_popup;
-pub mod container_composer;
+pub use flow_editor_ui::code_editor;
+pub use flow_editor_ui::completion_popup;
+pub use flow_editor_ui::container_composer;
 pub mod dock;
 pub use flow_editor_core::flow_doc;
 pub mod host;
-pub mod icons;
-pub mod inline_values;
+pub use flow_editor_ui::icons;
+pub use flow_editor_ui::inline_values;
 pub mod item_icons;
 pub use flow_editor_core::node_focus;
-pub mod palette_composer;
+pub use flow_editor_ui::palette_composer;
 pub mod projection;
-pub mod reference_modal;
+pub use flow_editor_ui::reference_modal;
 pub mod runner;
 pub use flow_editor_core::snippets;
-pub mod theme;
+pub use flow_editor_ui::theme;
 pub mod viewers;
+
+/// Host icon provider backed by `flow-studio`'s dynamic `/pack.zip` block & item rasterizers.
+pub struct PackIconProvider;
+
+impl flow_editor_ui::IconProvider for PackIconProvider {
+    fn block_icon(&self, block_id: &str) -> Option<std::sync::Arc<gpui::RenderImage>> {
+        crate::block_icons::block_picture(block_id)
+    }
+
+    fn item_icon(&self, item_id: &str) -> Option<std::sync::Arc<gpui::RenderImage>> {
+        crate::item_icons::item_picture(item_id)
+    }
+}
+
+fn register_pack_icon_provider() {
+    flow_editor_ui::set_default_icon_provider(std::sync::Arc::new(PackIconProvider));
+}
 
 fn register_studio_fonts(cx: &mut gpui::App) {
     let fonts: Vec<std::borrow::Cow<'static, [u8]>> = vec![
@@ -50,6 +67,7 @@ fn register_studio_fonts(cx: &mut gpui::App) {
 }
 
 fn configure_studio_theme(cx: &mut gpui::App) {
+    register_pack_icon_provider();
     // Never auto-hide the mouse cursor on key presses (e.g. holding Space to pan
     // triggers key_char = Some(" ") key-repeats that otherwise make the hand cursor vanish).
     cx.set_cursor_hide_mode(gpui::CursorHideMode::Never);

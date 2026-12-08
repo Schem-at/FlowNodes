@@ -2883,7 +2883,7 @@ impl FlowStudioView {
                 let path_clone = path.clone();
                 cx.spawn(async move |this, cx| {
                     let loaded =
-                        crate::reference_modal::fetch_doc_image_web(path_clone.clone()).await;
+                        crate::host::fetch_doc_image_web(path_clone.clone()).await;
                     let _ = this.update(cx, |studio, cx| {
                         let entry = match loaded {
                             Some((image, width, height)) => DocImageEntry::Loaded {

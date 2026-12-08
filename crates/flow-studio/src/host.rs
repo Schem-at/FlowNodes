@@ -809,6 +809,26 @@ mod web_bridge {
     }
 }
 
+/// Fetch and decode a host docs PNG image lazily on WASM. Returns `None` if offline or non-PNG.
+#[cfg(target_arch = "wasm32")]
+pub async fn fetch_doc_image_web(
+    path: String,
+) -> Option<(std::sync::Arc<gpui::RenderImage>, u32, u32)> {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
+
+    let win = web_sys::window()?;
+    let resp_val = JsFuture::from(win.fetch_with_str(&path)).await.ok()?;
+    let resp = resp_val.dyn_into::<web_sys::Response>().ok()?;
+    if !resp.ok() {
+        return None;
+    }
+    let buf_promise = resp.array_buffer().ok()?;
+    let buf = JsFuture::from(buf_promise).await.ok()?;
+    let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+    crate::reference_modal::decode_doc_image_bytes(&bytes)
+}
+
 #[cfg(target_arch = "wasm32")]
 pub use web_bridge::{
     decode_run_result as web_decode_run_result, download_file,

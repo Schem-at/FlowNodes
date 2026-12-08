@@ -22,10 +22,12 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputState};
 
-use crate::item_icons::{
+use flow_editor_core::item_catalog::{
     ItemCategory, canonical_item_id, comparator_signal_for_slots, items_for_signal, max_stack_size,
-    pretty_item_label, render_item_thumbnail, search_items,
+    pretty_item_label, search_items,
 };
+
+use crate::icon_provider::render_item_thumbnail;
 use crate::theme::{
     FONT_MONO, FONT_SANS, accent_ink, accent_invert_bg, accent_invert_text, accent_soft, bg_inset,
     bg_overlay, bg_panel, bg_surface, bg_surface_hover, border_active, border_control,

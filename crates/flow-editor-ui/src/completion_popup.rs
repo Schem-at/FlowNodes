@@ -26,9 +26,10 @@ use gpui::{
 use gpui_component::input::{EditorState, PrepaintCaretGeometry};
 use lsp_types::{CompletionItem, CompletionItemKind, Documentation};
 
-use crate::block_icons::render_block_thumbnail;
-use crate::catalog::catalog;
-use crate::item_icons::{max_stack_size, pretty_item_label, render_item_thumbnail};
+use flow_editor_core::catalog::catalog;
+use flow_editor_core::item_catalog::{max_stack_size, pretty_item_label};
+
+use crate::icon_provider::{render_block_thumbnail, render_item_thumbnail};
 use crate::theme::{
     FONT_MONO, FONT_SANS, accent, accent_ink, bg_app, bg_overlay, bg_panel, bg_surface,
     bg_surface_active, bg_surface_hover, border_strong, border_subtle, current_palette,

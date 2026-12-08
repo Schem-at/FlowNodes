@@ -8,7 +8,6 @@ pub mod webgl_viewport;
 
 use anyhow::Result;
 use gpui::RenderImage;
-use image::{Frame, RgbaImage};
 use serde_json::Value;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
@@ -18,19 +17,7 @@ use crate::viewers::grid::DecodedGrid;
 use crate::viewers::image_viewer::DecodedImage;
 use crate::viewers::schematic::SchematicModel;
 
-/// Convert a tight RGBA8 buffer (`width * height * 4`) into a GPUI `Arc<RenderImage>`.
-///
-/// GPUI's Metal/Blade `RenderImage` expects BGRA byte order, so we swap R and B channels here once.
-pub fn rgba_to_render_image(width: u32, height: u32, mut rgba: Vec<u8>) -> Option<Arc<RenderImage>> {
-    if width == 0 || height == 0 || rgba.len() != (width as usize * height as usize * 4) {
-        return None;
-    }
-    for px in rgba.as_chunks_mut::<4>().0 {
-        px.swap(0, 2); // RGBA -> BGRA
-    }
-    let img = RgbaImage::from_raw(width, height, rgba)?;
-    Some(Arc::new(RenderImage::new(vec![Frame::new(img)])))
-}
+pub use flow_editor_ui::rgba_to_render_image;
 
 /// Typed, pre-decoded live viewer payload for flow outputs, trace nodes, and file inputs.
 #[derive(Clone)]
