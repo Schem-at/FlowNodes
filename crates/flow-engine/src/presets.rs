@@ -11,12 +11,16 @@
 use crate::doc::FlowNode;
 use crate::error::{FlowError, RunGuard};
 use crate::export::preset_to_palette;
+use crate::guarded::{
+    grid_blur_guarded, grid_erode_guarded, grid_from_field_guarded, grid_to_biomes_guarded,
+    voxelize_field_guarded,
+};
 use crate::value::{normalize_block_id, FlowValue, RgbaImage};
 use indexmap::IndexMap;
 use nucleation::blockpedia::ExtendedColorData;
 use nucleation::building::{GradientStop, InterpolationSpace};
 use nucleation::grid::{BiomeRule, Grid2D, GridColormap};
-use nucleation::sdf::{auto_bounds_with_limits, Channel, Field, Material, VoxelPipeline};
+use nucleation::sdf::{Channel, Field, Material, VoxelPipeline};
 use nucleation::{BlockState, UniversalSchematic};
 use std::sync::Arc;
 
@@ -270,9 +274,6 @@ fn exec_field_voxelize(
         .get("field")
         .and_then(FlowValue::as_field)
         .ok_or_else(|| FlowError::script("field-voxelize requires a Field input"))?;
-    if let Ok(bounds) = auto_bounds_with_limits(field, guard.sdf_limits()) {
-        guard.check_sdf_volume(bounds.min, bounds.max)?;
-    }
     let mat = if let Some(m) = inputs.get("material").and_then(FlowValue::as_material) {
         m.as_ref().clone()
     } else {
@@ -280,11 +281,8 @@ fn exec_field_voxelize(
         Material::solid(block)
     };
     let pipe = VoxelPipeline::new(field.as_ref().clone(), mat);
-    let schem = pipe
-        .to_schematic_with_limits(None, "Shape", guard.sdf_limits())
-        .map_err(FlowError::script)?;
+    let schem = voxelize_field_guarded(&pipe, None, "Shape", false, guard)?;
     let blocks = schem.total_blocks().max(0) as usize;
-    guard.check_blocks(blocks)?;
     let mut out = IndexMap::with_capacity(2);
     out.insert("schematic".to_owned(), FlowValue::Schematic(Arc::new(schem)));
     out.insert("blocks".to_owned(), FlowValue::Number(blocks as f64));
@@ -359,14 +357,11 @@ fn exec_grid_noise(
     guard: &RunGuard,
 ) -> Result<IndexMap<String, FlowValue>, FlowError> {
     let s = get_f64(inputs, "size", 64.0).round().max(16.0) as usize;
-    guard.check_grid_dims(s, s)?;
     let scale = get_f64(inputs, "scale", 0.045).max(0.005) as f32;
     let octaves = get_f64(inputs, "octaves", 4.0).round().max(1.0) as u32;
     let seed = get_f64(inputs, "seed", 42.0).round() as i32;
     let f = Field::perlin_fbm2(scale, seed, octaves).map_err(|e| FlowError::script(e.to_string()))?;
-    let grid = Grid2D::from_field(&f, 0.0, 0.0, s, s, 0.0, 1.0)
-        .map_err(FlowError::script)?
-        .normalize();
+    let grid = grid_from_field_guarded(&f, 0.0, 0.0, s, s, 0.0, 1.0, guard)?.normalize();
     guard.check()?;
     Ok(single("grid", FlowValue::Grid(Arc::new(grid))))
 }
@@ -459,21 +454,14 @@ fn exec_grid_erode(
         .get("grid")
         .and_then(FlowValue::as_grid)
         .ok_or_else(|| FlowError::script("grid-erode requires a Grid2D input"))?;
-    guard.check_grid_dims(src.width(), src.height())?;
     let iters = get_f64(inputs, "iterations", 18.0).round().max(0.0) as u32;
     if iters == 0 {
         return Ok(single("grid", FlowValue::Grid(Arc::clone(src))));
     }
     let talus = get_f64(inputs, "talus", 0.03) as f32;
     let rate = get_f64(inputs, "rate", 0.25) as f32;
-    let mut g = src.as_ref().clone();
-    let mut remaining = iters;
-    while remaining > 0 {
-        guard.check()?;
-        let step = remaining.min(4);
-        g = g.erode(step, talus, rate);
-        remaining -= step;
-    }
+    let g = grid_erode_guarded(src, iters, talus, rate, guard)?;
+    guard.check()?;
     Ok(single("grid", FlowValue::Grid(Arc::new(g.normalize()))))
 }
 
@@ -485,14 +473,14 @@ fn exec_grid_filter(
         .get("grid")
         .and_then(FlowValue::as_grid)
         .ok_or_else(|| FlowError::script("grid-filter requires a Grid2D input"))?;
-    guard.check_grid_dims(src.width(), src.height())?;
     let blur = get_f64(inputs, "blur", 0.0).round().max(0.0) as u32;
     let terrace = get_f64(inputs, "terrace_steps", 0.0).round().max(0.0) as u32;
-    let mut g = src.as_ref().clone();
-    if blur > 0 {
-        guard.check()?;
-        g = g.blur(blur);
-    }
+    let mut g = if blur > 0 {
+        grid_blur_guarded(src, blur, guard)?
+    } else {
+        guard.check_grid_dims(src.width(), src.height())?;
+        src.as_ref().clone()
+    };
     if terrace > 1 {
         guard.check()?;
         g = g.terrace(terrace);
@@ -614,10 +602,16 @@ fn exec_grid_to_terrain(
         },
     ];
 
-    let schem = elev
-        .to_schematic_biomes(moist, amp as f32, 0, water_y, "minecraft:water", &rules)
-        .map_err(FlowError::script)?;
-    guard.check_blocks(schem.total_blocks().max(0) as usize)?;
+    let schem = grid_to_biomes_guarded(
+        elev,
+        moist,
+        amp as f32,
+        0,
+        water_y,
+        "minecraft:water",
+        &rules,
+        guard,
+    )?;
     guard.reserve_host_bytes(cells.saturating_mul(4))?;
     let rgba = elev.to_rgba_bytes(GridColormap::Terrain);
     let map = RgbaImage::from_rgba(elev.width() as u32, elev.height() as u32, rgba);
@@ -630,28 +624,68 @@ fn exec_grid_to_terrain(
 
 // ── Builds & Math ───────────────────────────────────────────────────────────
 
-fn paste_into(
+fn paste_into_guarded(
     dst: &mut UniversalSchematic,
     src: &UniversalSchematic,
     dx: i32,
     dy: i32,
     dz: i32,
     skip_air: bool,
-) -> Result<(), String> {
+    guard: &RunGuard,
+) -> Result<(), FlowError> {
+    guard.check()?;
     let Some(bounds) = src.get_content_bounds() else {
         return Ok(());
     };
+    let paste_min = (
+        bounds.min.0.saturating_add(dx),
+        bounds.min.1.saturating_add(dy),
+        bounds.min.2.saturating_add(dz),
+    );
+    let paste_max = (
+        bounds.max.0.saturating_add(dx),
+        bounds.max.1.saturating_add(dy),
+        bounds.max.2.saturating_add(dz),
+    );
+    let dst_blocks = dst.total_blocks().max(0) as usize;
+    let src_blocks = src.total_blocks().max(0) as usize;
+    let (new_min, new_max) = if let Some(db) = dst.get_content_bounds() {
+        (
+            (
+                db.min.0.min(paste_min.0),
+                db.min.1.min(paste_min.1),
+                db.min.2.min(paste_min.2),
+            ),
+            (
+                db.max.0.max(paste_max.0),
+                db.max.1.max(paste_max.1),
+                db.max.2.max(paste_max.2),
+            ),
+        )
+    } else {
+        (paste_min, paste_max)
+    };
+    let prev_bytes = RunGuard::estimate_schematic_bytes(dst);
+    let next_bytes = RunGuard::estimate_region_storage_bytes(
+        new_min,
+        new_max,
+        dst_blocks.saturating_add(src_blocks),
+    )
+    .ok_or_else(|| guard.trip(FlowError::memory_limit("Pasted schematic bounds overflow")))?;
+    let delta = next_bytes.saturating_sub(prev_bytes).max(src_blocks.saturating_mul(4));
+    if delta > 0 {
+        guard.reserve_host_bytes(delta)?;
+    }
+
     let excluded = if skip_air {
         vec![BlockState::new("minecraft:air")]
     } else {
         Vec::new()
     };
-    dst.stamp_box(
-        src,
-        &bounds,
-        (bounds.min.0 + dx, bounds.min.1 + dy, bounds.min.2 + dz),
-        &excluded,
-    )
+    dst.stamp_box(src, &bounds, paste_min, &excluded)
+        .map_err(FlowError::script)?;
+    guard.check_blocks(dst.total_blocks().max(0) as usize)?;
+    Ok(())
 }
 
 fn exec_build_paste(
@@ -661,13 +695,13 @@ fn exec_build_paste(
     guard.check()?;
     let mut out = UniversalSchematic::new("Combined".to_owned());
     if let Some(base) = inputs.get("base").and_then(FlowValue::as_schematic) {
-        paste_into(&mut out, base, 0, 0, 0, true).map_err(FlowError::script)?;
+        paste_into_guarded(&mut out, base, 0, 0, 0, true, guard)?;
     }
     if let Some(overlay) = inputs.get("overlay").and_then(FlowValue::as_schematic) {
         let x = get_f64(inputs, "x", 0.0).round() as i32;
         let y = get_f64(inputs, "y", 0.0).round() as i32;
         let z = get_f64(inputs, "z", 0.0).round() as i32;
-        paste_into(&mut out, overlay, x, y, z, true).map_err(FlowError::script)?;
+        paste_into_guarded(&mut out, overlay, x, y, z, true, guard)?;
     }
     guard.check_blocks(out.total_blocks().max(0) as usize)?;
     Ok(single("schematic", FlowValue::Schematic(Arc::new(out))))
@@ -680,16 +714,19 @@ fn exec_build_transform(
     guard.check()?;
     let mut out = UniversalSchematic::new("Transformed".to_owned());
     if let Some(src) = inputs.get("schematic").and_then(FlowValue::as_schematic) {
-        paste_into(&mut out, src, 0, 0, 0, true).map_err(FlowError::script)?;
+        paste_into_guarded(&mut out, src, 0, 0, 0, true, guard)?;
     }
     let deg = get_f64(inputs, "rotate_y", 0.0).round() as i32;
     if deg != 0 {
+        guard.check()?;
         out.rotate_schematic_y(deg).map_err(FlowError::script)?;
     }
     if get_bool(inputs, "flip_x", false) {
+        guard.check()?;
         out.flip_schematic_x().map_err(FlowError::script)?;
     }
     if get_bool(inputs, "flip_z", false) {
+        guard.check()?;
         out.flip_schematic_z().map_err(FlowError::script)?;
     }
     guard.check_blocks(out.total_blocks().max(0) as usize)?;
@@ -703,7 +740,7 @@ fn exec_build_replace(
     guard.check()?;
     let mut out = UniversalSchematic::new("Replaced".to_owned());
     if let Some(src) = inputs.get("schematic").and_then(FlowValue::as_schematic) {
-        paste_into(&mut out, src, 0, 0, 0, true).map_err(FlowError::script)?;
+        paste_into_guarded(&mut out, src, 0, 0, 0, true, guard)?;
         let from = normalize_block_id(get_str(inputs, "from", "minecraft:stone"));
         let to = normalize_block_id(get_str(inputs, "to", "minecraft:deepslate_bricks"));
         let to_state = BlockState::from_block_string(&to).unwrap_or_else(|_| BlockState::new(to));

@@ -6,7 +6,10 @@
 use crate::doc::FlowDocument;
 use crate::engine::{EngineOptions, FlowEngine};
 use crate::error::{ErrorCode, FlowError};
-use crate::export::export_value;
+use crate::export::{
+    export_value, export_value_for_data_version, resolve_minecraft_data_version,
+    validate_minecraft_data_version,
+};
 use crate::value::FlowValue;
 use base64::Engine as _;
 use serde::Deserialize;
@@ -15,7 +18,7 @@ use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 
-type FfiLimitsKey = (usize, u64, usize, usize, usize, usize, usize);
+type FfiLimitsKey = (usize, u64, usize, usize, usize, usize, usize, Option<i32>);
 
 struct CachedFfiEngine {
     flow_id: Option<String>,
@@ -32,6 +35,7 @@ fn limits_key_for(opts: &EngineOptions) -> FfiLimitsKey {
         opts.max_memory_bytes,
         opts.max_stack_bytes,
         opts.max_node_executions,
+        opts.target_data_version,
     )
 }
 
@@ -71,6 +75,13 @@ struct FfiOptions {
     validate_inputs: Option<bool>,
     #[serde(default)]
     trace: Option<bool>,
+    /// Target Minecraft Java data version integer for exported schematics (e.g. `4189` for 1.21.4).
+    #[serde(default)]
+    target_data_version: Option<i32>,
+    /// Target Minecraft Java release string for exported schematics (e.g. `"1.21.4"`).
+    /// Used when `target_data_version` is omitted.
+    #[serde(default)]
+    target_mc_version: Option<String>,
     /// When true, encode output schematics (`.schem`), images (`.png`), grids (`.ngrd`),
     /// raw bytes, and artifacts as base64 in the top-level `"artifacts"` map.
     #[serde(default)]
@@ -78,7 +89,7 @@ struct FfiOptions {
 }
 
 impl FfiOptions {
-    fn to_engine_options(&self) -> EngineOptions {
+    fn to_engine_options(&self) -> Result<EngineOptions, FlowError> {
         let mut opts = EngineOptions::default();
         if let Some(v) = self.timeout_ms {
             opts.timeout_ms = v;
@@ -125,7 +136,14 @@ impl FfiOptions {
         if let Some(v) = self.trace {
             opts.trace = v;
         }
-        opts
+        if let Some(dv) = self.target_data_version {
+            opts.target_data_version =
+                Some(validate_minecraft_data_version(dv).map_err(FlowError::export)?);
+        } else if let Some(ref ver) = self.target_mc_version {
+            opts.target_data_version =
+                Some(resolve_minecraft_data_version(ver).map_err(FlowError::export)?);
+        }
+        Ok(opts)
     }
 }
 
@@ -196,8 +214,9 @@ pub unsafe extern "C" fn flow_engine_run_with_options_json(
 
         let doc = FlowDocument::from_json_str(flow_str)
             .map_err(|e| FlowError::invalid_graph(format!("invalid Flow document JSON: {e}")))?;
-        let engine_opts = ffi_opts.to_engine_options();
+        let engine_opts = ffi_opts.to_engine_options()?;
         let max_art_bytes = engine_opts.max_artifact_bytes;
+        let target_dv = engine_opts.target_data_version;
         let use_cache = engine_opts.use_cache;
         let doc_id = doc.id.clone();
         let limits_key = limits_key_for(&engine_opts);
@@ -271,7 +290,8 @@ pub unsafe extern "C" fn flow_engine_run_with_options_json(
                             );
                         }
                         FlowValue::Schematic(_) => {
-                            let art = export_value(v, "schem", k).map_err(FlowError::export)?;
+                            let art = export_value_for_data_version(v, "schem", k, target_dv)
+                                .map_err(FlowError::export)?;
                             if art.data.len() > max_art_bytes {
                                 return Err(FlowError::output_too_large(format!(
                                     "Output '{k}' ({} bytes) exceeds max_artifact_bytes ({max_art_bytes})",

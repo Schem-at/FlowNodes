@@ -3,7 +3,10 @@
 //! Usage:
 //!   flow-run <flow.json> [--inputs '{"size": 64}'] [--out-dir ./out] [--bench N] [--no-cache] [--no-native-presets] [--trace]
 
-use flow_engine::{export_value, EngineOptions, FlowDocument, FlowEngine, FlowValue};
+use flow_engine::{
+    export_value, export_value_for_data_version, resolve_minecraft_data_version, EngineOptions,
+    FlowDocument, FlowEngine, FlowValue,
+};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
@@ -18,7 +21,7 @@ fn run_cli() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "Usage: flow-run <flow.json> [--inputs '{{...}}'] [--out-dir <dir>] [--bench <N>] [--no-cache] [--no-native-presets] [--timeout-ms <ms>] [--trace]"
+            "Usage: flow-run <flow.json> [--inputs '{{...}}'] [--out-dir <dir>] [--mc-version <ver>] [--data-version <int>] [--bench <N>] [--no-cache] [--no-native-presets] [--timeout-ms <ms>] [--trace]"
         );
         return Ok(());
     }
@@ -63,6 +66,22 @@ fn run_cli() -> Result<(), String> {
                     .ok_or_else(|| "--timeout-ms requires milliseconds".to_owned())?
                     .parse::<u64>()
                     .map_err(|e| format!("invalid --timeout-ms: {e}"))?;
+            }
+            "--mc-version" => {
+                i += 1;
+                let ver = args
+                    .get(i)
+                    .ok_or_else(|| "--mc-version requires a Minecraft version (e.g. 1.21.4)".to_owned())?;
+                opts.target_data_version = Some(resolve_minecraft_data_version(ver)?);
+            }
+            "--data-version" => {
+                i += 1;
+                let dv = args
+                    .get(i)
+                    .ok_or_else(|| "--data-version requires an integer data version".to_owned())?
+                    .parse::<i32>()
+                    .map_err(|e| format!("invalid --data-version: {e}"))?;
+                opts.target_data_version = Some(dv);
             }
             "--no-cache" => opts.use_cache = false,
             "--no-native-presets" => opts.use_native_presets = false,
@@ -147,7 +166,8 @@ fn run_cli() -> Result<(), String> {
             let safe = k.replace(['/', '\\', ' '], "_");
             match v {
                 FlowValue::Schematic(_) => {
-                    let art = export_value(v, "schem", &safe)?;
+                    let art =
+                        export_value_for_data_version(v, "schem", &safe, opts.target_data_version)?;
                     std::fs::write(dir.join(&art.filename), &art.data)
                         .map_err(|e| e.to_string())?;
                 }

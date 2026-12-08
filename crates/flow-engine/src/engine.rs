@@ -4,7 +4,10 @@
 
 use crate::doc::{FlowDocument, FlowEdge, FlowNode};
 use crate::error::{FlowError, RunGuard};
-use crate::export::{decode_image_bytes, export_value};
+use crate::export::{
+    decode_image_bytes_guarded, export_value_for_data_version, resolve_minecraft_data_version,
+    validate_minecraft_data_version,
+};
 use crate::js::{JsRuntime, SandboxLimits};
 use crate::presets::try_execute_native_preset;
 use crate::providers::{DefaultHostProviders, HostProviders, LogEntry, ProgressEvent};
@@ -60,6 +63,19 @@ pub struct EngineOptions {
     pub validate_inputs: bool,
     /// Record per-node trace entries including bounded value summaries (default: true).
     pub trace: bool,
+    /// Optional target Minecraft Java data version for exported schematics (e.g. `Some(4189)`
+    /// for 1.21.4). When `None` (default), Nucleation's default canonical export is unchanged.
+    pub target_data_version: Option<i32>,
+}
+
+impl EngineOptions {
+    /// Set `target_data_version` from a Minecraft Java release string (e.g. `"1.21.4"`) or
+    /// integer data version string (e.g. `"4189"`).
+    pub fn with_target_mc_version(mut self, version: &str) -> Result<Self, FlowError> {
+        self.target_data_version =
+            Some(resolve_minecraft_data_version(version).map_err(FlowError::export)?);
+        Ok(self)
+    }
 }
 
 impl Default for EngineOptions {
@@ -82,6 +98,7 @@ impl Default for EngineOptions {
             use_native_presets: true,
             validate_inputs: true,
             trace: true,
+            target_data_version: None,
         }
     }
 }
@@ -262,17 +279,27 @@ impl FlowEngine {
     }
 
     fn make_run_guard(&self) -> Arc<RunGuard> {
-        Arc::new(RunGuard::new(
-            self.options.timeout_ms,
-            self.options.cancel.clone(),
-            self.options.max_blocks_per_build,
-            self.options.max_grid_cells,
-            self.options.max_artifact_bytes,
-            self.options.max_total_host_bytes,
-            self.options.max_asset_bytes,
-            self.options.max_node_executions,
+        Arc::new(
+            RunGuard::new(
+                self.options.timeout_ms,
+                self.options.cancel.clone(),
+                self.options.max_blocks_per_build,
+                self.options.max_grid_cells,
+                self.options.max_artifact_bytes,
+                self.options.max_total_host_bytes,
+                self.options.max_asset_bytes,
+                self.options.max_node_executions,
+            )
+            .with_sdf_sample_volume(self.options.max_sdf_sample_volume)
+            .with_target_data_version(self.options.target_data_version),
         )
-        .with_sdf_sample_volume(self.options.max_sdf_sample_volume))
+    }
+
+    fn validate_options(&self) -> Result<(), FlowError> {
+        if let Some(dv) = self.options.target_data_version {
+            validate_minecraft_data_version(dv).map_err(FlowError::export)?;
+        }
+        Ok(())
     }
 
     /// Execute a Format 3 `FlowDocument` with JSON inputs.
@@ -282,6 +309,7 @@ impl FlowEngine {
         raw_inputs: &Map<String, Value>,
     ) -> Result<ExecutionResult, FlowError> {
         let total_start = Instant::now();
+        self.validate_options()?;
         let _ = self.default_providers.take_logs();
         let _ = self.default_providers.take_progress();
         let guard = self.make_run_guard();
@@ -309,7 +337,7 @@ impl FlowEngine {
         let mut pointer_tokens: HashMap<usize, u64> = HashMap::new();
 
         let run_start = Instant::now();
-        let outputs = self.execute_graph(
+        let mut outputs = self.execute_graph(
             doc,
             &external_inputs,
             &guard,
@@ -318,6 +346,9 @@ impl FlowEngine {
             &mut pointer_tokens,
             0,
         )?;
+        if let Some(dv) = self.options.target_data_version {
+            convert_outputs_for_data_version(&mut outputs, dv, &guard)?;
+        }
         stats.run_ms = run_start.elapsed().as_secs_f64() * 1000.0;
         stats.total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
         stats.host_bytes_used = guard.host_bytes_used();
@@ -339,6 +370,7 @@ impl FlowEngine {
         inputs: &IndexMap<String, FlowValue>,
     ) -> Result<ExecutionResult, FlowError> {
         let total_start = Instant::now();
+        self.validate_options()?;
         let _ = self.default_providers.take_logs();
         let _ = self.default_providers.take_progress();
         let guard = self.make_run_guard();
@@ -349,7 +381,7 @@ impl FlowEngine {
         let mut pointer_tokens: HashMap<usize, u64> = HashMap::new();
 
         let run_start = Instant::now();
-        let outputs = self.execute_graph(
+        let mut outputs = self.execute_graph(
             doc,
             inputs,
             &guard,
@@ -358,6 +390,9 @@ impl FlowEngine {
             &mut pointer_tokens,
             0,
         )?;
+        if let Some(dv) = self.options.target_data_version {
+            convert_outputs_for_data_version(&mut outputs, dv, &guard)?;
+        }
         stats.run_ms = run_start.elapsed().as_secs_f64() * 1000.0;
         stats.total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
         stats.host_bytes_used = guard.host_bytes_used();
@@ -695,7 +730,12 @@ impl FlowEngine {
                             .data_str("filename")
                             .or_else(|| node.data_str("label"))
                             .unwrap_or(&node.id);
-                        let art = export_value(&val, fmt, stem).map_err(FlowError::export)?;
+                        let target_dv = match self.options.target_data_version {
+                            Some(dv) => Some(dv),
+                            None => node_target_data_version(node)?,
+                        };
+                        let art = export_value_for_data_version(&val, fmt, stem, target_dv)
+                            .map_err(FlowError::export)?;
                         guard.check_artifact_bytes(art.data.len())?;
                         guard.reserve_host_bytes(art.data.len())?;
                         let mut m = IndexMap::with_capacity(2);
@@ -714,7 +754,13 @@ impl FlowEngine {
                             || code.contains("Schemati.");
 
                         let cache_key = if self.options.use_cache && !non_det {
-                            compute_node_cache_key(&node.id, code, &in_map, pointer_tokens)
+                            compute_node_cache_key(
+                                &node.id,
+                                code,
+                                &in_map,
+                                pointer_tokens,
+                                self.options.target_data_version,
+                            )
                         } else {
                             None
                         };
@@ -1040,12 +1086,17 @@ fn eval_asset_node(
             let schem = lock
                 .read_bounded(&bytes, &limits)
                 .map_err(|e| FlowError::asset(format!("bounded schematic decode failed: {e}")))?;
-            guard.check_blocks(schem.total_blocks().max(0) as usize)?;
+            guard.check_and_charge_schematic(&schem)?;
             FlowValue::Schematic(Arc::new(schem))
         }
         "image" | "png" => {
-            let img = decode_image_bytes(&bytes, None).map_err(FlowError::asset)?;
-            guard.check_grid_dims(img.width as usize, img.height as usize)?;
+            let img = decode_image_bytes_guarded(&bytes, None, guard, false)?;
+            if (img.width as usize).saturating_mul(img.height as usize) > guard.max_grid_cells {
+                return Err(guard.trip(FlowError::memory_limit(format!(
+                    "Image size {}x{} exceeds max_grid_cells ({})",
+                    img.width, img.height, guard.max_grid_cells
+                ))));
+            }
             FlowValue::Image(Arc::new(img))
         }
         _ => FlowValue::Bytes(Arc::new(bytes)),
@@ -1209,15 +1260,79 @@ pub fn topo_sort_waves(
     Ok(waves)
 }
 
+fn node_target_data_version(node: &FlowNode) -> Result<Option<i32>, FlowError> {
+    if let Some(v) = node.data_val("dataVersion").and_then(Value::as_i64) {
+        let dv = i32::try_from(v).map_err(|_| {
+            FlowError::export(format!("invalid Minecraft data version {v}"))
+        })?;
+        return validate_minecraft_data_version(dv)
+            .map(Some)
+            .map_err(FlowError::export);
+    }
+    if let Some(s) = node.data_str("mcVersion").filter(|s| !s.trim().is_empty()) {
+        return resolve_minecraft_data_version(s)
+            .map(Some)
+            .map_err(FlowError::export);
+    }
+    Ok(None)
+}
+
+fn convert_outputs_for_data_version(
+    outputs: &mut IndexMap<String, FlowValue>,
+    target_dv: i32,
+    guard: &RunGuard,
+) -> Result<(), FlowError> {
+    for val in outputs.values_mut() {
+        convert_flow_value_for_data_version(val, target_dv, guard)?;
+    }
+    Ok(())
+}
+
+fn convert_flow_value_for_data_version(
+    val: &mut FlowValue,
+    target_dv: i32,
+    guard: &RunGuard,
+) -> Result<(), FlowError> {
+    match val {
+        FlowValue::Schematic(s) => {
+            guard.check()?;
+            if s.metadata.mc_version != Some(target_dv)
+                || s.metadata.source_data_version != Some(target_dv)
+            {
+                let mut converted = (**s).clone();
+                let _ = converted.convert_to_data_version(target_dv);
+                *s = Arc::new(converted);
+            }
+        }
+        FlowValue::List(items) => {
+            for item in items {
+                convert_flow_value_for_data_version(item, target_dv, guard)?;
+            }
+        }
+        FlowValue::Object(map) => {
+            for item in map.values_mut() {
+                convert_flow_value_for_data_version(item, target_dv, guard)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn compute_node_cache_key(
     node_id: &str,
     code: &str,
     inputs: &IndexMap<String, FlowValue>,
     pointer_tokens: &HashMap<usize, u64>,
+    target_data_version: Option<i32>,
 ) -> Option<u64> {
     let mut h = Fnv64::new();
     h.write_u64(fnv_hash_str(node_id));
     h.write_u64(fnv_hash_str(code));
+    if let Some(dv) = target_data_version {
+        h.write_u64(0x6461_7461_5f76_6572);
+        h.write_u64(dv as i64 as u64);
+    }
     let mut keys: Vec<&String> = inputs.keys().collect();
     keys.sort();
     for k in keys {

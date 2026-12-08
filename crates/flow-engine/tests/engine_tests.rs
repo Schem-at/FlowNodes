@@ -753,7 +753,7 @@ f 1 2 3 4\nf 5 8 7 6\nf 1 5 6 2\nf 2 6 7 3\nf 3 7 8 4\nf 5 1 4 8\n";
 }
 
 /// The sphere-and-box smooth union at radius 121: its bounding box is past Nucleation's default
-/// sampling limit, and it fills 12.8 million blocks.
+/// sampling limit, and it fills 12,297,456 blocks.
 fn large_sdf_union() -> FlowDocument {
     FlowDocument::from_json_str(
         r#"{
@@ -789,7 +789,9 @@ fn sdf_sampling_limit_defaults_to_nucleations_and_can_be_raised() {
     .unwrap();
     let run = engine.run(&large_sdf_union(), &Map::new()).expect("raised limit runs it");
     let blocks = format!("{:?}", run.outputs);
-    assert!(blocks.contains("12765180"), "12.8 million blocks: {blocks}");
+    // True geometric block count of the sphere + translated box smooth union (tiled voxelization
+    // avoids Nucleation 06f02b8's partial-edge-chunk air->stone bug on >16M chunked regions).
+    assert!(blocks.contains("12297456"), "12.3 million blocks: {blocks}");
 }
 
 #[test]
@@ -811,7 +813,7 @@ fn block_cap_still_stops_a_large_sdf_build_under_a_raised_sampling_limit() {
 
 #[test]
 fn build_from_bytes_accepts_a_large_sdf_build_produced_under_the_same_limits() {
-    // 12.8M stone smooth union has a 22.4M bounding-box volume (> 13M max_blocks_per_build,
+    // 12.3M stone smooth union has a 22.4M bounding-box volume (> 13M max_blocks_per_build,
     // <= 128M max_sdf_sample_volume). A run with those caps must be able to read back
     // any .schem it is allowed to produce.
     let produce_doc = FlowDocument::from_json_str(
@@ -855,8 +857,8 @@ fn build_from_bytes_accepts_a_large_sdf_build_produced_under_the_same_limits() {
     let mut engine2 = FlowEngine::with_options(opts).unwrap();
     let read_res = engine2
         .run(&read_doc, &Map::new())
-        .expect("Build.fromBytes must read back a 12.8M build under the same limits");
-    assert_eq!(read_res.outputs["blocks"].as_f64(), Some(12765180.0));
+        .expect("Build.fromBytes must read back a 12.3M build under the same limits");
+    assert_eq!(read_res.outputs["blocks"].as_f64(), Some(12297456.0));
 }
 
 #[test]
@@ -1296,4 +1298,252 @@ return {
     assert_eq!(arr[0], json!("minecraft:black_wool"));
     assert_eq!(arr[4], json!("minecraft:white_wool"));
     assert_eq!(res.outputs["hexGradCount"].as_f64(), Some(6.0));
+}
+
+#[test]
+fn target_minecraft_version_controls_litematic_and_schem_exports_and_default_is_unchanged() {
+    use flow_engine::{export_value, export_value_for_data_version, resolve_minecraft_data_version};
+    use nucleation::formats::{litematic, schematic};
+    use quartz_nbt::{io as nbt_io, NbtCompound, NbtList, NbtTag};
+    use std::io::Cursor;
+
+    fn read_gz_nbt(bytes: &[u8]) -> NbtCompound {
+        nbt_io::read_nbt(&mut Cursor::new(bytes), nbt_io::Flavor::GzCompressed)
+            .expect("valid gzipped NBT")
+            .0
+    }
+
+    // Version string & integer parsing.
+    assert_eq!(resolve_minecraft_data_version("1.21.4").unwrap(), 4189);
+    assert_eq!(resolve_minecraft_data_version("1.21.11").unwrap(), 4671);
+    assert_eq!(resolve_minecraft_data_version("1.20.4").unwrap(), 3700);
+    assert_eq!(resolve_minecraft_data_version("1.12.2").unwrap(), 1343);
+    assert_eq!(resolve_minecraft_data_version("v1.21.1").unwrap(), 3955);
+    assert_eq!(resolve_minecraft_data_version("4189").unwrap(), 4189);
+    assert_eq!(
+        resolve_minecraft_data_version("latest").unwrap(),
+        nucleation::dataconverter::CANONICAL_DATA_VERSION
+    );
+    assert!(resolve_minecraft_data_version("1.99.9").is_err());
+    assert!(resolve_minecraft_data_version("0").is_err());
+    assert!(resolve_minecraft_data_version("").is_err());
+
+    let script = r#"
+const b = Build.create("version_test");
+b.set(0, 0, 0, "minecraft:oak_stairs[facing=north,half=bottom]");
+b.setContainer(1, 0, 0, "minecraft:chest[facing=east]", [
+  { slot: 0, id: "minecraft:diamond", count: 16 },
+]);
+b.setSign(2, 0, 0, ["Line 1", "Line 2"]);
+return { build: b };
+"#;
+    let export_doc = |fmt: &str| {
+        FlowDocument::from_json_str(
+            &json!({
+                "format": 3,
+                "nodes": [
+                    { "id": "c", "type": "code", "data": { "code": script } },
+                    { "id": "e", "type": "export", "data": { "format": fmt, "label": "out" } }
+                ],
+                "edges": [{ "source": "c", "sourceHandle": "build", "target": "e" }]
+            })
+            .to_string(),
+        )
+        .unwrap()
+    };
+
+    // 1. Default unchanged: target_data_version = None stamps canonical data version on .litematic.
+    let mut default_engine = FlowEngine::new().unwrap();
+    let def_res = default_engine
+        .run(&export_doc("litematic"), &Map::new())
+        .unwrap();
+    let FlowValue::Artifact(def_art) = &def_res.outputs["out"] else {
+        panic!("expected artifact");
+    };
+    let def_nbt = read_gz_nbt(&def_art.data);
+    assert_eq!(
+        def_nbt.get::<_, i32>("MinecraftDataVersion").unwrap(),
+        nucleation::dataconverter::CANONICAL_DATA_VERSION
+    );
+
+    // 2. Targeting 1.21.4 (4189) produces a valid 1.21.4 .litematic (Version 7, SubVersion 1,
+    //    MinecraftDataVersion 4189, pre-26.3 Name/Properties palette keys) with zero future-version mismatch.
+    let opts_1214 = EngineOptions::default()
+        .with_target_mc_version("1.21.4")
+        .unwrap();
+    let mut engine = FlowEngine::with_options(opts_1214.clone()).unwrap();
+    let res_lit = engine.run(&export_doc("litematic"), &Map::new()).unwrap();
+    let FlowValue::Artifact(lit_art) = &res_lit.outputs["out"] else {
+        panic!("expected litematic artifact");
+    };
+    let lit_nbt = read_gz_nbt(&lit_art.data);
+    assert_eq!(lit_nbt.get::<_, i32>("MinecraftDataVersion").unwrap(), 4189);
+    assert_eq!(lit_nbt.get::<_, i32>("Version").unwrap(), 7);
+    assert_eq!(lit_nbt.get::<_, i32>("SubVersion").unwrap(), 1);
+    let regions = lit_nbt.get::<_, &NbtCompound>("Regions").unwrap();
+    let main_region = regions
+        .inner()
+        .values()
+        .next()
+        .and_then(|t| match t {
+            NbtTag::Compound(c) => Some(c),
+            _ => None,
+        })
+        .expect("Main region compound");
+    let palette = main_region.get::<_, &NbtList>("BlockStatePalette").unwrap();
+    let first_entry = match palette.as_ref().first().unwrap() {
+        NbtTag::Compound(c) => c,
+        other => panic!("expected palette compound, got {other:?}"),
+    };
+    assert!(
+        first_entry.contains_key("Name"),
+        "1.21.4 palette must use 'Name', not 26.3 'id': {first_entry:?}"
+    );
+    assert!(!first_entry.contains_key("id"));
+    let parsed_lit = litematic::from_litematic(&lit_art.data).expect("reparse 1.21.4 .litematic");
+    assert_eq!(parsed_lit.metadata.source_data_version, Some(4189));
+    assert_eq!(parsed_lit.total_blocks(), 3);
+
+    // 3. Same engine targeting 1.21.4 for .schem stamps DataVersion = 4189.
+    let res_schem = engine.run(&export_doc("schem"), &Map::new()).unwrap();
+    let FlowValue::Artifact(schem_art) = &res_schem.outputs["out"] else {
+        panic!("expected schem artifact");
+    };
+    let schem_nbt = read_gz_nbt(&schem_art.data);
+    let inner_schem = schem_nbt.get::<_, &NbtCompound>("Schematic").unwrap();
+    assert_eq!(inner_schem.get::<_, i32>("DataVersion").unwrap(), 4189);
+    let parsed_schem = schematic::from_schematic(&schem_art.data).expect("reparse 1.21.4 .schem");
+    assert_eq!(parsed_schem.metadata.source_data_version, Some(4189));
+    assert_eq!(parsed_schem.total_blocks(), 3);
+
+    // 4. Targeting 1.20.4 (3700) downgrades to Version 6 + SubVersion 1 + pre-1.20.5 item stack schema,
+    //    AND switching target_data_version on a cached FlowEngine invalidates the old version cleanly.
+    let opts_1204 = EngineOptions::default()
+        .with_target_mc_version("1.20.4")
+        .unwrap();
+    engine.set_options(opts_1204);
+    let res_1204 = engine.run(&export_doc("litematic"), &Map::new()).unwrap();
+    let FlowValue::Artifact(lit_1204) = &res_1204.outputs["out"] else {
+        panic!("expected 1.20.4 litematic artifact");
+    };
+    let nbt_1204 = read_gz_nbt(&lit_1204.data);
+    assert_eq!(nbt_1204.get::<_, i32>("MinecraftDataVersion").unwrap(), 3700);
+    assert_eq!(nbt_1204.get::<_, i32>("Version").unwrap(), 6);
+    assert_eq!(nbt_1204.get::<_, i32>("SubVersion").unwrap(), 1);
+    let parsed_1204 = litematic::from_litematic(&lit_1204.data).expect("reparse 1.20.4 .litematic");
+    assert_eq!(parsed_1204.metadata.source_data_version, Some(3700));
+    assert_eq!(parsed_1204.total_blocks(), 3);
+
+    // 5. Direct schematic return (no export node) + Build.export("litematic") in JS both honor target_data_version.
+    let direct_doc = FlowDocument::from_json_str(
+        &json!({
+            "format": 3,
+            "nodes": [
+                {
+                    "id": "c",
+                    "type": "code",
+                    "data": {
+                        "code": "const b = Build.create('direct'); b.set(0, 0, 0, 'minecraft:stone'); return { build: b, exported: Blocks.export(b, 'litematic') };"
+                    }
+                }
+            ],
+            "edges": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut direct_engine = FlowEngine::with_options(EngineOptions {
+        target_data_version: Some(4671), // 1.21.11
+        ..Default::default()
+    })
+    .unwrap();
+    let direct_res = direct_engine.run(&direct_doc, &Map::new()).unwrap();
+    // Exporting the returned FlowValue::Schematic directly (even via plain export_value / Nucleation)
+    // already carries data version 4671!
+    let via_plain = export_value(&direct_res.outputs["build"], "litematic", "direct").unwrap();
+    assert_eq!(
+        read_gz_nbt(&via_plain.data)
+            .get::<_, i32>("MinecraftDataVersion")
+            .unwrap(),
+        4671
+    );
+    // And explicit export_value_for_data_version can also target another version on the fly.
+    let via_override =
+        export_value_for_data_version(&direct_res.outputs["build"], "litematic", "direct", Some(3955))
+            .unwrap();
+    assert_eq!(
+        read_gz_nbt(&via_override.data)
+            .get::<_, i32>("MinecraftDataVersion")
+            .unwrap(),
+        3955
+    );
+    // And JS `Blocks.export(b, 'litematic')` honored the run's target_data_version = 4671.
+    let js_bytes = match &direct_res.outputs["exported"] {
+        FlowValue::Artifact(a) => a.data.clone(),
+        FlowValue::Object(exp_obj) => {
+            let b64 = exp_obj["base64"].as_str().expect("base64 string");
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .expect("valid base64")
+        }
+        other => panic!("expected exported artifact/object from Blocks.export, got {other:?}"),
+    };
+    assert_eq!(
+        read_gz_nbt(&js_bytes)
+            .get::<_, i32>("MinecraftDataVersion")
+            .unwrap(),
+        4671
+    );
+
+    // 6. C-ABI FFI accepts `target_mc_version` and `target_data_version`.
+    #[cfg(feature = "ffi")]
+    {
+        use std::ffi::{CStr, CString};
+        let flow_c = CString::new(
+            json!({
+                "format": 3,
+                "nodes": [
+                    { "id": "c", "type": "code", "data": { "code": script } },
+                    { "id": "e", "type": "export", "data": { "format": "litematic", "label": "out" } }
+                ],
+                "edges": [{ "source": "c", "sourceHandle": "build", "target": "e" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let inp_c = CString::new("{}").unwrap();
+        let opt_c = CString::new(
+            json!({ "target_mc_version": "1.21.4", "include_artifacts": true }).to_string(),
+        )
+        .unwrap();
+        let ptr = unsafe {
+            flow_engine::ffi::flow_engine_run_with_options_json(
+                flow_c.as_ptr(),
+                inp_c.as_ptr(),
+                opt_c.as_ptr(),
+            )
+        };
+        let raw = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+        unsafe { flow_engine::ffi::flow_engine_free_string(ptr) };
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["ok"], Value::Bool(true), "ffi response: {parsed}");
+        let b64 = parsed["artifacts"]["out"]["base64"].as_str().unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        assert_eq!(
+            read_gz_nbt(&bytes)
+                .get::<_, i32>("MinecraftDataVersion")
+                .unwrap(),
+            4189
+        );
+    }
+
+    // 7. Invalid target_data_version returns an error.
+    let mut bad_engine = FlowEngine::with_options(EngineOptions {
+        target_data_version: Some(12),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(bad_engine.run(&direct_doc, &Map::new()).is_err());
 }

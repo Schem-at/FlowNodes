@@ -17,6 +17,7 @@ pub mod error;
 pub mod export;
 #[cfg(feature = "ffi")]
 pub mod ffi;
+pub(crate) mod guarded;
 pub mod js;
 pub mod presets;
 pub mod providers;
@@ -31,7 +32,10 @@ pub use doc::{
 };
 pub use engine::{EngineOptions, ExecutionResult, FlowEngine, NodeTrace, RunStats};
 pub use error::{ErrorCode, FlowError, RunGuard};
-pub use export::{decode_image_bytes, encode_png, export_value, resolve_palette_choice};
+pub use export::{
+    decode_image_bytes, encode_png, export_value, export_value_for_data_version,
+    resolve_minecraft_data_version, resolve_palette_choice, validate_minecraft_data_version,
+};
 pub use providers::{DefaultHostProviders, HostProviders, LogEntry, ProgressEvent};
 pub use validate::{is_field_visible, validate_inputs, ValidationIssue, ValidationResult};
 pub use value::{decode_ngrd, encode_ngrd, normalize_block_id, Artifact, FlowValue, RgbaImage};

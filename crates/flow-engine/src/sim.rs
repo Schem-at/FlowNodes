@@ -44,12 +44,40 @@ impl TickSim {
     pub fn from_schematic(
         schematic: &UniversalSchematic,
         settle: SimSettleMode,
-    ) -> Result<Self, String> {
-        let origin = schematic.get_bounding_box().min;
+        guard: &RunGuard,
+    ) -> Result<Self, FlowError> {
+        const MARGIN: i64 = 4;
+        guard.check()?;
+        let blocks = schematic.total_blocks().max(0) as usize;
+        guard.check_blocks(blocks)?;
+
+        let bbox = schematic.get_bounding_box();
+        let dx = (bbox.max.0 as i64 - bbox.min.0 as i64).abs() + 1 + 2 * MARGIN;
+        let dy = (bbox.max.1 as i64 - bbox.min.1 as i64).abs() + 1 + 2 * MARGIN;
+        let dz = (bbox.max.2 as i64 - bbox.min.2 as i64).abs() + 1 + 2 * MARGIN;
+        let padded_vol = (dx as u128)
+            .saturating_mul(dy as u128)
+            .saturating_mul(dz as u128);
+        if padded_vol > guard.max_blocks_per_build as u128 {
+            return Err(guard.trip(FlowError::memory_limit(format!(
+                "Simulation volume ({padded_vol} cells including margin) exceeds max_blocks_per_build ({})",
+                guard.max_blocks_per_build
+            ))));
+        }
+        // Account for dense mc-tick world grid + SNBT structure representation (~8 B/cell + 16 B/block).
+        let est_bytes = (padded_vol as usize)
+            .saturating_mul(8)
+            .saturating_add(blocks.saturating_mul(16));
+        guard.reserve_host_bytes(est_bytes)?;
+
+        let origin = bbox.min;
         let snbt = to_gametest_snbt(schematic);
-        let structure = mc_tick::Structure::parse(&snbt)
-            .map_err(|e| format!("parsing schematic structure for simulation: {e:?}"))?;
-        let mut sim = wire_simulation(&structure, mc_tick::Pos::new(0, 0, 0), settle, &[])?;
+        guard.check()?;
+        let structure = mc_tick::Structure::parse(&snbt).map_err(|e| {
+            FlowError::script(format!("parsing schematic structure for simulation: {e:?}"))
+        })?;
+        guard.check()?;
+        let mut sim = wire_simulation(&structure, mc_tick::Pos::new(0, 0, 0), settle, &[], guard)?;
         sim.record_updates(true);
         Ok(Self {
             sim,
@@ -75,7 +103,7 @@ impl TickSim {
     }
 
     pub fn step(&mut self, ticks: u64, guard: &RunGuard) -> Result<SimStepReport, FlowError> {
-        const SLICE: u64 = 16;
+        const SLICE: u64 = 4;
         let mut remaining = ticks;
         while remaining > 0 {
             guard.check()?;
@@ -92,7 +120,7 @@ impl TickSim {
     }
 
     pub fn settle(&mut self, budget: u64, guard: &RunGuard) -> Result<SimStepReport, FlowError> {
-        const SLICE: u64 = 16;
+        const SLICE: u64 = 4;
         let mut remaining = budget;
         while remaining > 0 && !self.sim.is_quiescent() {
             guard.check()?;
@@ -177,25 +205,43 @@ impl TickSim {
     }
 
     /// Bake the current simulation world into a brand new schematic.
-    pub fn bake(&self, name: &str) -> UniversalSchematic {
+    pub fn bake(&self, name: &str, guard: &RunGuard) -> Result<UniversalSchematic, FlowError> {
+        guard.check()?;
         let mut out = UniversalSchematic::new(name.to_owned());
+        let mut count = 0usize;
         for (pos, id) in self.sim.world().iter_non_air() {
+            if count & 1023 == 0 {
+                guard.check()?;
+            }
             let Some(descriptor) = self.sim.registry().descriptor(id) else {
                 continue;
             };
             if descriptor == "minecraft:air" || descriptor.starts_with("minecraft:moving_piston") {
                 continue;
             }
+            count += 1;
+            if count > guard.max_blocks_per_build {
+                guard.check_blocks(count)?;
+            }
             let _ = out.set_block_from_string(pos.x, pos.y, pos.z, descriptor);
         }
-        out
+        guard.check_and_charge_schematic(&out)?;
+        Ok(out)
     }
 
     /// Write settled non-air states back into an existing schematic using its original min offset.
-    pub fn bake_to(&self, schem: &mut UniversalSchematic) -> u32 {
+    pub fn bake_to(
+        &self,
+        schem: &mut UniversalSchematic,
+        guard: &RunGuard,
+    ) -> Result<u32, FlowError> {
+        guard.check()?;
         let (mx, my, mz) = self.origin;
         let mut changed = 0u32;
-        for (pos, id) in self.sim.world().iter_non_air() {
+        for (seen, (pos, id)) in self.sim.world().iter_non_air().enumerate() {
+            if seen & 1023 == 0 {
+                guard.check()?;
+            }
             let Some(descriptor) = self.sim.registry().descriptor(id) else {
                 continue;
             };
@@ -208,9 +254,13 @@ impl TickSim {
             }
             if schem.set_block_from_string(x, y, z, descriptor).is_ok() {
                 changed += 1;
+                if changed & 1023 == 0 {
+                    guard.check_blocks(schem.total_blocks().max(0) as usize)?;
+                }
             }
         }
-        changed
+        guard.check_blocks(schem.total_blocks().max(0) as usize)?;
+        Ok(changed)
     }
 }
 
@@ -219,15 +269,18 @@ fn wire_simulation(
     hash_origin: mc_tick::Pos,
     settle: SimSettleMode,
     extra_states: &[&str],
-) -> Result<mc_tick::Simulation, String> {
+    guard: &RunGuard,
+) -> Result<mc_tick::Simulation, FlowError> {
     use mc_tick::{Pos, Simulation};
     const MARGIN: i32 = 4;
 
+    guard.check()?;
     let mut sim = Simulation::new(structure.bounds(MARGIN));
     {
         let (registry, world) = sim.registry_and_world_mut();
         structure.place(world, registry, Pos::new(0, 0, 0));
     }
+    guard.check()?;
 
     let mut wanted: Vec<String> = vec!["minecraft:redstone_block".to_owned()];
     wanted.extend(extra_states.iter().map(|s| (*s).to_owned()));
@@ -239,7 +292,7 @@ fn wire_simulation(
     for descriptor in &wanted {
         sim.registry_mut()
             .intern(descriptor)
-            .map_err(|e| format!("interning {descriptor}: {e:?}"))?;
+            .map_err(|e| FlowError::script(format!("interning {descriptor}: {e:?}")))?;
     }
     for pos in &structure.block_entities {
         sim.mark_block_entity(*pos);
@@ -253,14 +306,15 @@ fn wire_simulation(
             .iter()
             .find(|(p, _)| p == pos)
             .map(|(_, e)| *e)
-            .ok_or_else(|| format!("inventory at {pos:?} with no block"))?;
+            .ok_or_else(|| FlowError::script(format!("inventory at {pos:?} with no block")))?;
         let name = structure.palette[entry]
             .split('[')
             .next()
             .unwrap_or_default()
             .to_owned();
-        let slots = mc_tick::vanilla::container_slots(&name)
-            .ok_or_else(|| format!("{name} has an inventory but no slot count"))?;
+        let slots = mc_tick::vanilla::container_slots(&name).ok_or_else(|| {
+            FlowError::script(format!("{name} has an inventory but no slot count"))
+        })?;
         sim.set_inventory(
             *pos,
             mc_tick::Inventory {
@@ -277,7 +331,9 @@ fn wire_simulation(
         *sim.behaviours_mut() = table;
     }
     if let Some(report) = sim.unknown_report() {
-        return Err(format!("blocks without behaviour: {report}"));
+        return Err(FlowError::script(format!(
+            "blocks without behaviour: {report}"
+        )));
     }
     {
         let (solidity, frictions, heights, webs) = mc_tick::vanilla::physics_tables(sim.registry());
@@ -287,6 +343,7 @@ fn wire_simulation(
         let (rails, conductors) = mc_tick::vanilla::rail_tables(sim.registry());
         sim.set_rail_tables(rails, conductors);
     }
+    guard.check()?;
 
     match settle {
         SimSettleMode::Quiet => {}
@@ -295,9 +352,16 @@ fn wire_simulation(
         }
         SimSettleMode::Placement => {
             sim.settle();
-            let _ = sim.run_until_quiescent(120);
+            let mut remaining = 120u64;
+            while remaining > 0 && !sim.is_quiescent() {
+                guard.check()?;
+                let chunk = remaining.min(4);
+                sim.run_until_quiescent(chunk);
+                remaining -= chunk;
+            }
         }
     }
+    guard.check()?;
 
     Ok(sim)
 }

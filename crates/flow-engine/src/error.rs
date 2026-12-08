@@ -177,6 +177,8 @@ pub struct RunGuard {
     pub max_total_host_bytes: usize,
     pub max_asset_bytes: usize,
     pub max_node_executions: usize,
+    /// Optional target Minecraft Java data version for schematic exports (None = default canonical).
+    pub target_data_version: Option<i32>,
     host_bytes_used: AtomicUsize,
     node_executions: AtomicUsize,
     tripped: Mutex<Option<FlowError>>,
@@ -209,6 +211,7 @@ impl RunGuard {
             max_total_host_bytes,
             max_asset_bytes,
             max_node_executions,
+            target_data_version: None,
             host_bytes_used: AtomicUsize::new(0),
             node_executions: AtomicUsize::new(0),
             tripped: Mutex::new(None),
@@ -290,6 +293,12 @@ impl RunGuard {
             .map(|end| end.saturating_duration_since(Instant::now())))
     }
 
+    /// True if either a wall-clock deadline or cooperative cancellation flag is configured.
+    #[inline]
+    pub fn has_time_or_cancel_limit(&self) -> bool {
+        self.deadline.is_some() || self.cancel.is_some()
+    }
+
     /// Increment and enforce `max_node_executions` (covers DAG nodes and `repeat`/`map` subgraph iterations).
     pub fn record_node_execution(&self) -> Result<(), FlowError> {
         self.check()?;
@@ -322,9 +331,104 @@ impl RunGuard {
         Ok(())
     }
 
+    /// Remaining Rust-side host byte budget for this run.
+    pub fn remaining_host_bytes(&self) -> usize {
+        self.max_total_host_bytes
+            .saturating_sub(self.host_bytes_used.load(Ordering::Relaxed))
+    }
+
+    /// Estimate the Rust-side heap footprint of a `UniversalSchematic` region spanning
+    /// `min..=max` with `non_air_blocks` solid blocks.
+    ///
+    /// Matches Nucleation's `Storage` layout: boxes up to `DENSE_MAX_CELLS` (`1 << 24`)
+    /// allocate a dense `Vec<u32>` (`volume * 4` bytes); larger boxes switch to `16³`
+    /// chunked storage whose chunk directory costs ~16 bytes per chunk plus occupied cells.
+    pub fn estimate_region_storage_bytes(
+        min: (i32, i32, i32),
+        max: (i32, i32, i32),
+        non_air_blocks: usize,
+    ) -> Option<usize> {
+        const DENSE_MAX_CELLS: u128 = 1 << 24;
+        const CHUNK_DIR_ENTRY_BYTES: u128 = 16;
+
+        let dx = (max.0 as i128 - min.0 as i128).abs().checked_add(1)? as u128;
+        let dy = (max.1 as i128 - min.1 as i128).abs().checked_add(1)? as u128;
+        let dz = (max.2 as i128 - min.2 as i128).abs().checked_add(1)? as u128;
+        let vol = dx.checked_mul(dy)?.checked_mul(dz)?;
+        let bytes_u128 = if vol <= DENSE_MAX_CELLS {
+            vol.checked_mul(4)?
+        } else {
+            let cx = dx.div_ceil(16);
+            let cy = dy.div_ceil(16);
+            let cz = dz.div_ceil(16);
+            let dir_bytes = cx
+                .checked_mul(cy)?
+                .checked_mul(cz)?
+                .checked_mul(CHUNK_DIR_ENTRY_BYTES)?;
+            dir_bytes.checked_add((non_air_blocks as u128).checked_mul(4)?)?
+        };
+        usize::try_from(bytes_u128).ok()
+    }
+
+    /// Estimate storage bytes of an existing `UniversalSchematic`.
+    pub fn estimate_schematic_bytes(schem: &nucleation::UniversalSchematic) -> usize {
+        let blocks = schem.total_blocks().max(0) as usize;
+        if let Some(bounds) = schem.get_content_bounds() {
+            Self::estimate_region_storage_bytes(bounds.min, bounds.max, blocks)
+                .unwrap_or(usize::MAX)
+        } else {
+            let (sx, sy, sz) = schem.default_region.size;
+            if sx <= 1 && sy <= 1 && sz <= 1 && blocks == 0 {
+                return 0;
+            }
+            let pos = schem.default_region.position;
+            let max = (
+                pos.0.saturating_add(sx.saturating_sub(1)),
+                pos.1.saturating_add(sy.saturating_sub(1)),
+                pos.2.saturating_add(sz.saturating_sub(1)),
+            );
+            Self::estimate_region_storage_bytes(pos, max, blocks).unwrap_or(usize::MAX)
+        }
+    }
+
+    /// Enforce `max_blocks_per_build` and charge estimated schematic storage bytes to the guard.
+    pub fn check_and_charge_schematic(
+        &self,
+        schem: &nucleation::UniversalSchematic,
+    ) -> Result<usize, FlowError> {
+        let blocks = schem.total_blocks().max(0) as usize;
+        self.check_blocks(blocks)?;
+        let est = Self::estimate_schematic_bytes(schem);
+        if est > 0 {
+            self.reserve_host_bytes(est)?;
+        }
+        Ok(est)
+    }
+
+    /// Convert a Nucleation cancellation/runtime error into a typed `FlowError`,
+    /// preserving any already-tripped `Timeout` / `Cancelled` / `MemoryLimit` error
+    /// without clearing `tripped` (so unwinding through QuickJS keeps the exact code).
+    pub fn map_native_err(&self, err: impl fmt::Display) -> FlowError {
+        if let Ok(g) = self.tripped.lock()
+            && let Some(ref existing) = *g
+        {
+            return existing.clone();
+        }
+        if let Err(e) = self.check() {
+            return e;
+        }
+        FlowError::script(err.to_string())
+    }
+
     /// Sets the SDF sampling limit (see `EngineOptions::max_sdf_sample_volume`).
     pub fn with_sdf_sample_volume(mut self, max_sdf_sample_volume: u64) -> Self {
         self.max_sdf_sample_volume = max_sdf_sample_volume;
+        self
+    }
+
+    /// Sets the target Minecraft Java data version for exported schematics.
+    pub fn with_target_data_version(mut self, target_data_version: Option<i32>) -> Self {
+        self.target_data_version = target_data_version;
         self
     }
 

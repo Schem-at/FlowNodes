@@ -1,13 +1,128 @@
 //! Artifact encoding (`schem`, `litematic`, `mcstructure`, `png`, `mcfunction`, `json`, `txt`, `csv`, `bin`, `zip`)
 //! and Minecraft `BlockPalette` resolution.
 
+use crate::error::{FlowError, RunGuard};
 use crate::value::{encode_ngrd, normalize_block_id, Artifact, FlowValue, RgbaImage};
 use base64::Engine as _;
 use image::ImageEncoder;
 use nucleation::building::BlockPalette;
 use nucleation::formats::{litematic, mcstructure, schematic};
+use nucleation::UniversalSchematic;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
+
+/// Minimum Minecraft Java data version supported by Nucleation's DataConverter (`V99`).
+pub const MIN_MINECRAFT_DATA_VERSION: i32 = 99;
+
+/// Known Minecraft Java Edition release strings mapped to their official `DataVersion`.
+const MINECRAFT_RELEASE_DATA_VERSIONS: &[(&str, i32)] = &[
+    ("1.12", 1139),
+    ("1.12.1", 1241),
+    ("1.12.2", 1343),
+    ("1.13", 1519),
+    ("1.13.1", 1628),
+    ("1.13.2", 1631),
+    ("1.14", 1952),
+    ("1.14.1", 1957),
+    ("1.14.2", 1963),
+    ("1.14.3", 1968),
+    ("1.14.4", 1976),
+    ("1.15", 2225),
+    ("1.15.1", 2227),
+    ("1.15.2", 2230),
+    ("1.16", 2566),
+    ("1.16.1", 2567),
+    ("1.16.2", 2578),
+    ("1.16.3", 2580),
+    ("1.16.4", 2584),
+    ("1.16.5", 2586),
+    ("1.17", 2724),
+    ("1.17.1", 2730),
+    ("1.18", 2860),
+    ("1.18.1", 2865),
+    ("1.18.2", 2975),
+    ("1.19", 3105),
+    ("1.19.1", 3117),
+    ("1.19.2", 3120),
+    ("1.19.3", 3218),
+    ("1.19.4", 3337),
+    ("1.20", 3463),
+    ("1.20.1", 3465),
+    ("1.20.2", 3578),
+    ("1.20.3", 3698),
+    ("1.20.4", 3700),
+    ("1.20.5", 3837),
+    ("1.20.6", 3839),
+    ("1.21", 3953),
+    ("1.21.1", 3955),
+    ("1.21.2", 4080),
+    ("1.21.3", 4082),
+    ("1.21.4", 4189),
+    ("1.21.5", 4325),
+    ("1.21.6", 4435),
+    ("1.21.7", 4438),
+    ("1.21.8", 4440),
+    ("1.21.9", 4554),
+    ("1.21.10", 4556),
+    ("1.21.11", 4671),
+    ("26.1", 4786),
+];
+
+/// Validate a raw integer Minecraft data version.
+pub fn validate_minecraft_data_version(data_version: i32) -> Result<i32, String> {
+    if data_version < MIN_MINECRAFT_DATA_VERSION {
+        return Err(format!(
+            "invalid Minecraft data version {data_version}: must be >= {MIN_MINECRAFT_DATA_VERSION}"
+        ));
+    }
+    Ok(data_version)
+}
+
+/// Resolve a Minecraft Java release string (e.g. `"1.21.4"`, `"1.20.4"`, `"latest"`) or an
+/// integer data version string (e.g. `"4189"`) into a Minecraft `DataVersion` integer.
+pub fn resolve_minecraft_data_version(spec: &str) -> Result<i32, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("Minecraft version must not be empty".to_owned());
+    }
+    if trimmed.eq_ignore_ascii_case("latest") || trimmed.eq_ignore_ascii_case("canonical") {
+        return Ok(nucleation::dataconverter::CANONICAL_DATA_VERSION);
+    }
+    let normalized = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    if let Ok(dv) = normalized.parse::<i32>() {
+        return validate_minecraft_data_version(dv);
+    }
+    if let Some(&(_, dv)) = MINECRAFT_RELEASE_DATA_VERSIONS
+        .iter()
+        .find(|&&(ver, _)| ver == normalized)
+    {
+        return Ok(dv);
+    }
+    Err(format!(
+        "unknown Minecraft version '{trimmed}'; pass a Java release like '1.21.4' or an integer data version >= {MIN_MINECRAFT_DATA_VERSION}"
+    ))
+}
+
+fn prepare_schematic_for_version<'a>(
+    s: &'a UniversalSchematic,
+    target_data_version: Option<i32>,
+) -> Result<Cow<'a, UniversalSchematic>, String> {
+    let Some(dv) = target_data_version else {
+        return Ok(Cow::Borrowed(s));
+    };
+    validate_minecraft_data_version(dv)?;
+    if s.metadata.mc_version == Some(dv) && s.metadata.source_data_version == Some(dv) {
+        return Ok(Cow::Borrowed(s));
+    }
+    let mut converted = s.clone();
+    let _ = converted.convert_to_data_version(dv);
+    Ok(Cow::Owned(converted))
+}
 
 /// Resolve a `PaletteChoice` JSON object (or preset name string) into a `BlockPalette` + block ID list + replace map.
 pub fn resolve_palette_choice(
@@ -117,26 +232,146 @@ pub fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Decode PNG/JPEG/WebP/GIF bytes into an `RgbaImage`, optionally resizing to `target_width`.
-pub fn decode_image_bytes(bytes: &[u8], target_width: Option<u32>) -> Result<RgbaImage, String> {
-    let dyn_img = image::load_from_memory(bytes).map_err(|e| format!("image decode failed: {e}"))?;
-    let resized = if let Some(w) = target_width.filter(|&w| w > 0) {
-        let orig_w = dyn_img.width().max(1);
-        let orig_h = dyn_img.height().max(1);
-        let h = ((orig_h as f64 * w as f64) / orig_w as f64).round().max(1.0) as u32;
+/// Maximum decoded RGBA pixel buffer size permitted by `decode_image_bytes_guarded` (64 MiB).
+const MAX_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum single image edge permitted by `decode_image_bytes_guarded`.
+const MAX_IMAGE_DIM: u32 = 16_384;
+
+/// Decode PNG/JPEG/WebP/GIF bytes into an `RgbaImage`, optionally resizing to `target_width`,
+/// enforcing `RunGuard` asset, memory, dimension, and deadline limits *before* full pixel decode.
+pub fn decode_image_bytes_guarded(
+    bytes: &[u8],
+    target_width: Option<u32>,
+    guard: &RunGuard,
+    charge_input_bytes: bool,
+) -> Result<RgbaImage, FlowError> {
+    guard.check()?;
+    if charge_input_bytes {
+        guard.check_asset_bytes(bytes.len())?;
+    }
+
+    let make_reader = |max_alloc: u64| -> Result<image::ImageReader<Cursor<&[u8]>>, FlowError> {
+        let mut reader = image::ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| FlowError::asset(format!("image format detection failed: {e}")))?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_IMAGE_DIM);
+        limits.max_image_height = Some(MAX_IMAGE_DIM);
+        limits.max_alloc = Some(max_alloc.max(1));
+        reader.limits(limits);
+        Ok(reader)
+    };
+
+    // Inspect dimensions from the header BEFORE decoding pixel data so a tiny
+    // compressed PNG decompression bomb cannot allocate gigabytes.
+    let probe_cap = guard.remaining_host_bytes().min(MAX_DECODED_IMAGE_BYTES) as u64;
+    let (orig_w, orig_h) = make_reader(probe_cap)?
+        .into_dimensions()
+        .map_err(|e| FlowError::asset(format!("image header decode failed: {e}")))?;
+    if orig_w == 0 || orig_h == 0 {
+        return Err(FlowError::asset("image dimensions must be non-zero"));
+    }
+    if orig_w > MAX_IMAGE_DIM || orig_h > MAX_IMAGE_DIM {
+        return Err(guard.trip(FlowError::memory_limit(format!(
+            "Image dimensions {orig_w}x{orig_h} exceed maximum edge ({MAX_IMAGE_DIM})"
+        ))));
+    }
+
+    let orig_pixels = (orig_w as usize)
+        .checked_mul(orig_h as usize)
+        .ok_or_else(|| guard.trip(FlowError::memory_limit("Image dimensions overflow")))?;
+    let orig_rgba_bytes = orig_pixels
+        .checked_mul(4)
+        .ok_or_else(|| guard.trip(FlowError::memory_limit("Image byte size overflow")))?;
+    if orig_rgba_bytes > MAX_DECODED_IMAGE_BYTES {
+        return Err(guard.trip(FlowError::memory_limit(format!(
+            "Decoded image {orig_w}x{orig_h} ({orig_rgba_bytes} bytes) exceeds 64 MiB limit"
+        ))));
+    }
+    // Pre-charge decoded RGBA bytes BEFORE decoding pixels.
+    guard.reserve_host_bytes(orig_rgba_bytes)?;
+
+    // If resizing is requested, validate and pre-charge target buffer BEFORE decoding/resizing.
+    let resize_dims = if let Some(w) = target_width.filter(|&w| w > 0) {
+        if w > MAX_IMAGE_DIM {
+            return Err(guard.trip(FlowError::memory_limit(format!(
+                "Requested image resize width ({w}) exceeds maximum edge ({MAX_IMAGE_DIM})"
+            ))));
+        }
+        let h_f = ((orig_h as f64 * w as f64) / orig_w.max(1) as f64).round().max(1.0);
+        if !h_f.is_finite() || h_f > MAX_IMAGE_DIM as f64 {
+            return Err(guard.trip(FlowError::memory_limit(format!(
+                "Requested image resize height ({h_f}) exceeds maximum edge ({MAX_IMAGE_DIM})"
+            ))));
+        }
+        let h = h_f as u32;
+        let dst_bytes = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|p| p.checked_mul(4))
+            .ok_or_else(|| guard.trip(FlowError::memory_limit("Resized image size overflow")))?;
+        if dst_bytes > MAX_DECODED_IMAGE_BYTES {
+            return Err(guard.trip(FlowError::memory_limit(format!(
+                "Resized image {w}x{h} ({dst_bytes} bytes) exceeds 64 MiB limit"
+            ))));
+        }
+        guard.reserve_host_bytes(dst_bytes)?;
+        Some((w, h))
+    } else {
+        None
+    };
+
+    // Allow the image decoder enough internal scratch for this already-charged image
+    // (e.g. 16-bit PNG / decoder row buffers) without ever exceeding the 64 MiB ceiling.
+    let decode_alloc_cap = orig_rgba_bytes
+        .saturating_mul(2)
+        .clamp(64 * 1024, MAX_DECODED_IMAGE_BYTES) as u64;
+    let dyn_img = make_reader(decode_alloc_cap)?
+        .decode()
+        .map_err(|e| {
+            let msg = format!("image decode failed: {e}");
+            if msg.to_lowercase().contains("limit") || msg.to_lowercase().contains("memory") {
+                guard.trip(FlowError::memory_limit(msg))
+            } else {
+                FlowError::asset(msg)
+            }
+        })?;
+    guard.check()?;
+
+    let resized = if let Some((w, h)) = resize_dims {
         dyn_img.resize_exact(w, h, image::imageops::FilterType::Lanczos3)
     } else {
         dyn_img
     };
+    guard.check()?;
+
     let rgba = resized.to_rgba8();
     Ok(RgbaImage::from_rgba(rgba.width(), rgba.height(), rgba.into_raw()))
 }
 
-/// Encode a `FlowValue` into a Format 3 export `Artifact`.
+/// Decode PNG/JPEG/WebP/GIF bytes into an `RgbaImage`, optionally resizing to `target_width`.
+pub fn decode_image_bytes(bytes: &[u8], target_width: Option<u32>) -> Result<RgbaImage, String> {
+    let guard = RunGuard::unlimited();
+    decode_image_bytes_guarded(bytes, target_width, &guard, false).map_err(|e| e.message)
+}
+
+/// Encode a `FlowValue` into a Format 3 export `Artifact` using Nucleation's default data version.
 pub fn export_value(
     value: &FlowValue,
     format: &str,
     filename_stem: &str,
+) -> Result<Artifact, String> {
+    export_value_for_data_version(value, format, filename_stem, None)
+}
+
+/// Encode a `FlowValue` into a Format 3 export `Artifact`, optionally converting schematic
+/// content and format headers to `target_data_version` (e.g. `Some(4189)` for Minecraft 1.21.4).
+///
+/// When `target_data_version` is `None`, default export behavior is unchanged.
+pub fn export_value_for_data_version(
+    value: &FlowValue,
+    format: &str,
+    filename_stem: &str,
+    target_data_version: Option<i32>,
 ) -> Result<Artifact, String> {
     let fmt = format.trim().to_lowercase();
     let ext = match fmt.as_str() {
@@ -161,16 +396,20 @@ pub fn export_value(
     let (data, metadata) = match fmt.as_str() {
         "schem" | "sponge" | "schematic" => match value {
             FlowValue::Schematic(s) => {
-                let bytes = schematic::to_schematic(s)
+                let prepared = prepare_schematic_for_version(s, target_data_version)?;
+                let bytes = schematic::to_schematic(&prepared)
                     .map_err(|e| format!("encoding .schem failed: {e}"))?;
-                let (dx, dy, dz) = s.get_tight_dimensions();
-                (
-                    bytes,
-                    serde_json::json!({
-                        "blocks": s.total_blocks(),
-                        "dimensions": [dx, dy, dz]
-                    }),
-                )
+                let (dx, dy, dz) = prepared.get_tight_dimensions();
+                let mut meta = serde_json::json!({
+                    "blocks": prepared.total_blocks(),
+                    "dimensions": [dx, dy, dz]
+                });
+                if let Some(dv) = target_data_version
+                    && let Some(obj) = meta.as_object_mut()
+                {
+                    obj.insert("dataVersion".to_owned(), Value::from(dv));
+                }
+                (bytes, meta)
             }
             FlowValue::Bytes(b) => (b.as_ref().clone(), Value::Object(Map::new())),
             FlowValue::Artifact(a) => (a.data.clone(), a.metadata.clone()),
@@ -178,16 +417,20 @@ pub fn export_value(
         },
         "litematic" => match value {
             FlowValue::Schematic(s) => {
-                let bytes = litematic::to_litematic(s)
+                let prepared = prepare_schematic_for_version(s, target_data_version)?;
+                let bytes = litematic::to_litematic(&prepared)
                     .map_err(|e| format!("encoding .litematic failed: {e}"))?;
-                let (dx, dy, dz) = s.get_tight_dimensions();
-                (
-                    bytes,
-                    serde_json::json!({
-                        "blocks": s.total_blocks(),
-                        "dimensions": [dx, dy, dz]
-                    }),
-                )
+                let (dx, dy, dz) = prepared.get_tight_dimensions();
+                let mut meta = serde_json::json!({
+                    "blocks": prepared.total_blocks(),
+                    "dimensions": [dx, dy, dz]
+                });
+                if let Some(dv) = target_data_version
+                    && let Some(obj) = meta.as_object_mut()
+                {
+                    obj.insert("dataVersion".to_owned(), Value::from(dv));
+                }
+                (bytes, meta)
             }
             FlowValue::Bytes(b) => (b.as_ref().clone(), Value::Object(Map::new())),
             FlowValue::Artifact(a) => (a.data.clone(), a.metadata.clone()),
@@ -255,7 +498,7 @@ pub fn export_value(
             (json_text.into_bytes(), Value::Object(Map::new()))
         }
         "zip" => {
-            let entries = collect_zip_entries(value)?;
+            let entries = collect_zip_entries(value, target_data_version)?;
             let bytes = create_stored_zip(&entries);
             let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
             (bytes, serde_json::json!({ "entries": names }))
@@ -266,7 +509,8 @@ pub fn export_value(
             FlowValue::Artifact(a) => (a.data.clone(), a.metadata.clone()),
             FlowValue::Grid(g) => (encode_ngrd(g), Value::Object(Map::new())),
             FlowValue::Schematic(s) => {
-                let bytes = schematic::to_schematic(s)
+                let prepared = prepare_schematic_for_version(s, target_data_version)?;
+                let bytes = schematic::to_schematic(&prepared)
                     .map_err(|e| format!("encoding .schem failed: {e}"))?;
                 (bytes, Value::Object(Map::new()))
             }
@@ -287,20 +531,23 @@ pub fn export_value(
     })
 }
 
-fn collect_zip_entries(value: &FlowValue) -> Result<Vec<(String, Vec<u8>)>, String> {
+fn collect_zip_entries(
+    value: &FlowValue,
+    target_data_version: Option<i32>,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut entries = Vec::new();
     match value {
         FlowValue::Object(map) => {
             for (k, v) in map {
-                add_zip_entry(k, v, &mut entries)?;
+                add_zip_entry(k, v, target_data_version, &mut entries)?;
             }
         }
         FlowValue::List(items) => {
             for (i, v) in items.iter().enumerate() {
-                add_zip_entry(&format!("item_{i}"), v, &mut entries)?;
+                add_zip_entry(&format!("item_{i}"), v, target_data_version, &mut entries)?;
             }
         }
-        other => add_zip_entry("output", other, &mut entries)?,
+        other => add_zip_entry("output", other, target_data_version, &mut entries)?,
     }
     Ok(entries)
 }
@@ -317,12 +564,14 @@ fn ensure_ext(key: &str, ext: &str) -> String {
 fn add_zip_entry(
     key: &str,
     val: &FlowValue,
+    target_data_version: Option<i32>,
     entries: &mut Vec<(String, Vec<u8>)>,
 ) -> Result<(), String> {
     match val {
         FlowValue::Artifact(a) => entries.push((a.filename.clone(), a.data.clone())),
         FlowValue::Schematic(s) => {
-            let bytes = schematic::to_schematic(s).map_err(|e| e.to_string())?;
+            let prepared = prepare_schematic_for_version(s, target_data_version)?;
+            let bytes = schematic::to_schematic(&prepared).map_err(|e| e.to_string())?;
             entries.push((ensure_ext(key, "schem"), bytes));
         }
         FlowValue::Image(img) => {
