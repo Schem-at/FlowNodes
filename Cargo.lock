@@ -1792,6 +1792,20 @@ name = "flow-api-spec"
 version = "0.3.1"
 
 [[package]]
+name = "flow-editor-core"
+version = "0.3.1"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "flow-api-spec",
+ "flow-engine",
+ "indexmap",
+ "nucleation",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "flow-engine"
 version = "0.3.1"
 dependencies = [
@@ -1826,6 +1840,7 @@ dependencies = [
  "console_error_panic_hook",
  "console_log",
  "flow-api-spec",
+ "flow-editor-core",
  "flow-engine",
  "getrandom 0.2.17",
  "getrandom 0.3.4",

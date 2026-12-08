@@ -1,7 +1,9 @@
 #[cfg(not(target_arch = "wasm32"))]
 use anyhow::Context;
 use indexmap::IndexMap;
+#[cfg(not(target_arch = "wasm32"))]
 use serde::Deserialize;
+#[cfg(not(target_arch = "wasm32"))]
 use serde_json::Value;
 use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
@@ -19,27 +21,7 @@ use crate::viewers::decode_artifact_file;
 #[cfg(not(target_arch = "wasm32"))]
 static RUN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Debug, Default, Deserialize)]
-pub struct RunStats {
-    #[serde(default, rename = "compileMs")]
-    pub compile_ms: f64,
-    #[serde(default, rename = "runMs")]
-    pub run_ms: f64,
-    #[serde(default, rename = "totalMs")]
-    pub total_ms: f64,
-    #[serde(default, rename = "nodeCount")]
-    pub node_count: usize,
-    #[serde(default)]
-    pub hash: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct RunLogEntry {
-    #[serde(default)]
-    pub level: String,
-    #[serde(default)]
-    pub message: String,
-}
+pub use flow_editor_core::run_types::{NodeTraceEntry, RunLogEntry, RunStats};
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, Deserialize)]
@@ -51,21 +33,6 @@ pub struct WrittenArtifact {
     #[allow(dead_code)]
     #[serde(default, rename = "byteLength")]
     pub byte_length: usize,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct NodeTraceEntry {
-    #[serde(default)]
-    pub value: Value,
-    #[serde(default)]
-    pub ms: f64,
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
-    pub cached: bool,
-    #[allow(dead_code)]
-    #[serde(default)]
-    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]

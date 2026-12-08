@@ -50,13 +50,7 @@ pub struct EditorNodeContext {
     pub outputs: Vec<PortHint>,
 }
 
-/// Exact 0-based line + 1-based column + message for a parse or runtime error in the script.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ScriptLineError {
-    pub line_0: usize,
-    pub col_1: usize,
-    pub message: String,
-}
+pub use flow_editor_core::run_types::ScriptLineError;
 
 /// Summary counts returned by [`analyze_flow_script`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

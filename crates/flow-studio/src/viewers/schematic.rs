@@ -345,21 +345,7 @@ impl CameraState {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct PaletteStat {
-    #[allow(dead_code)]
-    pub block_id: String,
-    pub display_name: String,
-    pub rgb: [u8; 3],
-    pub count: usize,
-}
-
-impl PaletteStat {
-    pub fn swatch_rgba(&self) -> u32 {
-        let [r, g, b] = self.rgb;
-        ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | 0xff
-    }
-}
+pub use flow_editor_core::preview::PaletteStat;
 
 #[cfg(not(target_arch = "wasm32"))]
 const VIEWPORT_RENDER_W: u32 = 760;

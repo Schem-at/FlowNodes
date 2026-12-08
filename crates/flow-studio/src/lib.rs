@@ -1,22 +1,22 @@
 pub mod app;
 pub mod block_icons;
-pub mod bundle;
-pub mod catalog;
+pub use flow_editor_core::bundle;
+pub use flow_editor_core::catalog;
 pub mod code_editor;
 pub mod completion_popup;
 pub mod container_composer;
 pub mod dock;
-pub mod flow_doc;
+pub use flow_editor_core::flow_doc;
 pub mod host;
 pub mod icons;
 pub mod inline_values;
 pub mod item_icons;
-pub mod node_focus;
+pub use flow_editor_core::node_focus;
 pub mod palette_composer;
 pub mod projection;
 pub mod reference_modal;
 pub mod runner;
-pub mod snippets;
+pub use flow_editor_core::snippets;
 pub mod theme;
 pub mod viewers;
 

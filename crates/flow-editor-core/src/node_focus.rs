@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 use crate::flow_doc::{
     FlowDocument, FlowEdge, FlowField, FlowNode, FlowPosition, FlowType, extract_node_ports,
 };
-use crate::runner::NodeTraceEntry;
+use crate::run_types::NodeTraceEntry;
 
 /// Which scope the right-hand Run & Outputs panel currently displays and executes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

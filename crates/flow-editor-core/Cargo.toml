@@ -1,0 +1,18 @@
+[package]
+name = "flow-editor-core"
+version = "0.3.1"
+edition.workspace = true
+license.workspace = true
+description = "UI-agnostic Flow document, block/item catalog, snippet, node-focus, and preview/host contract types"
+
+[dependencies]
+flow-api-spec = { path = "../flow-api-spec" }
+nucleation = { git = "https://github.com/Schem-at/Nucleation.git", rev = "06f02b814dc3962ffbfbdca2379167ba147e27e6", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+indexmap.workspace = true
+base64.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+flow-engine = { path = "../flow-engine" }

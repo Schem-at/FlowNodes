@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
-use crate::theme::*;
+use crate::pigments::*;
 
 pub const FLOW_FORMAT: u32 = 3;
 pub const SECTION_HANDLE: &str = "section";
@@ -590,7 +590,7 @@ impl FlowType {
 
     /// Signature desaturated studio pigment (`0xRRGGBBAA`) for ports and wires carrying this type.
     pub fn color_rgba(&self) -> u32 {
-        use crate::theme::*;
+        use crate::pigments::*;
         match self {
             FlowType::Number { .. } => PIGMENT_NUMBER,
             FlowType::String { .. } | FlowType::Username { .. } => PIGMENT_STRING,
