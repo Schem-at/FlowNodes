@@ -17,13 +17,6 @@ use crate::viewers::{ViewerData, data::viewer_from_json};
 use crate::viewers::decode_artifact_file;
 
 #[cfg(not(target_arch = "wasm32"))]
-const DEFAULT_FLOW_CLI: &str =
-    "/Users/harrison/Documents/code/schemati/flow/packages/runtime/dist/flow-cli.mjs";
-#[cfg(not(target_arch = "wasm32"))]
-const DEFAULT_NUCLEATION_BUNDLE: &str =
-    "/Users/harrison/Documents/code/schemati/flow/packages/runtime/dist/nucleation/index.bundle.mjs";
-
-#[cfg(not(target_arch = "wasm32"))]
 static RUN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -147,17 +140,16 @@ fn find_flow_cli() -> Option<(PathBuf, Option<PathBuf>)> {
     if let Ok(custom) = std::env::var("FLOW_CLI_PATH") {
         let p = PathBuf::from(custom);
         if p.exists() {
-            let nuc = p
-                .parent()
-                .map(|d| d.join("nucleation/index.bundle.mjs"))
-                .filter(|n| n.exists());
+            let nuc = std::env::var_os("FLOW_NUCLEATION_BUNDLE")
+                .map(PathBuf::from)
+                .filter(|n| n.exists())
+                .or_else(|| {
+                    p.parent()
+                        .map(|d| d.join("nucleation/index.bundle.mjs"))
+                        .filter(|n| n.exists())
+                });
             return Some((p, nuc));
         }
-    }
-    let default_cli = PathBuf::from(DEFAULT_FLOW_CLI);
-    if default_cli.exists() {
-        let nuc = PathBuf::from(DEFAULT_NUCLEATION_BUNDLE);
-        return Some((default_cli, nuc.exists().then_some(nuc)));
     }
     None
 }
@@ -385,12 +377,12 @@ mod tests {
 
     #[test]
     fn runs_sdf_playground_with_out_dir_trace_and_decodes_3d_schematic() {
-        let sdf_path =
-            Path::new("/Users/harrison/Documents/code/schemati/flow/flows/sdf-playground.json");
+        let sdf_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../flow-engine/tests/fixtures/flows/sdf-playground.json");
         if !sdf_path.exists() || find_flow_cli().is_none() {
             return;
         }
-        let bytes = std::fs::read(sdf_path).unwrap();
+        let bytes = std::fs::read(&sdf_path).unwrap();
         let doc = load_flow_bytes(&bytes).unwrap();
         let res = run_flow_sync(&doc, 1);
         assert!(res.success, "expected success, got error: {:?}", res.error);
@@ -410,13 +402,12 @@ mod tests {
 
     #[test]
     fn runs_island_cabin_builder_and_decodes_3d_schematic() {
-        let path = Path::new(
-            "/Users/harrison/Documents/code/schemati/flow/flows/island-cabin-builder.json",
-        );
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../flow-engine/tests/fixtures/flows/island-cabin-builder.json");
         if !path.exists() || find_flow_cli().is_none() {
             return;
         }
-        let bytes = std::fs::read(path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
         let doc = load_flow_bytes(&bytes).unwrap();
         let res = run_flow_sync(&doc, 2);
         assert!(res.success, "expected success, got error: {:?}", res.error);

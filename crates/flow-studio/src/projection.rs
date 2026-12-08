@@ -1256,12 +1256,11 @@ mod tests {
 
     #[test]
     fn projects_all_reference_format_3_flows_with_valid_edge_endpoints() {
-        let dir = std::path::Path::new("/Users/harrison/Documents/code/schemati/flow/flows");
-        if !dir.exists() {
-            return;
-        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../flow-engine/tests/fixtures/flows");
+        assert!(dir.is_dir(), "expected vendored fixtures at {}", dir.display());
         let mut checked = 0usize;
-        for entry in std::fs::read_dir(dir).unwrap() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;

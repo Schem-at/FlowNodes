@@ -23,14 +23,10 @@ static MODEL_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 static RESOURCE_PACK: RwLock<Option<(u64, Arc<ResourcePackSource>)>> = RwLock::new(None);
 static PACK_VERSION: AtomicU64 = AtomicU64::new(1);
 
-#[cfg(not(target_arch = "wasm32"))]
-const DEFAULT_NATIVE_PACK_ZIP: &str =
-    "/Users/harrison/Documents/code/schemati/flow/client/public/pack.zip";
-
 /// Returns `(pack_version, Arc<ResourcePackSource>)`.
 ///
-/// - Native: loads `FLOW_PACK_ZIP` or Schemat.io's `/pack.zip` layered over `builtin_procedural`
-///   if present, otherwise falls back to `builtin_procedural`.
+/// - Native: loads `FLOW_PACK_ZIP` layered over `builtin_procedural` if set and present,
+///   otherwise falls back to `builtin_procedural`.
 /// - WASM: returns the cached `/pack.zip` pack once `prefetch_web_resource_pack()` completes,
 ///   or `builtin_procedural` immediately while `/pack.zip` is still downloading.
 pub fn current_resource_pack() -> (u64, Arc<ResourcePackSource>) {
@@ -46,11 +42,7 @@ pub fn current_resource_pack() -> (u64, Arc<ResourcePackSource>) {
             let pack_path = std::env::var("FLOW_PACK_ZIP")
                 .ok()
                 .map(std::path::PathBuf::from)
-                .filter(|p| p.exists())
-                .or_else(|| {
-                    let p = std::path::PathBuf::from(DEFAULT_NATIVE_PACK_ZIP);
-                    p.exists().then_some(p)
-                });
+                .filter(|p| p.exists());
             pack_path
                 .and_then(|p| std::fs::read(p).ok())
                 .and_then(|bytes| ResourcePackSource::from_bytes_with_builtin_fallback(&bytes).ok())

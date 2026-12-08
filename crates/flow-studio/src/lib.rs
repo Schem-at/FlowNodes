@@ -133,13 +133,13 @@ pub fn run_native() {
 
     use crate::app::FlowStudioView;
 
-    const DEFAULT_FLOW_PATH: &str =
-        "/Users/harrison/Documents/code/schemati/flow/flows/build-animation.json";
-
     let initial_path = std::env::args()
         .nth(1)
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_FLOW_PATH));
+        .or_else(|| std::env::var_os("FLOW_INITIAL_PATH").map(PathBuf::from))
+        .unwrap_or_else(|| {
+            PathBuf::from("crates/flow-engine/tests/fixtures/flows/build-animation.json")
+        });
 
     gpui_platform::application()
         .with_assets(crate::icons::StudioAssets)

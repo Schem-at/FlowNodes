@@ -218,10 +218,27 @@ pub fn builtin_starter_flow() -> FlowDocument {
 // ---------------------------------------------------------------------------
 
 #[cfg(not(target_arch = "wasm32"))]
-const SAMPLE_FLOWS_DIR: &str = "/Users/harrison/Documents/code/schemati/flow/flows";
+fn native_sample_flows_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("FLOW_SAMPLES_DIR") {
+        let p = PathBuf::from(dir);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    for rel in ["crates/flow-engine/tests/fixtures/flows", "flows"] {
+        let p = PathBuf::from(rel);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    None
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn discover_native_samples() -> Vec<SampleEntry> {
+    let Some(dir) = native_sample_flows_dir() else {
+        return Vec::new();
+    };
     let preferred = [
         "sdf-playground.json",
         "island-cabin-builder.json",
@@ -229,7 +246,6 @@ pub fn discover_native_samples() -> Vec<SampleEntry> {
         "circuit-lab.json",
         "skin-statue.json",
     ];
-    let dir = PathBuf::from(SAMPLE_FLOWS_DIR);
     let mut out = Vec::new();
     for name in preferred {
         let p = dir.join(name);
@@ -274,7 +290,13 @@ pub fn load_native_initial_context(initial_path: PathBuf) -> InitialContext {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_native_export(flow: &FlowDocument, as_bundle: bool) -> Result<String, String> {
-    let exports_dir = PathBuf::from("/Users/harrison/RustroverProjects/FlowNodes/exports");
+    let exports_dir = std::env::var_os("FLOW_EXPORTS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .unwrap_or_else(|_| std::env::temp_dir())
+                .join("exports")
+        });
     let _ = std::fs::create_dir_all(&exports_dir);
     let stem = if flow.id.is_empty() { "flow" } else { &flow.id };
     let dest = if as_bundle {
