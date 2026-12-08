@@ -1,6 +1,6 @@
 [package]
 name = "flow-engine"
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -22,8 +22,8 @@ ffi = []
 parallel = ["dep:rayon"]
 
 [dependencies]
-nucleation = { path = "../../../Nucleation", default-features = false, features = ["voxelize", "mc-tick", "legacy-upgrade"] }
-mc-tick = { path = "../../../Nucleation/crates/mc-tick" }
+nucleation = { git = "https://github.com/Schem-at/Nucleation.git", rev = "06f02b814dc3962ffbfbdca2379167ba147e27e6", default-features = false, features = ["voxelize", "mc-tick", "legacy-upgrade"] }
+mc-tick = { git = "https://github.com/Schem-at/Nucleation.git", rev = "06f02b814dc3962ffbfbdca2379167ba147e27e6" }
 quartz_nbt = { version = "0.2.9", features = ["preserve_order"] }
 
 # Pure-Rust TypeScript parser + type-stripper + codegen (matches flow-studio version)

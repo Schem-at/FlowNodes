@@ -1042,8 +1042,9 @@ mod tests {
 
     #[test]
     fn real_pack_zip_renders_item_textures_if_present() {
-        let pack_path = "/Volumes/dock_m2/code/openschematic/storage/minecraft/pack.zip";
-        let Ok(bytes) = std::fs::read(pack_path) else {
+        let pack_path = std::env::var("FLOW_STUDIO_PACK_ZIP")
+            .unwrap_or_else(|_| "../openschematic/storage/minecraft/pack.zip".to_owned());
+        let Ok(bytes) = std::fs::read(&pack_path) else {
             return;
         };
         let pack = ResourcePackSource::from_bytes_with_builtin_fallback(&bytes)

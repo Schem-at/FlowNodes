@@ -250,7 +250,6 @@ pub fn load_doc_image_native(path: &str) -> Option<(Arc<RenderImage>, u32, u32)>
     let candidates = [
         std::path::PathBuf::from(rel),
         std::path::PathBuf::from("../openschematic/public").join(rel),
-        std::path::PathBuf::from("/Volumes/dock_m2/code/openschematic/public").join(rel),
     ];
     for p in candidates {
         if let Ok(bytes) = std::fs::read(&p)
