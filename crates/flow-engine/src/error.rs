@@ -370,25 +370,126 @@ impl RunGuard {
         usize::try_from(bytes_u128).ok()
     }
 
-    /// Estimate storage bytes of an existing `UniversalSchematic`.
+    /// Estimate Rust heap footprint of a single [`nucleation::nbt::NbtValue`].
+    pub fn estimate_nbt_value_bytes(v: &nucleation::nbt::NbtValue) -> usize {
+        use nucleation::nbt::NbtValue;
+        let base = std::mem::size_of::<NbtValue>();
+        let payload = match v {
+            NbtValue::String(s) => s.len().saturating_add(24),
+            NbtValue::ByteArray(a) => a.len(),
+            NbtValue::IntArray(a) => a.len().saturating_mul(4),
+            NbtValue::LongArray(a) => a.len().saturating_mul(8),
+            NbtValue::List(items) => items
+                .iter()
+                .fold(24usize, |acc, item| acc.saturating_add(Self::estimate_nbt_value_bytes(item))),
+            NbtValue::Compound(map) => Self::estimate_nbt_map_bytes(map),
+            _ => 0,
+        };
+        base.saturating_add(payload)
+    }
+
+    /// Estimate Rust heap footprint of a [`nucleation::nbt::NbtMap`] including hash/index buckets.
+    pub fn estimate_nbt_map_bytes(map: &nucleation::nbt::NbtMap) -> usize {
+        let mut total = 64usize;
+        for (k, v) in map.iter() {
+            // Key String header + bytes + map entry/bucket overhead + value footprint.
+            total = total
+                .saturating_add(64)
+                .saturating_add(k.len())
+                .saturating_add(Self::estimate_nbt_value_bytes(v));
+        }
+        total
+    }
+
+    /// Estimate Rust heap footprint of a single [`nucleation::block_entity::BlockEntity`] stored in a region.
+    pub fn estimate_block_entity_bytes(be: &nucleation::block_entity::BlockEntity) -> usize {
+        160usize
+            .saturating_add(be.id.len())
+            .saturating_add(Self::estimate_nbt_map_bytes(&be.nbt))
+    }
+
+    /// Estimate Rust heap footprint of a single entity NBT value.
+    pub fn estimate_entity_nbt_value_bytes(v: &nucleation::NbtValue) -> usize {
+        use nucleation::NbtValue as EntityNbtValue;
+        let base = std::mem::size_of::<EntityNbtValue>();
+        let payload = match v {
+            EntityNbtValue::String(s) => s.len().saturating_add(24),
+            EntityNbtValue::ByteArray(a) => a.len(),
+            EntityNbtValue::IntArray(a) => a.len().saturating_mul(4),
+            EntityNbtValue::LongArray(a) => a.len().saturating_mul(8),
+            EntityNbtValue::List(items) => items.iter().fold(24usize, |acc, item| {
+                acc.saturating_add(Self::estimate_entity_nbt_value_bytes(item))
+            }),
+            EntityNbtValue::Compound(map) => {
+                let mut total = 64usize;
+                for (k, val) in map {
+                    total = total
+                        .saturating_add(64)
+                        .saturating_add(k.len())
+                        .saturating_add(Self::estimate_entity_nbt_value_bytes(val));
+                }
+                total
+            }
+            _ => 0,
+        };
+        base.saturating_add(payload)
+    }
+
+    /// Estimate Rust heap footprint of a single [`nucleation::Entity`] stored in a region.
+    pub fn estimate_entity_bytes(e: &nucleation::Entity) -> usize {
+        let mut total = 160usize.saturating_add(e.id.len());
+        for (k, v) in &e.nbt {
+            total = total
+                .saturating_add(64)
+                .saturating_add(k.len())
+                .saturating_add(Self::estimate_entity_nbt_value_bytes(v));
+        }
+        total
+    }
+
+    /// Estimate Rust heap footprint of all block entities and entities inside a region.
+    fn estimate_region_aux_bytes(region: &nucleation::Region) -> usize {
+        let mut total = 0usize;
+        for be in region.block_entities.values() {
+            total = total.saturating_add(Self::estimate_block_entity_bytes(be));
+        }
+        for e in &region.entities {
+            total = total.saturating_add(Self::estimate_entity_bytes(e));
+        }
+        total
+    }
+
+    /// Estimate Rust heap footprint of all block entities and entities across a schematic.
+    pub fn estimate_schematic_aux_bytes(schem: &nucleation::UniversalSchematic) -> usize {
+        let mut total = Self::estimate_region_aux_bytes(&schem.default_region);
+        for region in schem.other_regions.values() {
+            total = total.saturating_add(Self::estimate_region_aux_bytes(region));
+        }
+        total
+    }
+
+    /// Estimate total Rust heap bytes of an existing `UniversalSchematic` (voxel storage +
+    /// block entities + entities).
     pub fn estimate_schematic_bytes(schem: &nucleation::UniversalSchematic) -> usize {
         let blocks = schem.total_blocks().max(0) as usize;
-        if let Some(bounds) = schem.get_content_bounds() {
+        let voxel_bytes = if let Some(bounds) = schem.get_content_bounds() {
             Self::estimate_region_storage_bytes(bounds.min, bounds.max, blocks)
                 .unwrap_or(usize::MAX)
         } else {
             let (sx, sy, sz) = schem.default_region.size;
             if sx <= 1 && sy <= 1 && sz <= 1 && blocks == 0 {
-                return 0;
+                0
+            } else {
+                let pos = schem.default_region.position;
+                let max = (
+                    pos.0.saturating_add(sx.saturating_sub(1)),
+                    pos.1.saturating_add(sy.saturating_sub(1)),
+                    pos.2.saturating_add(sz.saturating_sub(1)),
+                );
+                Self::estimate_region_storage_bytes(pos, max, blocks).unwrap_or(usize::MAX)
             }
-            let pos = schem.default_region.position;
-            let max = (
-                pos.0.saturating_add(sx.saturating_sub(1)),
-                pos.1.saturating_add(sy.saturating_sub(1)),
-                pos.2.saturating_add(sz.saturating_sub(1)),
-            );
-            Self::estimate_region_storage_bytes(pos, max, blocks).unwrap_or(usize::MAX)
-        }
+        };
+        voxel_bytes.saturating_add(Self::estimate_schematic_aux_bytes(schem))
     }
 
     /// Enforce `max_blocks_per_build` and charge estimated schematic storage bytes to the guard.

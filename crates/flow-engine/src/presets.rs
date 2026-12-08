@@ -666,13 +666,18 @@ fn paste_into_guarded(
         (paste_min, paste_max)
     };
     let prev_bytes = RunGuard::estimate_schematic_bytes(dst);
+    let src_aux = RunGuard::estimate_schematic_aux_bytes(src);
     let next_bytes = RunGuard::estimate_region_storage_bytes(
         new_min,
         new_max,
         dst_blocks.saturating_add(src_blocks),
     )
-    .ok_or_else(|| guard.trip(FlowError::memory_limit("Pasted schematic bounds overflow")))?;
-    let delta = next_bytes.saturating_sub(prev_bytes).max(src_blocks.saturating_mul(4));
+    .ok_or_else(|| guard.trip(FlowError::memory_limit("Pasted schematic bounds overflow")))?
+    .saturating_add(RunGuard::estimate_schematic_aux_bytes(dst))
+    .saturating_add(src_aux);
+    let delta = next_bytes
+        .saturating_sub(prev_bytes)
+        .max(src_blocks.saturating_mul(4).saturating_add(src_aux));
     if delta > 0 {
         guard.reserve_host_bytes(delta)?;
     }

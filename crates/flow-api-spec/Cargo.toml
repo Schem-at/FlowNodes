@@ -1,6 +1,6 @@
 [package]
 name = "flow-api-spec"
-version = "0.3.0"
+version = "0.3.1"
 edition.workspace = true
 license.workspace = true
 description = "Single source of truth for the Flow / Nucleation scripting API reference, completion docs, and guides"

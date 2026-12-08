@@ -120,7 +120,7 @@ fn prepare_schematic_for_version<'a>(
         return Ok(Cow::Borrowed(s));
     }
     let mut converted = s.clone();
-    let _ = converted.convert_to_data_version(dv);
+    crate::containers::convert_schematic_for_data_version(&mut converted, dv);
     Ok(Cow::Owned(converted))
 }
 

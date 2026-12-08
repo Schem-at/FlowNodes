@@ -63,7 +63,7 @@ pub(crate) fn voxelize_field_guarded(
         .is_some_and(|rem| rem.as_millis() <= 250);
 
     if needs_depth {
-        let xz_step = if guard.has_time_or_cancel_limit() { 16 } else { 32 };
+        let xz_step = if guard.has_time_or_cancel_limit() { 8 } else { 32 };
         let mut tx = x0;
         while tx <= x1 {
             let tx1 = (tx.saturating_add(xz_step - 1)).min(x1);

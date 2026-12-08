@@ -424,10 +424,37 @@ fn install_build_bindings<'js>(
                         .map_err(|e| js_err(&ctx, e))?;
                     let norm = normalize_block_id(&block);
                     if norm.contains('[') || norm.contains('{') {
+                        let has_nbt = norm.contains('{');
+                        let pre_charge = if has_nbt {
+                            norm.len().saturating_mul(2).max(128)
+                        } else if norm.len() > 256 {
+                            norm.len()
+                        } else {
+                            0
+                        };
+                        if pre_charge > 0 {
+                            run_guard
+                                .reserve_host_bytes(pre_charge)
+                                .map_err(|e| js_err(&ctx, e))?;
+                        }
                         let schem = entry.schem_mut();
                         schem
                             .set_block_from_string(x, y, z, &norm)
                             .map_err(|e| js_err(&ctx, e))?;
+                        if has_nbt
+                            && let Some(be) = schem.get_block_entity(BlockPosition { x, y, z })
+                        {
+                            // Charge both the stored BlockEntity NBT and Nucleation's
+                            // `block_string_cache` entry for unique NBT block strings.
+                            let actual = RunGuard::estimate_block_entity_bytes(be)
+                                .saturating_add(norm.len())
+                                .saturating_add(64);
+                            if actual > pre_charge {
+                                run_guard
+                                    .reserve_host_bytes(actual - pre_charge)
+                                    .map_err(|e| js_err(&ctx, e))?;
+                            }
+                        }
                         return Ok(true);
                     }
                     if Arc::strong_count(&entry.schem) > 1 {
@@ -495,6 +522,15 @@ fn install_build_bindings<'js>(
                         )
                         .map_err(|e| js_err(&ctx, e))?;
                     let norm = normalize_block_id(&block);
+                    if norm.contains('{') {
+                        let nbt_charge = norm
+                            .len()
+                            .saturating_mul(2)
+                            .saturating_add(vol.saturating_mul(256));
+                        run_guard
+                            .reserve_host_bytes(nbt_charge)
+                            .map_err(|e| js_err(&ctx, e))?;
+                    }
                     entry.schem_mut().fill_cuboid_str((x1, y1, z1), (x2, y2, z2), &norm);
                     run_guard
                         .check_blocks(entry.schem.total_blocks().max(0) as usize)
@@ -787,7 +823,8 @@ fn install_build_bindings<'js>(
                             .reserve_for_bounds(paste_min, paste_max, src_blocks, &run_guard)
                             .map_err(|e| js_err(&ctx, e))?;
                         let storage_delta = entry.charged_bytes.saturating_sub(before_charged);
-                        let work_charge = src_blocks.saturating_mul(4);
+                        let src_aux_bytes = RunGuard::estimate_schematic_aux_bytes(&src);
+                        let work_charge = src_blocks.saturating_mul(4).saturating_add(src_aux_bytes);
                         if work_charge > storage_delta {
                             run_guard
                                 .reserve_host_bytes(work_charge - storage_delta)
@@ -1192,8 +1229,9 @@ fn install_build_bindings<'js>(
                       -> JsResult<bool> {
                     let mut guard = st.borrow_mut();
                     let run_guard = Arc::clone(&guard.guard);
+                    let pre_charge = snbt.len().saturating_mul(2).max(128);
                     run_guard
-                        .reserve_host_bytes(snbt.len().max(128))
+                        .reserve_host_bytes(pre_charge)
                         .map_err(|e| js_err(&ctx, e))?;
                     let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
                     entry
@@ -1204,6 +1242,12 @@ fn install_build_bindings<'js>(
                     let nbt = NbtMap::from_quartz_nbt(&compound);
                     let mut be = BlockEntity::new(normalize_block_id(&entity_id), (x, y, z));
                     be.set_nbt(nbt);
+                    let actual = RunGuard::estimate_block_entity_bytes(&be);
+                    if actual > pre_charge {
+                        run_guard
+                            .reserve_host_bytes(actual - pre_charge)
+                            .map_err(|e| js_err(&ctx, e))?;
+                    }
                     entry
                         .schem_mut()
                         .set_block_entity(BlockPosition { x, y, z }, be);
@@ -1227,37 +1271,25 @@ fn install_build_bindings<'js>(
                       raw_signal: f64,
                       raw_facing: String|
                       -> JsResult<bool> {
-                    const BARREL_ITEMS: [i32; 16] = [
-                        0, 1, 124, 247, 371, 494, 618, 741, 865, 988, 1111, 1235, 1358, 1482, 1605,
-                        1728,
-                    ];
-                    let sig = raw_signal.round().clamp(0.0, 15.0) as usize;
+                    use crate::containers::{build_container_block_entity, items_for_signal};
+                    let sig = raw_signal.round().clamp(0.0, 15.0) as u8;
                     let facing = match raw_facing.as_str() {
                         "down" | "north" | "south" | "east" | "west" => raw_facing.as_str(),
                         _ => "up",
                     };
-                    let mut rem = BARREL_ITEMS[sig];
-                    let mut slots = Vec::new();
-                    let mut slot = 0;
-                    while rem > 0 && slot < 27 {
-                        let cnt = rem.min(64);
-                        slots.push(format!(
-                            "{{Slot:{slot}b,id:\"minecraft:redstone\",count:{cnt}b,Count:{cnt}b}}"
-                        ));
-                        rem -= cnt;
-                        slot += 1;
-                    }
-                    let snbt = format!("{{Items:[{}]}}", slots.join(","));
-                    let compound =
-                        quartz_nbt::snbt::parse(&snbt).map_err(|e| js_err(&ctx, e))?;
-                    let nbt = NbtMap::from_quartz_nbt(&compound);
-                    let mut be = BlockEntity::new("minecraft:barrel".to_owned(), (x, y, z));
-                    be.set_nbt(nbt);
+                    let slots = items_for_signal(27, sig, "minecraft:redstone");
+                    let be = build_container_block_entity(
+                        "minecraft:barrel",
+                        (x, y, z),
+                        &slots,
+                        None,
+                        None,
+                    );
 
                     let mut guard = st.borrow_mut();
                     let run_guard = Arc::clone(&guard.guard);
                     run_guard
-                        .reserve_host_bytes(snbt.len().max(128))
+                        .reserve_host_bytes(RunGuard::estimate_block_entity_bytes(&be))
                         .map_err(|e| js_err(&ctx, e))?;
                     let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
                     entry
@@ -1296,6 +1328,11 @@ fn install_build_bindings<'js>(
                         build_container_block_entity, container_spec_for_block, items_for_signal,
                         parse_container_items_json,
                     };
+                    let run_guard = Arc::clone(&st.borrow().guard);
+                    let pre_charge = spec_json.len().max(128);
+                    run_guard
+                        .reserve_host_bytes(pre_charge)
+                        .map_err(|e| js_err(&ctx, e))?;
                     let spec_val: JsonValue =
                         serde_json::from_str(&spec_json).unwrap_or(JsonValue::Null);
                     let block = spec_val
@@ -1331,12 +1368,14 @@ fn install_build_bindings<'js>(
                         custom_name,
                         lock,
                     );
+                    let actual = RunGuard::estimate_block_entity_bytes(&be);
+                    if actual > pre_charge {
+                        run_guard
+                            .reserve_host_bytes(actual - pre_charge)
+                            .map_err(|e| js_err(&ctx, e))?;
+                    }
 
                     let mut guard = st.borrow_mut();
-                    let run_guard = Arc::clone(&guard.guard);
-                    run_guard
-                        .reserve_host_bytes(spec_json.len().max(128))
-                        .map_err(|e| js_err(&ctx, e))?;
                     let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
                     entry
                         .reserve_for_bounds((x, y, z), (x, y, z), 1, &run_guard)
@@ -1378,12 +1417,19 @@ fn install_build_bindings<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, id: String, x: i32, y: i32, z: i32, disc: String| -> JsResult<bool> {
                     use crate::containers::build_jukebox_block_entity;
-                    let (block_state, be) = build_jukebox_block_entity((x, y, z), &disc);
-                    let mut guard = st.borrow_mut();
-                    let run_guard = Arc::clone(&guard.guard);
+                    let run_guard = Arc::clone(&st.borrow().guard);
+                    let pre_charge = disc.len().max(128);
                     run_guard
-                        .reserve_host_bytes(disc.len().max(128))
+                        .reserve_host_bytes(pre_charge)
                         .map_err(|e| js_err(&ctx, e))?;
+                    let (block_state, be) = build_jukebox_block_entity((x, y, z), &disc);
+                    let actual = RunGuard::estimate_block_entity_bytes(&be);
+                    if actual > pre_charge {
+                        run_guard
+                            .reserve_host_bytes(actual - pre_charge)
+                            .map_err(|e| js_err(&ctx, e))?;
+                    }
+                    let mut guard = st.borrow_mut();
                     let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
                     entry
                         .reserve_for_bounds((x, y, z), (x, y, z), 1, &run_guard)
@@ -1414,6 +1460,11 @@ fn install_build_bindings<'js>(
                       opts_json: String|
                       -> JsResult<bool> {
                     use crate::containers::build_lectern_block_entity;
+                    let run_guard = Arc::clone(&st.borrow().guard);
+                    let pre_charge = pages_json.len().saturating_add(opts_json.len()).max(128);
+                    run_guard
+                        .reserve_host_bytes(pre_charge)
+                        .map_err(|e| js_err(&ctx, e))?;
                     let pages_val: JsonValue =
                         serde_json::from_str(&pages_json).unwrap_or(JsonValue::Null);
                     let pages: Vec<String> = match pages_val {
@@ -1436,11 +1487,13 @@ fn install_build_bindings<'js>(
 
                     let (block_state, be) =
                         build_lectern_block_entity((x, y, z), &pages, title, author, facing, page);
+                    let actual = RunGuard::estimate_block_entity_bytes(&be);
+                    if actual > pre_charge {
+                        run_guard
+                            .reserve_host_bytes(actual - pre_charge)
+                            .map_err(|e| js_err(&ctx, e))?;
+                    }
                     let mut guard = st.borrow_mut();
-                    let run_guard = Arc::clone(&guard.guard);
-                    run_guard
-                        .reserve_host_bytes(pages_json.len().saturating_add(opts_json.len()).max(128))
-                        .map_err(|e| js_err(&ctx, e))?;
                     let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
                     entry
                         .reserve_for_bounds((x, y, z), (x, y, z), 1, &run_guard)
@@ -1471,6 +1524,11 @@ fn install_build_bindings<'js>(
                       opts_json: String|
                       -> JsResult<bool> {
                     use crate::containers::build_sign_block_entity;
+                    let run_guard = Arc::clone(&st.borrow().guard);
+                    let pre_charge = lines_json.len().saturating_add(opts_json.len()).max(128);
+                    run_guard
+                        .reserve_host_bytes(pre_charge)
+                        .map_err(|e| js_err(&ctx, e))?;
                     let parse_lines = |v: &JsonValue| -> Vec<String> {
                         match v {
                             JsonValue::Array(arr) => arr
@@ -1520,11 +1578,13 @@ fn install_build_bindings<'js>(
                         glowing,
                         waxed,
                     );
+                    let actual = RunGuard::estimate_block_entity_bytes(&be);
+                    if actual > pre_charge {
+                        run_guard
+                            .reserve_host_bytes(actual - pre_charge)
+                            .map_err(|e| js_err(&ctx, e))?;
+                    }
                     let mut guard = st.borrow_mut();
-                    let run_guard = Arc::clone(&guard.guard);
-                    run_guard
-                        .reserve_host_bytes(lines_json.len().saturating_add(opts_json.len()).max(128))
-                        .map_err(|e| js_err(&ctx, e))?;
                     let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
                     entry
                         .reserve_for_bounds((x, y, z), (x, y, z), 1, &run_guard)
@@ -1555,6 +1615,11 @@ fn install_build_bindings<'js>(
                       opts_json: String|
                       -> JsResult<bool> {
                     use crate::containers::build_item_frame_entity;
+                    let run_guard = Arc::clone(&st.borrow().guard);
+                    let pre_charge = item.len().saturating_add(opts_json.len()).max(128);
+                    run_guard
+                        .reserve_host_bytes(pre_charge)
+                        .map_err(|e| js_err(&ctx, e))?;
                     let opts: JsonValue =
                         serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
                     let facing = opts.get("facing").and_then(JsonValue::as_str).unwrap_or("north");
@@ -1577,11 +1642,13 @@ fn install_build_bindings<'js>(
                         fixed,
                         custom_name,
                     );
+                    let actual = RunGuard::estimate_entity_bytes(&entity);
+                    if actual > pre_charge {
+                        run_guard
+                            .reserve_host_bytes(actual - pre_charge)
+                            .map_err(|e| js_err(&ctx, e))?;
+                    }
                     let mut guard = st.borrow_mut();
-                    let run_guard = Arc::clone(&guard.guard);
-                    run_guard
-                        .reserve_host_bytes(opts_json.len().max(128))
-                        .map_err(|e| js_err(&ctx, e))?;
                     let entry = guard.get_schem_entry_mut(&id).map_err(|e| js_err(&ctx, e))?;
                     entry
                         .prepare_cow_clone(&run_guard)
@@ -3058,16 +3125,34 @@ fn install_palette_sim_anim_bindings<'js>(
                             Arc::clone(&st_ref.guard),
                         )
                     };
+                    let norm = normalize_block_id(&block);
+                    let pre_charge = if norm.contains('{') {
+                        norm.len().saturating_mul(2).max(128)
+                    } else {
+                        norm.len().max(32)
+                    };
                     run_guard
-                        .reserve_host_bytes(32)
+                        .reserve_host_bytes(pre_charge)
                         .map_err(|e| js_err(&ctx, e))?;
                     let mut lock = anim.lock().map_err(|e| js_err(&ctx, e))?;
                     let cur_blocks = lock.schematic().total_blocks().max(0) as usize;
                     run_guard
                         .check_blocks(cur_blocks.saturating_add(1))
                         .map_err(|e| js_err(&ctx, e))?;
-                    lock.set_block(x, y, z, &normalize_block_id(&block))
+                    lock.set_block(x, y, z, &norm)
                         .map_err(|e| js_err(&ctx, e))?;
+                    if norm.contains('{')
+                        && let Some(be) = lock.schematic().get_block_entity(BlockPosition { x, y, z })
+                    {
+                        let actual = RunGuard::estimate_block_entity_bytes(be)
+                            .saturating_add(norm.len())
+                            .saturating_add(64);
+                        if actual > pre_charge {
+                            run_guard
+                                .reserve_host_bytes(actual - pre_charge)
+                                .map_err(|e| js_err(&ctx, e))?;
+                        }
+                    }
                     Ok(true)
                 },
             )?,

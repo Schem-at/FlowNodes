@@ -1,6 +1,6 @@
 [package]
 name = "flow-studio"
-version = "0.3.0"
+version = "0.3.1"
 edition.workspace = true
 license.workspace = true
 description = "Flow format-3 visual node-graph editor and runner built on gpui-graph and gpui-component"

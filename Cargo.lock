@@ -1789,11 +1789,11 @@ checksum = "8ce81f49ae8a0482e4c55ea62ebbd7e5a686af544c00b9d090bba3ff9be97b3d"
 
 [[package]]
 name = "flow-api-spec"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "flow-engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1819,7 +1819,7 @@ dependencies = [
 
 [[package]]
 name = "flow-studio"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2380,7 +2380,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-graph"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "gpui-pre",
  "indexmap",

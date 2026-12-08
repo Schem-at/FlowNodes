@@ -1300,7 +1300,7 @@ fn convert_flow_value_for_data_version(
                 || s.metadata.source_data_version != Some(target_dv)
             {
                 let mut converted = (**s).clone();
-                let _ = converted.convert_to_data_version(target_dv);
+                crate::containers::convert_schematic_for_data_version(&mut converted, target_dv);
                 *s = Arc::new(converted);
             }
         }

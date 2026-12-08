@@ -717,3 +717,145 @@ fn tiled_voxelize_matches_direct_nucleation_output_deterministically() {
     let has_stone = counts.iter().any(|(b, n)| b.get_name() == "minecraft:stone" && *n > 0);
     assert!(has_grass && has_dirt && has_stone, "islandTerrain layers must match");
 }
+
+#[test]
+fn block_entity_nbt_allocations_are_charged_to_run_memory_limit() {
+    let mem_cap = 16 * 1024 * 1024; // 16 MiB — matches the connector-tab repro
+
+    // 1. 10,000 unique signs with 4 KB text each via Build.set block-string SNBT (~40 MB+).
+    let set_nbt_doc = single_code_doc(
+        r#"
+        const b = Build.create("sign_nbt_bomb");
+        const pad = "x".repeat(4000);
+        for (let i = 0; i < 10000; i++) {
+            b.set(i, 0, 0, `minecraft:oak_sign{front_text:{messages:["sign_${i}_${pad}","","",""]}}`);
+        }
+        return { b };
+        "#,
+    );
+    let mut engine = FlowEngine::with_options(EngineOptions {
+        max_total_host_bytes: mem_cap,
+        max_memory_bytes: mem_cap,
+        use_cache: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let err = engine.run(&set_nbt_doc, &Map::new()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::MemoryLimit, "b.set sign NBT bomb: {err}");
+
+    // 2. 10,000 unique signs with 4 KB text each via Build.setSign (~40 MB+).
+    let set_sign_doc = single_code_doc(
+        r#"
+        const b = Build.create("sign_helper_bomb");
+        const pad = "y".repeat(4000);
+        for (let i = 0; i < 10000; i++) {
+            b.setSign(i, 0, 0, [`sign_${i}_${pad}`]);
+        }
+        return { b };
+        "#,
+    );
+    let err = engine.run(&set_sign_doc, &Map::new()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::MemoryLimit, "b.setSign bomb: {err}");
+
+    // 3. 10,000 unique signs with 4 KB text each via Build.setBlockEntity (~40 MB+).
+    let set_be_doc = single_code_doc(
+        r#"
+        const b = Build.create("be_bomb");
+        const pad = "z".repeat(4000);
+        for (let i = 0; i < 10000; i++) {
+            b.setBlockEntity(i, 0, 0, "minecraft:sign", `{front_text:{messages:["be_${i}_${pad}","","",""]}}`);
+        }
+        return { b };
+        "#,
+    );
+    let err = engine.run(&set_be_doc, &Map::new()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::MemoryLimit, "b.setBlockEntity bomb: {err}");
+
+    // 4. 10,000 unique lecterns with 4 KB book pages (~40 MB+).
+    let lectern_doc = single_code_doc(
+        r#"
+        const b = Build.create("lectern_bomb");
+        const pad = "p".repeat(4000);
+        for (let i = 0; i < 10000; i++) {
+            b.setLectern(i, 0, 0, [`page_${i}_${pad}`]);
+        }
+        return { b };
+        "#,
+    );
+    let err = engine.run(&lectern_doc, &Map::new()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::MemoryLimit, "b.setLectern bomb: {err}");
+
+    // 5. 10,000 unique named containers with 4 KB item names (~40 MB+).
+    let container_doc = single_code_doc(
+        r#"
+        const b = Build.create("chest_bomb");
+        const pad = "c".repeat(4000);
+        for (let i = 0; i < 10000; i++) {
+            b.setChest(i, 0, 0, [{ slot: 0, id: "minecraft:diamond", count: 1, name: `item_${i}_${pad}` }]);
+        }
+        return { b };
+        "#,
+    );
+    let err = engine.run(&container_doc, &Map::new()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::MemoryLimit, "b.setChest bomb: {err}");
+
+    // 6. Build.box filling 20,000 NBT block entities in a single call under a 2 MiB host budget.
+    let box_nbt_doc = single_code_doc(
+        r#"
+        const b = Build.create("box_nbt_bomb");
+        b.box(0, 0, 0, 19, 19, 49, 'minecraft:oak_sign{front_text:{messages:["hi","","",""]}}');
+        return { b };
+        "#,
+    );
+    let mut small_engine = FlowEngine::with_options(EngineOptions {
+        max_total_host_bytes: 2 * 1024 * 1024,
+        use_cache: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let err = small_engine.run(&box_nbt_doc, &Map::new()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::MemoryLimit, "b.box NBT bomb: {err}");
+
+    // 7. Build.paste duplicating a sign-heavy schematic repeatedly under a 4 MiB host budget.
+    let paste_nbt_doc = single_code_doc(
+        r#"
+        const stamp = Build.create("stamp");
+        const pad = "m".repeat(2000);
+        for (let i = 0; i < 200; i++) {
+            stamp.setSign(i, 0, 0, [`s_${i}_${pad}`]);
+        }
+        const dst = Build.create("dst");
+        for (let r = 0; r < 20; r++) {
+            dst.paste(stamp, 0, r, 0);
+        }
+        return { dst };
+        "#,
+    );
+    let mut paste_engine = FlowEngine::with_options(EngineOptions {
+        max_total_host_bytes: 4 * 1024 * 1024,
+        use_cache: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let err = paste_engine.run(&paste_nbt_doc, &Map::new()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::MemoryLimit, "b.paste sign-NBT bomb: {err}");
+
+    // 8. Positive accounting check: a small sign build stays well within 16 MiB and reports
+    //    host_bytes_used proportional to the sign NBT stored.
+    let small_sign_doc = single_code_doc(
+        r#"
+        const b = Build.create("small_signs");
+        const pad = "s".repeat(4000);
+        for (let i = 0; i < 100; i++) {
+            b.setSign(i, 0, 0, [`ok_${i}_${pad}`]);
+        }
+        return { b };
+        "#,
+    );
+    let res = engine.run(&small_sign_doc, &Map::new()).expect("100 signs fit under 16 MiB");
+    assert!(
+        res.stats.host_bytes_used >= 450_000,
+        "expected >= 450 KB charged for 100 x 4 KB signs, got {}",
+        res.stats.host_bytes_used
+    );
+}

@@ -1547,3 +1547,400 @@ return { build: b };
     .unwrap();
     assert!(bad_engine.run(&direct_doc, &Map::new()).is_err());
 }
+
+#[test]
+fn text_components_match_target_minecraft_version_across_signs_containers_lecterns_items_and_lore() {
+    use quartz_nbt::{io as nbt_io, NbtCompound, NbtList, NbtTag};
+    use std::io::Cursor;
+
+    fn read_gz_nbt(bytes: &[u8]) -> NbtCompound {
+        nbt_io::read_nbt(&mut Cursor::new(bytes), nbt_io::Flavor::GzCompressed)
+            .expect("valid gzipped NBT")
+            .0
+    }
+
+    fn find_litematic_be(root: &NbtCompound, x: i32, y: i32, z: i32) -> &NbtCompound {
+        let regions = root.get::<_, &NbtCompound>("Regions").unwrap();
+        let region = regions
+            .inner()
+            .values()
+            .next()
+            .and_then(|t| match t {
+                NbtTag::Compound(c) => Some(c),
+                _ => None,
+            })
+            .unwrap();
+        let tes = region.get::<_, &NbtList>("TileEntities").unwrap();
+        for tag in tes.as_ref() {
+            if let NbtTag::Compound(c) = tag
+                && c.get::<_, i32>("x").ok() == Some(x)
+                && c.get::<_, i32>("y").ok() == Some(y)
+                && c.get::<_, i32>("z").ok() == Some(z)
+            {
+                return c;
+            }
+        }
+        panic!("missing litematic tile entity at ({x},{y},{z})");
+    }
+
+    fn find_litematic_entity(root: &NbtCompound) -> &NbtCompound {
+        let regions = root.get::<_, &NbtCompound>("Regions").unwrap();
+        let region = regions
+            .inner()
+            .values()
+            .next()
+            .and_then(|t| match t {
+                NbtTag::Compound(c) => Some(c),
+                _ => None,
+            })
+            .unwrap();
+        let entities = region.get::<_, &NbtList>("Entities").unwrap();
+        match entities.as_ref().first().expect("item frame entity") {
+            NbtTag::Compound(c) => c,
+            other => panic!("expected entity compound, got {other:?}"),
+        }
+    }
+
+    fn find_schem_be(root: &NbtCompound, x: i32, y: i32, z: i32) -> &NbtCompound {
+        let schem = root.get::<_, &NbtCompound>("Schematic").unwrap();
+        let blocks = schem.get::<_, &NbtCompound>("Blocks").unwrap();
+        let bes = blocks.get::<_, &NbtList>("BlockEntities").unwrap();
+        for tag in bes.as_ref() {
+            if let NbtTag::Compound(c) = tag
+                && let Ok(pos) = c.get::<_, &[i32]>("Pos")
+                && pos == [x, y, z]
+            {
+                return c.get::<_, &NbtCompound>("Data").unwrap();
+            }
+        }
+        panic!("missing schem block entity at ({x},{y},{z})");
+    }
+
+    let script = r#"
+const b = Build.create("text_versions");
+b.setSign(0, 0, 0, ["Storage Bay", "Sig: 13"], {
+  wood: "spruce",
+  wall: true,
+  backLines: ["Back Line"],
+});
+// Raw JSON-encoded sign text (legacy SNBT) must normalize to NBT components for 1.21.5+.
+b.set(1, 0, 0, "minecraft:oak_sign[rotation=0]");
+b.setBlockEntity(
+  1, 0, 0,
+  "minecraft:sign",
+  '{front_text:{messages:["{\\"text\\":\\"Raw Plain\\"}","{\\"text\\":\\"Gold\\",\\"color\\":\\"gold\\",\\"bold\\":true}","",""],color:"black",has_glowing_text:0b},back_text:{messages:["","","",""],color:"black",has_glowing_text:0b},is_waxed:0b}'
+);
+b.setChest(2, 0, 0, [
+  { slot: 0, id: "minecraft:compass", count: 1, name: "Home" },
+], { facing: "north", name: "Treasure Chest" });
+// Chest with item_name + lore components (some JSON, some plain).
+b.set(3, 0, 0, "minecraft:chest[facing=north]");
+b.setBlockEntity(
+  3, 0, 0,
+  "minecraft:chest",
+  '{CustomName:"{\\"text\\":\\"Relic Box\\"}",Items:[{Slot:0b,id:"minecraft:diamond_sword",count:1,components:{"minecraft:item_name":"{\\"text\\":\\"Relic\\"}","minecraft:lore":["{\\"text\\":\\"Line A\\"}","{\\"text\\":\\"Rare\\",\\"color\\":\\"aqua\\"}"]}}]}'
+);
+b.setLectern(4, 0, 0, ["Welcome to Storage", "Page 2"], {
+  title: "Manual",
+  author: "Flow",
+  facing: "north",
+  page: 1,
+});
+b.setItemFrame(5, 0, 0, "minecraft:nether_star", {
+  facing: "south",
+  glowing: true,
+  name: "Beacon Star",
+});
+return { build: b };
+"#;
+    let export_doc = |fmt: &str| {
+        FlowDocument::from_json_str(
+            &json!({
+                "format": 3,
+                "nodes": [
+                    { "id": "c", "type": "code", "data": { "code": script } },
+                    { "id": "e", "type": "export", "data": { "format": fmt, "label": "out" } }
+                ],
+                "edges": [{ "source": "c", "sourceHandle": "build", "target": "e" }]
+            })
+            .to_string(),
+        )
+        .unwrap()
+    };
+
+    // 1. Minecraft 1.21.5 (4325) & 1.21.11 (4671): native NBT text components everywhere.
+    for ver in ["1.21.5", "1.21.11"] {
+        let mut engine = FlowEngine::with_options(
+            EngineOptions::default()
+                .with_target_mc_version(ver)
+                .unwrap(),
+        )
+        .unwrap();
+
+        for fmt in ["litematic", "schem"] {
+            let res = engine.run(&export_doc(fmt), &Map::new()).unwrap();
+            let FlowValue::Artifact(art) = &res.outputs["out"] else {
+                panic!("expected artifact");
+            };
+            let root = read_gz_nbt(&art.data);
+            let get_be = |x| {
+                if fmt == "litematic" {
+                    find_litematic_be(&root, x, 0, 0)
+                } else {
+                    find_schem_be(&root, x, 0, 0)
+                }
+            };
+
+            // Sign (0,0,0): plain NBT strings, NOT `{"text":...}`.
+            let sign0 = get_be(0);
+            let msgs0 = sign0
+                .get::<_, &NbtCompound>("front_text")
+                .unwrap()
+                .get::<_, &NbtList>("messages")
+                .unwrap();
+            assert_eq!(msgs0.as_ref()[0], NbtTag::String("Storage Bay".to_owned()));
+            assert_eq!(msgs0.as_ref()[1], NbtTag::String("Sig: 13".to_owned()));
+            assert_eq!(msgs0.as_ref()[2], NbtTag::String(String::new()));
+
+            // Raw JSON sign (1,0,0): mixed plain + styled lines homogenize to TAG_List<Compound>
+            // so binary NBT stays strictly homogeneous for Minecraft 1.21.5+.
+            let sign1 = get_be(1);
+            let msgs1 = sign1
+                .get::<_, &NbtCompound>("front_text")
+                .unwrap()
+                .get::<_, &NbtList>("messages")
+                .unwrap();
+            match &msgs1.as_ref()[0] {
+                NbtTag::Compound(c) => {
+                    assert_eq!(c.get::<_, &str>("text").unwrap(), "Raw Plain");
+                }
+                other => panic!("{ver}/{fmt}: expected homogenized Compound, got {other:?}"),
+            }
+            match &msgs1.as_ref()[1] {
+                NbtTag::Compound(c) => {
+                    assert_eq!(c.get::<_, &str>("text").unwrap(), "Gold");
+                    assert_eq!(c.get::<_, &str>("color").unwrap(), "gold");
+                    assert_eq!(c.get::<_, i8>("bold").unwrap(), 1);
+                }
+                other => panic!("{ver}/{fmt}: expected styled Compound, got {other:?}"),
+            }
+
+            // Chest (2,0,0): CustomName + item custom_name are plain NBT strings.
+            let chest2 = get_be(2);
+            assert_eq!(
+                chest2.get::<_, &str>("CustomName").unwrap(),
+                "Treasure Chest"
+            );
+            let items2 = chest2.get::<_, &NbtList>("Items").unwrap();
+            let NbtTag::Compound(compass) = &items2.as_ref()[0] else {
+                panic!("expected compass");
+            };
+            let comp2 = compass.get::<_, &NbtCompound>("components").unwrap();
+            assert_eq!(
+                comp2.get::<_, &str>("minecraft:custom_name").unwrap(),
+                "Home"
+            );
+
+            // Relic chest (3,0,0): CustomName, item_name, and lore normalized to 1.21.5+ NBT.
+            let chest3 = get_be(3);
+            assert_eq!(chest3.get::<_, &str>("CustomName").unwrap(), "Relic Box");
+            let items3 = chest3.get::<_, &NbtList>("Items").unwrap();
+            let NbtTag::Compound(sword) = &items3.as_ref()[0] else {
+                panic!("expected sword");
+            };
+            let comp3 = sword.get::<_, &NbtCompound>("components").unwrap();
+            assert_eq!(
+                comp3.get::<_, &str>("minecraft:item_name").unwrap(),
+                "Relic"
+            );
+            let lore3 = comp3.get::<_, &NbtList>("minecraft:lore").unwrap();
+            match &lore3.as_ref()[0] {
+                NbtTag::Compound(c) => {
+                    assert_eq!(c.get::<_, &str>("text").unwrap(), "Line A");
+                }
+                other => panic!("{ver}/{fmt}: expected homogenized lore Compound, got {other:?}"),
+            }
+            match &lore3.as_ref()[1] {
+                NbtTag::Compound(c) => {
+                    assert_eq!(c.get::<_, &str>("text").unwrap(), "Rare");
+                    assert_eq!(c.get::<_, &str>("color").unwrap(), "aqua");
+                }
+                other => panic!("{ver}/{fmt}: expected lore Compound, got {other:?}"),
+            }
+
+            // Lectern (4,0,0): book pages[].raw is plain NBT string (title.raw remains plain string).
+            let lectern = get_be(4);
+            let book = lectern.get::<_, &NbtCompound>("Book").unwrap();
+            let wbc = book
+                .get::<_, &NbtCompound>("components")
+                .unwrap()
+                .get::<_, &NbtCompound>("minecraft:written_book_content")
+                .unwrap();
+            assert_eq!(
+                wbc.get::<_, &NbtCompound>("title")
+                    .unwrap()
+                    .get::<_, &str>("raw")
+                    .unwrap(),
+                "Manual"
+            );
+            let pages = wbc.get::<_, &NbtList>("pages").unwrap();
+            let NbtTag::Compound(p0) = &pages.as_ref()[0] else {
+                panic!("expected page compound");
+            };
+            assert_eq!(p0.get::<_, &str>("raw").unwrap(), "Welcome to Storage");
+
+            // Item frame entity in litematic: item custom_name is plain NBT string.
+            if fmt == "litematic" {
+                let frame = find_litematic_entity(&root);
+                let item = frame.get::<_, &NbtCompound>("Item").unwrap();
+                let comp = item.get::<_, &NbtCompound>("components").unwrap();
+                assert_eq!(
+                    comp.get::<_, &str>("minecraft:custom_name").unwrap(),
+                    "Beacon Star"
+                );
+            }
+        }
+    }
+
+    // 2. Minecraft 1.21.4 (4189): JSON-encoded strings everywhere.
+    {
+        let mut engine = FlowEngine::with_options(
+            EngineOptions::default()
+                .with_target_mc_version("1.21.4")
+                .unwrap(),
+        )
+        .unwrap();
+        let res = engine.run(&export_doc("litematic"), &Map::new()).unwrap();
+        let FlowValue::Artifact(art) = &res.outputs["out"] else {
+            panic!("expected artifact");
+        };
+        let root = read_gz_nbt(&art.data);
+
+        let sign0 = find_litematic_be(&root, 0, 0, 0);
+        let msgs0 = sign0
+            .get::<_, &NbtCompound>("front_text")
+            .unwrap()
+            .get::<_, &NbtList>("messages")
+            .unwrap();
+        assert_eq!(
+            msgs0.as_ref()[0],
+            NbtTag::String(r#"{"text":"Storage Bay"}"#.to_owned())
+        );
+
+        let chest2 = find_litematic_be(&root, 2, 0, 0);
+        assert_eq!(
+            chest2.get::<_, &str>("CustomName").unwrap(),
+            r#"{"text":"Treasure Chest"}"#
+        );
+        let items2 = chest2.get::<_, &NbtList>("Items").unwrap();
+        let NbtTag::Compound(compass) = &items2.as_ref()[0] else {
+            panic!("expected compass");
+        };
+        let comp2 = compass.get::<_, &NbtCompound>("components").unwrap();
+        assert_eq!(
+            comp2.get::<_, &str>("minecraft:custom_name").unwrap(),
+            r#"{"text":"Home"}"#
+        );
+
+        let lectern = find_litematic_be(&root, 4, 0, 0);
+        let wbc = lectern
+            .get::<_, &NbtCompound>("Book")
+            .unwrap()
+            .get::<_, &NbtCompound>("components")
+            .unwrap()
+            .get::<_, &NbtCompound>("minecraft:written_book_content")
+            .unwrap();
+        // Title stays plain string, page raw becomes JSON string in 1.20.5-1.21.4.
+        assert_eq!(
+            wbc.get::<_, &NbtCompound>("title")
+                .unwrap()
+                .get::<_, &str>("raw")
+                .unwrap(),
+            "Manual"
+        );
+        let pages = wbc.get::<_, &NbtList>("pages").unwrap();
+        let NbtTag::Compound(p0) = &pages.as_ref()[0] else {
+            panic!("expected page compound");
+        };
+        assert_eq!(
+            p0.get::<_, &str>("raw").unwrap(),
+            r#"{"text":"Welcome to Storage"}"#
+        );
+
+        let frame = find_litematic_entity(&root);
+        let comp = frame
+            .get::<_, &NbtCompound>("Item")
+            .unwrap()
+            .get::<_, &NbtCompound>("components")
+            .unwrap();
+        assert_eq!(
+            comp.get::<_, &str>("minecraft:custom_name").unwrap(),
+            r#"{"text":"Beacon Star"}"#
+        );
+    }
+
+    // 3. Minecraft 1.20.4 (3700): pre-component `tag` + JSON strings everywhere.
+    {
+        let mut engine = FlowEngine::with_options(
+            EngineOptions::default()
+                .with_target_mc_version("1.20.4")
+                .unwrap(),
+        )
+        .unwrap();
+        let res = engine.run(&export_doc("litematic"), &Map::new()).unwrap();
+        let FlowValue::Artifact(art) = &res.outputs["out"] else {
+            panic!("expected artifact");
+        };
+        let root = read_gz_nbt(&art.data);
+
+        let chest2 = find_litematic_be(&root, 2, 0, 0);
+        assert_eq!(
+            chest2.get::<_, &str>("CustomName").unwrap(),
+            r#"{"text":"Treasure Chest"}"#
+        );
+        let items2 = chest2.get::<_, &NbtList>("Items").unwrap();
+        let NbtTag::Compound(compass) = &items2.as_ref()[0] else {
+            panic!("expected compass");
+        };
+        assert_eq!(
+            compass
+                .get::<_, &NbtCompound>("tag")
+                .unwrap()
+                .get::<_, &NbtCompound>("display")
+                .unwrap()
+                .get::<_, &str>("Name")
+                .unwrap(),
+            r#"{"text":"Home"}"#
+        );
+
+        let chest3 = find_litematic_be(&root, 3, 0, 0);
+        let items3 = chest3.get::<_, &NbtList>("Items").unwrap();
+        let NbtTag::Compound(sword) = &items3.as_ref()[0] else {
+            panic!("expected sword");
+        };
+        let lore3 = sword
+            .get::<_, &NbtCompound>("tag")
+            .unwrap()
+            .get::<_, &NbtCompound>("display")
+            .unwrap()
+            .get::<_, &NbtList>("Lore")
+            .unwrap();
+        assert_eq!(
+            lore3.as_ref()[0],
+            NbtTag::String(r#"{"text":"Line A"}"#.to_owned())
+        );
+
+        let lectern = find_litematic_be(&root, 4, 0, 0);
+        let book_pages = lectern
+            .get::<_, &NbtCompound>("Book")
+            .unwrap()
+            .get::<_, &NbtCompound>("tag")
+            .unwrap()
+            .get::<_, &NbtList>("pages")
+            .unwrap();
+        assert_eq!(
+            book_pages.as_ref()[0],
+            NbtTag::String(r#"{"text":"Welcome to Storage"}"#.to_owned())
+        );
+    }
+}
