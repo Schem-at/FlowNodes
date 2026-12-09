@@ -3,6 +3,7 @@
 //! Takes its size from its parent (`size_full()`), opens no windows, follows `cx.theme()`
 //! (with optional host [`StudioPalette`] override), and emits insert/copy/close events.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use std::sync::Arc;
 use gpui::{
     App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Styled as _,
-    Subscription, Window, div,
+    Subscription, Window, canvas, div, px,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::input::{InputEvent, InputState};
@@ -37,6 +38,7 @@ pub struct FlowReferenceView {
     icons: Arc<dyn IconProvider>,
     palette_override: Option<StudioPalette>,
     show_close: bool,
+    panel_width: Rc<Cell<f32>>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -83,6 +85,7 @@ impl FlowReferenceView {
             icons,
             palette_override: None,
             show_close,
+            panel_width: Rc::new(Cell::new(0.0)),
             focus_handle: cx.focus_handle(),
             _subscriptions: vec![sub],
         }
@@ -95,6 +98,12 @@ impl FlowReferenceView {
     pub fn set_palette_override(&mut self, pal: Option<StudioPalette>, cx: &mut Context<Self>) {
         self.palette_override = pal;
         cx.notify();
+    }
+
+    pub(crate) fn set_panel_width_hint(&self, width: f32) {
+        if width > 1.0 && self.panel_width.get() <= 1.0 {
+            self.panel_width.set(width);
+        }
     }
 
     pub fn open_symbol(
@@ -182,14 +191,53 @@ impl FlowReferenceView {
     }
 }
 
+pub(crate) fn reference_left_pane_width(panel_width: f32) -> f32 {
+    if panel_width > 0.0 && panel_width < 620.0 {
+        (panel_width * 0.34).clamp(150.0, 200.0)
+    } else if panel_width > 0.0 && panel_width < 900.0 {
+        220.0
+    } else {
+        264.0
+    }
+}
+
 impl Render for FlowReferenceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = self
             .palette_override
             .unwrap_or_else(|| StudioPalette::from_gpui_theme(cx.theme()));
-        let vw: f32 = window.viewport_size().width.into();
-        let left_w = if vw < 900.0 { 220.0 } else { 264.0 };
+        let measured_w = self.panel_width.get();
+        let effective_w = if measured_w > 1.0 {
+            measured_w
+        } else {
+            window.viewport_size().width.into()
+        };
+        let left_w = reference_left_pane_width(effective_w);
         let weak = cx.entity().downgrade();
+
+        let width_cell = self.panel_width.clone();
+        let weak_for_width = cx.entity().downgrade();
+        let width_probe = canvas(
+            move |bounds, _window, cx| {
+                let w: f32 = bounds.size.width.into();
+                if w > 1.0 {
+                    let prev = width_cell.get();
+                    if (w - prev).abs() > 4.0 {
+                        let prev_left = reference_left_pane_width(prev);
+                        let next_left = reference_left_pane_width(w);
+                        width_cell.set(w);
+                        if (prev_left - next_left).abs() > 1.0
+                            && let Some(v) = weak_for_width.upgrade()
+                        {
+                            v.update(cx, |_, cx| cx.notify());
+                        }
+                    }
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .w_full()
+        .h(px(0.0));
 
         with_palette(pal, || {
             with_icon_provider(&self.icons, || {
@@ -207,9 +255,13 @@ impl Render for FlowReferenceView {
                 );
                 div()
                     .size_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
                     .track_focus(&self.focus_handle)
                     .on_key_down(cx.listener(Self::on_key_down))
-                    .child(body)
+                    .child(width_probe)
+                    .child(div().flex_1().min_h(px(0.0)).w_full().child(body))
             })
         })
     }

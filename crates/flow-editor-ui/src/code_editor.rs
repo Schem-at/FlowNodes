@@ -2202,13 +2202,27 @@ impl HoverProvider for FlowHoverProvider {
     }
 }
 
-/// Pure hover lookup (also unit-tested directly).
-pub fn compute_hover(
+/// Structured hover documentation card for synchronous custom hover tooltips.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoverDocCard {
+    /// Byte range of the hovered identifier token in the source buffer.
+    pub range: Range<usize>,
+    /// Short category / kind badge (e.g. `"Build"`, `"Input"`, `"Math"`, `"Local"`).
+    pub badge: String,
+    /// Monospace type/call signature.
+    pub signature: String,
+    /// Concise summary explanation.
+    pub summary: String,
+    /// Optional secondary detail or error note.
+    pub detail: Option<String>,
+}
+
+/// Resolve structured hover documentation for the identifier at byte `offset` in `src`.
+pub fn compute_hover_doc_card(
     src: &str,
-    rope: &Rope,
     offset: usize,
     node_ctx: &EditorNodeContext,
-) -> Option<Hover> {
+) -> Option<HoverDocCard> {
     if offset >= src.len() || !src.is_char_boundary(offset) {
         return None;
     }
@@ -2224,7 +2238,17 @@ pub fn compute_hover(
     while end < bytes.len() && is_ident_continue(bytes[end]) {
         end += 1;
     }
+    // Skip comments and string literals so prose words don't trigger unrelated API tooltips.
+    if is_inside_comment(&src[..start]) {
+        return None;
+    }
+    let line_start = src[..start].rfind('\n').map_or(0, |i| i + 1);
+    if find_open_string_quote(&src[line_start..start]).is_some() {
+        return None;
+    }
+
     let word = &src[start..end];
+    let range = start..end;
 
     // Check if preceded by `<receiver>.`
     let mut receiver: Option<&str> = None;
@@ -2246,12 +2270,35 @@ pub fn compute_hover(
         }
     }
 
-    let markdown = if let Some(recv) = receiver {
+    let card_from_spec = |s: &flow_api_spec::ApiSpec, range: Range<usize>| -> HoverDocCard {
+        let detail = if !s.details.is_empty() {
+            Some(s.details.to_owned())
+        } else if !s.errors.is_empty() {
+            Some(format!("Note: {}", s.errors))
+        } else {
+            None
+        };
+        HoverDocCard {
+            range,
+            badge: s.category.short_label().to_owned(),
+            signature: s.signature.to_owned(),
+            summary: s.summary.to_owned(),
+            detail,
+        }
+    };
+
+    if let Some(recv) = receiver {
         if recv == "Math" {
             MATH_MEMBERS
                 .iter()
                 .find(|e| e.name == word)
-                .map(|e| format!("```ts\n{}\n```\n\n{}", e.signature, e.doc))
+                .map(|e| HoverDocCard {
+                    range,
+                    badge: "Math".to_owned(),
+                    signature: e.signature.to_owned(),
+                    summary: e.doc.to_owned(),
+                    detail: None,
+                })
         } else {
             let var_types = infer_local_var_types(src);
             spec_receiver_key(recv, &var_types)
@@ -2265,44 +2312,82 @@ pub fn compute_hover(
                         .iter()
                         .find(|s| s.receiver != "topic" && s.name == word)
                 })
-                .map(spec_hover_markdown)
+                .map(|s| card_from_spec(s, range))
         }
     } else if let Some(s) = flow_api_spec::API_SPECS
         .iter()
         .find(|s| s.receiver == "global" && s.name == word)
     {
-        Some(spec_hover_markdown(s))
+        Some(card_from_spec(s, range))
     } else if let Some(e) = JS_BUILTIN_GLOBALS.iter().find(|e| e.name == word) {
-        Some(format!("```ts\n{}\n```\n\n{}", e.signature, e.doc))
+        Some(HoverDocCard {
+            range,
+            badge: "JS".to_owned(),
+            signature: e.signature.to_owned(),
+            summary: e.doc.to_owned(),
+            detail: None,
+        })
     } else if let Some(port) = node_ctx.inputs.iter().find(|p| p.id == word) {
-        Some(format!(
-            "```ts\ninput port {}: {}\n```\n\nInput field **{}** connected to this node.",
-            port.id, port.type_name, port.label
-        ))
+        Some(HoverDocCard {
+            range,
+            badge: "Input".to_owned(),
+            signature: format!("input port {}: {}", port.id, port.type_name),
+            summary: format!("Input field {} connected to this node.", port.label),
+            detail: None,
+        })
     } else if let Some(port) = node_ctx.outputs.iter().find(|p| p.id == word) {
-        Some(format!(
-            "```ts\noutput port {}: {}\n```\n\nOutput port **{}** emitted by this node.",
-            port.id, port.type_name, port.label
-        ))
+        Some(HoverDocCard {
+            range,
+            badge: "Output".to_owned(),
+            signature: format!("output port {}: {}", port.id, port.type_name),
+            summary: format!("Output port {} emitted by this node.", port.label),
+            detail: None,
+        })
     } else {
         let var_types = infer_local_var_types(src);
         var_types
             .get(word)
             .map(|ty| {
                 let name = ty.label();
-                format!("```ts\nconst {word}: {name}\n```\n\nInferred native Nucleation `{name}` handle.")
+                HoverDocCard {
+                    range: range.clone(),
+                    badge: name.to_owned(),
+                    signature: format!("const {word}: {name}"),
+                    summary: format!("Inferred native Nucleation {name} handle."),
+                    detail: None,
+                }
             })
             .or_else(|| {
                 collect_local_decls(src)
                     .into_iter()
                     .find(|d| d.name == word)
-                    .map(|d| format!("```ts\n{}\n```\n\nLocal declaration in this script.", d.detail))
+                    .map(|d| HoverDocCard {
+                        range,
+                        badge: "Local".to_owned(),
+                        signature: d.detail,
+                        summary: "Local declaration in this script.".to_owned(),
+                        detail: None,
+                    })
             })
-    }?;
+    }
+}
 
+/// Pure hover lookup (also unit-tested directly).
+pub fn compute_hover(
+    src: &str,
+    rope: &Rope,
+    offset: usize,
+    node_ctx: &EditorNodeContext,
+) -> Option<Hover> {
+    let card = compute_hover_doc_card(src, offset, node_ctx)?;
+    let mut markdown = format!("```ts\n{}\n```\n\n{}", card.signature, card.summary);
+    if let Some(detail) = card.detail {
+        markdown.push_str("\n\n");
+        markdown.push_str(&detail);
+    }
     let range = lsp_types::Range::new(
-        rope.offset_to_position(start),
-        rope.offset_to_position(end),
+        rope.offset_to_position(card.range.start),
+        rope.offset_to_position(card.range.end),
     );
     Some(Hover {
         contents: HoverContents::Markup(MarkupContent {
@@ -4543,5 +4628,45 @@ return { schematic: b };
             "expected pigstep disc completion with itemId metadata; got {:?}",
             discs.iter().map(|i| &i.label).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn hover_doc_card_resolves_api_calls_and_skips_comments_and_strings() {
+        let src = "// b.set in comment\nconst height = input.slider('height', { min: 4, max: 20, default: 7 });\nconst b = Build.create('Beacon');\nb.box(0, 0, 0, 2, 0, 2, 'minecraft:stone_bricks');\nb.set(1, height, 1, 'minecraft:lantern');\nb.setBlock(0, 1, 0, 'stone');\n";
+        let ctx = EditorNodeContext::default();
+
+        // Comment word is ignored
+        let comment_off = src.find("b.set in comment").unwrap() + 2;
+        assert!(compute_hover_doc_card(src, comment_off, &ctx).is_none());
+
+        // String literal is ignored
+        let str_off = src.find("lantern").unwrap() + 2;
+        assert!(compute_hover_doc_card(src, str_off, &ctx).is_none());
+
+        // input.slider
+        let slider_off = src.find("slider").unwrap() + 2;
+        let slider = compute_hover_doc_card(src, slider_off, &ctx).expect("hover for input.slider");
+        assert!(slider.signature.contains("slider"));
+
+        // Build.create
+        let create_off = src.find("create").unwrap() + 2;
+        let create = compute_hover_doc_card(src, create_off, &ctx).expect("hover for Build.create");
+        assert!(create.signature.contains("create"));
+
+        // b.box
+        let box_off = src.find("b.box").unwrap() + 3;
+        let box_card = compute_hover_doc_card(src, box_off, &ctx).expect("hover for b.box");
+        assert!(box_card.signature.contains("box"));
+
+        // b.set
+        let set_off = src.find("b.set(").unwrap() + 3;
+        let set_card = compute_hover_doc_card(src, set_off, &ctx).expect("hover for b.set");
+        assert!(set_card.signature.contains("set("));
+
+        // b.setBlock (cross-receiver fallback to Sim#setBlock)
+        let set_block_off = src.find("setBlock").unwrap() + 3;
+        let set_block =
+            compute_hover_doc_card(src, set_block_off, &ctx).expect("hover for b.setBlock");
+        assert!(set_block.signature.contains("setBlock"));
     }
 }

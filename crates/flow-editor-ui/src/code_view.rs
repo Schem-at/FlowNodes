@@ -26,10 +26,11 @@ use flow_editor_core::run_types::{RunStatus, ScriptLineError};
 use flow_editor_core::snippets::{FLOW_SNIPPETS, SnippetSession, expand_snippet_template};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Point, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div,
-    px, rgba,
+    AnyElement, App, AppContext as _, AvailableSpace, Bounds, Context, Element, ElementId, Entity,
+    EventEmitter, FocusHandle, Focusable, GlobalElementId, InspectorElementId,
+    InteractiveElement as _, IntoElement, KeyDownEvent, LayoutId, MouseMoveEvent,
+    ParentElement as _, Pixels, Point, Render, SharedString, Size, StatefulInteractiveElement as _,
+    Style, Styled as _, Subscription, Window, canvas, deferred, div, point, px, rgba,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::highlighter::{Diagnostic, DiagnosticSeverity};
@@ -38,9 +39,10 @@ use gpui_component::input::{
 };
 
 use crate::code_editor::{
-    EditorNodeContext, ScriptDiagnosticsSummary, active_signature_hint, analyze_flow_script,
-    compute_completions_with_mode, configure_flow_editor, extract_error_location, line_bounds_at,
-    short_error_reason, symbol_at_cursor, try_format_flow_script,
+    EditorNodeContext, HoverDocCard, ScriptDiagnosticsSummary, active_signature_hint,
+    analyze_flow_script, compute_completions_with_mode, compute_hover_doc_card,
+    configure_flow_editor, extract_error_location, line_bounds_at, short_error_reason,
+    symbol_at_cursor, try_format_flow_script,
 };
 use crate::completion_popup::{
     StudioCompletionState, extract_completion_query, render_completion_popup,
@@ -51,7 +53,7 @@ use crate::container_composer::{
 };
 use crate::host::{FlowEditorHost, NoopEditorHost};
 use crate::icon_provider::{IconProvider, SwatchIconProvider, with_icon_provider};
-use crate::icons::{StudioIcon, icon};
+use crate::icons::{StudioIcon, has_studio_assets, icon};
 use crate::inline_values::{
     InlineLineError, InlineValueCache, InlineValueKind, InlineValueOccurrence,
     InlineValuePickerState, render_inline_value_overlay, render_inline_value_picker,
@@ -64,11 +66,11 @@ use crate::preview_provider::{NoopPreviewProvider, PreviewProvider};
 use crate::reference_view::{FlowReferenceEvent, FlowReferenceView};
 use crate::theme::{
     FONT_MONO, FONT_SANS, StudioPalette, accent_ink, accent_invert_bg, accent_invert_text,
-    bg_app, bg_inset, bg_overlay, bg_panel, bg_surface, bg_surface_hover, border_active,
-    border_control, border_strong, border_subtle, semantic_err, semantic_err_bg,
-    semantic_err_border, semantic_err_text, semantic_modified, semantic_ok, semantic_run_bg,
-    semantic_run_hover, semantic_run_text, semantic_warn, text_muted, text_primary,
-    text_secondary, with_palette,
+    accent_soft, bg_app, bg_inset, bg_overlay, bg_panel, bg_surface, bg_surface_hover,
+    border_active, border_control, border_strong, border_subtle, current_palette, semantic_err,
+    semantic_err_bg, semantic_err_border, semantic_err_text, semantic_modified, semantic_ok,
+    semantic_run_bg, semantic_run_hover, semantic_run_text, semantic_warn, text_muted,
+    text_primary, text_secondary, with_palette,
 };
 
 /// Configuration passed by the host when constructing [`FlowCodeEditorView`].
@@ -133,6 +135,7 @@ pub struct FlowCodeEditorView {
     container_composer: Option<ContainerComposerState>,
     container_composer_input: Entity<InputState>,
     hovered_inline_range: Option<Range<usize>>,
+    hover_tooltip: Option<(HoverDocCard, Bounds<Pixels>)>,
 
     reference_open: bool,
     reference_view: Option<Entity<FlowReferenceView>>,
@@ -185,6 +188,9 @@ impl FlowCodeEditorView {
                 .smart_indent(true)
                 .placeholder("Write Flow TypeScript / Psychoscript...");
             configure_flow_editor(&mut state, node_ctx_for_ed, cx);
+            // FlowCodeEditorView renders its own synchronous, theme-matched, viewport-clamped
+            // hover doc card instead of gpui-component's timer-delayed markdown HoverPopover.
+            state.lsp_mut().hover_provider = None;
             state.set_value(initial_source.clone(), window, cx);
             state
         });
@@ -204,6 +210,7 @@ impl FlowCodeEditorView {
                     (st.value().to_string(), st.cursor())
                 };
                 this.dirty = updated != this.saved_source;
+                this.hover_tooltip = None;
                 if let Some(sess) = this.snippet_session.as_mut()
                     && !sess.on_document_edit(updated.len(), cursor)
                 {
@@ -293,6 +300,7 @@ impl FlowCodeEditorView {
             container_composer: None,
             container_composer_input,
             hovered_inline_range: None,
+            hover_tooltip: None,
             reference_open: false,
             reference_view: None,
             run_status: RunStatus::Idle,
@@ -329,6 +337,7 @@ impl FlowCodeEditorView {
         self.inline_picker = None;
         self.palette_composer = None;
         self.container_composer = None;
+        self.hover_tooltip = None;
         self.snippet_session = None;
         self.run_status = RunStatus::Idle;
         self.has_good_preview = false;
@@ -482,13 +491,16 @@ impl FlowCodeEditorView {
     ) {
         self.completion_popup.close();
         self.inline_picker = None;
+        self.hover_tooltip = None;
         let sym = symbol.map(str::to_owned).or_else(|| {
             let ed = self.editor.read(cx);
             symbol_at_cursor(ed.value().as_ref(), ed.cursor())
         });
 
+        let drawer_w_hint = (self.header_width.get() - 16.0).max(0.0);
         if let Some(view) = &self.reference_view {
             view.update(cx, |v, cx| {
+                v.set_panel_width_hint(drawer_w_hint);
                 v.open_symbol(sym.as_deref(), window, cx);
             });
         } else {
@@ -496,6 +508,7 @@ impl FlowCodeEditorView {
             let pal = self.palette_override;
             let view = cx.new(|cx| {
                 let mut v = FlowReferenceView::new(sym.as_deref(), icons, true, window, cx);
+                v.set_panel_width_hint(drawer_w_hint);
                 if let Some(p) = pal {
                     v.set_palette_override(Some(p), cx);
                 }
@@ -725,6 +738,9 @@ impl FlowCodeEditorView {
         let items = compute_completions_with_mode(updated, &rope, cursor, &node_ctx, false);
         let query = extract_completion_query(updated, cursor);
         self.completion_popup.open_with(cursor, query, items);
+        if self.completion_popup.open {
+            self.hover_tooltip = None;
+        }
         cx.notify();
     }
 
@@ -742,6 +758,9 @@ impl FlowCodeEditorView {
         let items = compute_completions_with_mode(&src, &rope, cursor, &node_ctx, explicit);
         let query = extract_completion_query(&src, cursor);
         self.completion_popup.open_with(cursor, query, items);
+        if self.completion_popup.open {
+            self.hover_tooltip = None;
+        }
         cx.notify();
     }
 
@@ -839,6 +858,7 @@ impl FlowCodeEditorView {
         cx: &mut Context<Self>,
     ) {
         self.completion_popup.close();
+        self.hover_tooltip = None;
         let container_right = Some(self.editor.read(cx).input_bounds().right());
         match occ.kind {
             InlineValueKind::BlockArray {
@@ -1225,6 +1245,143 @@ impl FlowCodeEditorView {
             }
         }
     }
+
+    fn on_editor_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.reference_open
+            || self.completion_popup.open
+            || self.inline_picker.is_some()
+            || self.palette_composer.is_some()
+            || self.container_composer.is_some()
+            || self.hovered_inline_range.is_some()
+        {
+            if self.hover_tooltip.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+
+        let pos = event.position;
+        let hit = {
+            let st = self.editor.read(cx);
+            if let (Some(text_bounds), Some(visible)) = (st.text_bounds(), st.visible_row_range())
+                && text_bounds.contains(&pos)
+            {
+                let src_shared = st.value();
+                let src: &str = src_shared.as_ref();
+                find_hovered_ident_in_editor(&st, src, visible, pos)
+            } else {
+                None
+            }
+        };
+
+        let Some((tok_range, tok_bounds)) = hit else {
+            if self.hover_tooltip.take().is_some() {
+                cx.notify();
+            }
+            return;
+        };
+
+        if let Some((existing, existing_bounds)) = &mut self.hover_tooltip
+            && existing.range == tok_range
+        {
+            *existing_bounds = tok_bounds;
+            return;
+        }
+
+        let src = self.editor.read(cx).value();
+        let node_ctx = self
+            .node_ctx
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let next = compute_hover_doc_card(src.as_ref(), tok_range.start, &node_ctx)
+            .map(|card| (card, tok_bounds));
+        if self.hover_tooltip.is_some() || next.is_some() {
+            self.hover_tooltip = next;
+            cx.notify();
+        }
+    }
+}
+
+fn find_hovered_ident_in_editor(
+    st: &EditorState,
+    src: &str,
+    visible: Range<usize>,
+    pos: Point<Pixels>,
+) -> Option<(Range<usize>, Bounds<Pixels>)> {
+    let bytes = src.as_bytes();
+    let pad = px(1.5);
+    let mut line_start = 0usize;
+    let mut row = 0usize;
+
+    while line_start <= bytes.len() && row < visible.end {
+        let mut line_end = line_start;
+        while line_end < bytes.len() && bytes[line_end] != b'\n' {
+            line_end += 1;
+        }
+        let next_start = if line_end < bytes.len() {
+            line_end + 1
+        } else {
+            bytes.len() + 1
+        };
+        let trim_end = if line_end > line_start && bytes[line_end - 1] == b'\r' {
+            line_end - 1
+        } else {
+            line_end
+        };
+
+        if row >= visible.start && trim_end > line_start {
+            let row_top = st
+                .range_to_bounds(&(line_start..line_start))
+                .map(|b| b.top());
+            let row_bottom = st
+                .range_to_bounds(&(trim_end..trim_end))
+                .map(|b| b.bottom())
+                .or_else(|| {
+                    st.range_to_bounds(&(line_start..line_start))
+                        .map(|b| b.bottom())
+                });
+            if let (Some(top), Some(bottom)) = (row_top, row_bottom)
+                && pos.y >= top - pad
+                && pos.y <= bottom + pad
+            {
+                let mut i = line_start;
+                while i < trim_end {
+                    let b = bytes[i];
+                    if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+                        let start = i;
+                        i += 1;
+                        while i < trim_end
+                            && (bytes[i].is_ascii_alphanumeric()
+                                || bytes[i] == b'_'
+                                || bytes[i] == b'$')
+                        {
+                            i += 1;
+                        }
+                        if let Some(tb) = st.range_to_bounds(&(start..i))
+                            && pos.x >= tb.left() - pad
+                            && pos.x <= tb.right() + pad
+                            && pos.y >= tb.top() - pad
+                            && pos.y <= tb.bottom() + pad
+                        {
+                            return Some((start..i, tb));
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+
+        line_start = next_start;
+        row += 1;
+    }
+    None
 }
 
 fn is_popup_trigger_char(c: char) -> bool {
@@ -1297,6 +1454,7 @@ impl Render for FlowCodeEditorView {
         let tier = header_layout_tier(effective_w);
         let compact_toolbar = tier != HeaderLayoutTier::Wide;
         let stacked_header = tier == HeaderLayoutTier::Stacked;
+        let has_icons = has_studio_assets(cx);
 
         with_palette(pal, || {
             with_icon_provider(&self.icons, || {
@@ -1392,7 +1550,9 @@ impl Render for FlowCodeEditorView {
                                     .gap(px(6.0))
                                     .min_w_0()
                                     .flex_1()
-                                    .child(icon(StudioIcon::Code, 13.0, text_secondary()))
+                                    .when(has_icons, |el| {
+                                        el.child(icon(StudioIcon::Code, 13.0, text_secondary()))
+                                    })
                                     .child(
                                         div()
                                             .min_w_0()
@@ -1465,7 +1625,14 @@ impl Render for FlowCodeEditorView {
                                     .child(toolbar_btn(
                                         "flow-code-btn-format",
                                         StudioIcon::Wand,
-                                        (!compact_toolbar).then_some("Format"),
+                                        has_icons,
+                                        if !compact_toolbar {
+                                            Some("Format")
+                                        } else if !has_icons {
+                                            Some("Fmt")
+                                        } else {
+                                            None
+                                        },
                                         false,
                                         cx.listener(|this, _, window, cx| {
                                             this.format_script(window, cx);
@@ -1474,7 +1641,12 @@ impl Render for FlowCodeEditorView {
                                     .child(toolbar_btn(
                                         "flow-code-btn-wrap",
                                         StudioIcon::WrapText,
-                                        (!compact_toolbar).then_some("Wrap"),
+                                        has_icons,
+                                        if !compact_toolbar || !has_icons {
+                                            Some("Wrap")
+                                        } else {
+                                            None
+                                        },
                                         self.soft_wrap,
                                         cx.listener(|this, _, window, cx| {
                                             this.soft_wrap = !this.soft_wrap;
@@ -1487,7 +1659,12 @@ impl Render for FlowCodeEditorView {
                                     .child(toolbar_btn(
                                         "flow-code-btn-docs",
                                         StudioIcon::Book,
-                                        (!compact_toolbar).then_some("Docs"),
+                                        has_icons,
+                                        if !compact_toolbar || !has_icons {
+                                            Some("Docs")
+                                        } else {
+                                            None
+                                        },
                                         self.reference_open,
                                         cx.listener(|this, _, window, cx| {
                                             if this.reference_open {
@@ -1501,13 +1678,60 @@ impl Render for FlowCodeEditorView {
                                         }),
                                     ))
                                     .when(caps.can_save, |el| {
-                                        el.child(toolbar_btn(
-                                            "flow-code-btn-save",
-                                            StudioIcon::Save,
-                                            Some("Save"),
-                                            self.dirty,
-                                            cx.listener(|this, _, _, cx| this.trigger_save(cx)),
-                                        ))
+                                        // Keep Run as the sole primary CTA; style Save as a
+                                        // secondary button (subtle dot + brighter text when dirty,
+                                        // never a filled white primary pill beside Run).
+                                        let save_fg = if self.dirty {
+                                            text_primary()
+                                        } else {
+                                            text_secondary()
+                                        };
+                                        el.child(
+                                            div()
+                                                .id("flow-code-btn-save")
+                                                .h(px(24.0))
+                                                .px(px(7.0))
+                                                .rounded(px(5.0))
+                                                .cursor_pointer()
+                                                .bg(rgba(bg_surface()))
+                                                .border_1()
+                                                .border_color(rgba(if self.dirty {
+                                                    border_strong()
+                                                } else {
+                                                    border_control()
+                                                }))
+                                                .hover(|s| {
+                                                    s.bg(rgba(bg_surface_hover()))
+                                                        .text_color(rgba(text_primary()))
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .text_size(px(11.0))
+                                                .font_weight(if self.dirty {
+                                                    gpui::FontWeight::MEDIUM
+                                                } else {
+                                                    gpui::FontWeight::NORMAL
+                                                })
+                                                .text_color(rgba(save_fg))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.trigger_save(cx);
+                                                }))
+                                                .when(self.dirty, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .w(px(5.0))
+                                                            .h(px(5.0))
+                                                            .flex_shrink_0()
+                                                            .rounded_full()
+                                                            .bg(rgba(semantic_modified())),
+                                                    )
+                                                })
+                                                .when(has_icons, |el| {
+                                                    el.child(icon(StudioIcon::Save, 11.5, save_fg))
+                                                })
+                                                .child("Save"),
+                                        )
                                     })
                                     .when(caps.can_run, |el| {
                                         el.child(
@@ -1528,7 +1752,13 @@ impl Render for FlowCodeEditorView {
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.trigger_run(cx);
                                                 }))
-                                                .child(icon(StudioIcon::Play, 10.5, semantic_run_text()))
+                                                .when(has_icons, |el| {
+                                                    el.child(icon(
+                                                        StudioIcon::Play,
+                                                        10.5,
+                                                        semantic_run_text(),
+                                                    ))
+                                                })
                                                 .child(run_label),
                                         )
                                     }),
@@ -1660,38 +1890,45 @@ impl Render for FlowCodeEditorView {
                     None
                 };
 
-                // Overlays: completions, inline value pills, inline quick-picker
+                // Overlays: suppressed whenever the Docs drawer is open so deferred editor
+                // overlays (inline chips, completions, hover cards) can never paint over it.
+                let show_editor_overlays = !self.reference_open;
+
                 let weak_accept = cx.entity().downgrade();
                 let weak_hover = cx.entity().downgrade();
                 let weak_dismiss = cx.entity().downgrade();
-                let completion_overlay = render_completion_popup(
-                    self.editor.downgrade(),
-                    &self.completion_popup,
-                    Rc::new(move |ix, window, cx| {
-                        if let Some(v) = weak_accept.upgrade() {
-                            v.update(cx, |this, cx| this.accept_completion_at(ix, window, cx));
-                        }
-                    }),
-                    Rc::new(move |ix, _window, cx| {
-                        if let Some(v) = weak_hover.upgrade() {
-                            v.update(cx, |this, cx| {
-                                if this.completion_popup.selected_index != ix {
-                                    this.completion_popup.select_index(ix);
+                let completion_overlay = if show_editor_overlays {
+                    render_completion_popup(
+                        self.editor.downgrade(),
+                        &self.completion_popup,
+                        Rc::new(move |ix, window, cx| {
+                            if let Some(v) = weak_accept.upgrade() {
+                                v.update(cx, |this, cx| this.accept_completion_at(ix, window, cx));
+                            }
+                        }),
+                        Rc::new(move |ix, _window, cx| {
+                            if let Some(v) = weak_hover.upgrade() {
+                                v.update(cx, |this, cx| {
+                                    if this.completion_popup.selected_index != ix {
+                                        this.completion_popup.select_index(ix);
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        }),
+                        Rc::new(move |_window, cx| {
+                            if let Some(v) = weak_dismiss.upgrade() {
+                                v.update(cx, |this, cx| {
+                                    let cur = this.editor.read(cx).cursor();
+                                    this.completion_popup.dismiss(Some(cur));
                                     cx.notify();
-                                }
-                            });
-                        }
-                    }),
-                    Rc::new(move |_window, cx| {
-                        if let Some(v) = weak_dismiss.upgrade() {
-                            v.update(cx, |this, cx| {
-                                let cur = this.editor.read(cx).cursor();
-                                this.completion_popup.dismiss(Some(cur));
-                                cx.notify();
-                            });
-                        }
-                    }),
-                );
+                                });
+                            }
+                        }),
+                    )
+                } else {
+                    None
+                };
 
                 let mut line_err_map: HashMap<usize, InlineLineError> = HashMap::new();
                 for e in &self.diag_summary.line_errors {
@@ -1704,114 +1941,144 @@ impl Render for FlowCodeEditorView {
                 let weak_ic = cx.entity().downgrade();
                 let weak_ih = cx.entity().downgrade();
                 let weak_ij = cx.entity().downgrade();
-                let inline_overlay = render_inline_value_overlay(
-                    self.editor.downgrade(),
-                    self.inline_values.occurrences.clone(),
-                    empty_inputs.clone(),
-                    Arc::new(line_err_map),
-                    self.hovered_inline_range.clone(),
-                    Rc::new(move |occ, anchor, window, cx| {
-                        if let Some(v) = weak_ic.upgrade() {
-                            v.update(cx, |this, cx| {
-                                this.open_inline_picker(occ, anchor, window, cx);
-                            });
-                        }
-                    }),
-                    Rc::new(move |range, _window, cx| {
-                        if let Some(v) = weak_ih.upgrade() {
-                            v.update(cx, |this, cx| {
-                                if this.hovered_inline_range != range {
-                                    this.hovered_inline_range = range;
-                                    cx.notify();
-                                }
-                            });
-                        }
-                    }),
-                    Rc::new(|_, _, _| {}),
-                    Rc::new(move |ln, col, window, cx| {
-                        if let Some(v) = weak_ij.upgrade() {
-                            v.update(cx, |this, cx| {
-                                this.jump_to_location(ln, col, window, cx);
-                            });
-                        }
-                    }),
-                );
-
-                let weak_pb = cx.entity().downgrade();
-                let weak_pc = cx.entity().downgrade();
-                let weak_pd = cx.entity().downgrade();
-                let inline_picker_overlay = self.inline_picker.as_ref().map(|picker| {
-                    render_inline_value_picker(
-                        picker,
-                        &self.inline_picker_input,
-                        &self.inline_values.unique_script_blocks,
-                        empty_inputs.as_ref(),
-                        Rc::new(move |bid, window, cx| {
-                            if let Some(v) = weak_pb.upgrade() {
+                let inline_overlay = if show_editor_overlays {
+                    render_inline_value_overlay(
+                        self.editor.downgrade(),
+                        self.inline_values.occurrences.clone(),
+                        empty_inputs.clone(),
+                        Arc::new(line_err_map),
+                        self.hovered_inline_range.clone(),
+                        Rc::new(move |occ, anchor, window, cx| {
+                            if let Some(v) = weak_ic.upgrade() {
                                 v.update(cx, |this, cx| {
-                                    if let Some(p) = &this.inline_picker
-                                        && let Some(rep) = p.occurrence.format_block_replacement(&bid)
-                                    {
-                                        let range = p.occurrence.range.clone();
-                                        this.apply_inline_replacement(range, rep, window, cx);
-                                    }
+                                    this.open_inline_picker(occ, anchor, window, cx);
                                 });
                             }
                         }),
-                        Rc::new(move |col, window, cx| {
-                            if let Some(v) = weak_pc.upgrade() {
+                        Rc::new(move |range, _window, cx| {
+                            if let Some(v) = weak_ih.upgrade() {
                                 v.update(cx, |this, cx| {
-                                    if let Some(p) = &this.inline_picker
-                                        && let Some(rep) = p.occurrence.format_color_replacement(col)
-                                    {
-                                        let range = p.occurrence.range.clone();
-                                        this.apply_inline_replacement(range, rep, window, cx);
+                                    if this.hovered_inline_range != range {
+                                        this.hovered_inline_range = range;
+                                        if this.hovered_inline_range.is_some() {
+                                            this.hover_tooltip = None;
+                                        }
+                                        cx.notify();
                                     }
                                 });
                             }
                         }),
                         Rc::new(|_, _, _| {}),
-                        Rc::new(move |window, cx| {
-                            if let Some(v) = weak_pd.upgrade() {
+                        Rc::new(move |ln, col, window, cx| {
+                            if let Some(v) = weak_ij.upgrade() {
                                 v.update(cx, |this, cx| {
-                                    this.inline_picker = None;
-                                    this.editor.update(cx, |ed, cx| ed.focus(window, cx));
-                                    cx.notify();
+                                    this.jump_to_location(ln, col, window, cx);
                                 });
                             }
                         }),
                     )
-                });
+                } else {
+                    None
+                };
+
+                let weak_pb = cx.entity().downgrade();
+                let weak_pc = cx.entity().downgrade();
+                let weak_pd = cx.entity().downgrade();
+                let inline_picker_overlay = if show_editor_overlays {
+                    self.inline_picker.as_ref().map(|picker| {
+                        render_inline_value_picker(
+                            picker,
+                            &self.inline_picker_input,
+                            &self.inline_values.unique_script_blocks,
+                            empty_inputs.as_ref(),
+                            Rc::new(move |bid, window, cx| {
+                                if let Some(v) = weak_pb.upgrade() {
+                                    v.update(cx, |this, cx| {
+                                        if let Some(p) = &this.inline_picker
+                                            && let Some(rep) =
+                                                p.occurrence.format_block_replacement(&bid)
+                                        {
+                                            let range = p.occurrence.range.clone();
+                                            this.apply_inline_replacement(range, rep, window, cx);
+                                        }
+                                    });
+                                }
+                            }),
+                            Rc::new(move |col, window, cx| {
+                                if let Some(v) = weak_pc.upgrade() {
+                                    v.update(cx, |this, cx| {
+                                        if let Some(p) = &this.inline_picker
+                                            && let Some(rep) =
+                                                p.occurrence.format_color_replacement(col)
+                                        {
+                                            let range = p.occurrence.range.clone();
+                                            this.apply_inline_replacement(range, rep, window, cx);
+                                        }
+                                    });
+                                }
+                            }),
+                            Rc::new(|_, _, _| {}),
+                            Rc::new(move |window, cx| {
+                                if let Some(v) = weak_pd.upgrade() {
+                                    v.update(cx, |this, cx| {
+                                        this.inline_picker = None;
+                                        this.editor.update(cx, |ed, cx| ed.focus(window, cx));
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                        )
+                    })
+                } else {
+                    None
+                };
 
                 let weak_pal = cx.entity().downgrade();
-                let palette_composer_overlay = self.palette_composer.as_ref().map(|comp| {
-                    render_palette_composer(
-                        comp,
-                        &self.palette_composer_input,
-                        Rc::new(move |action, window, cx| {
-                            if let Some(v) = weak_pal.upgrade() {
-                                v.update(cx, |this, cx| {
-                                    this.handle_palette_composer_action(action, window, cx);
-                                });
-                            }
-                        }),
-                    )
-                });
+                let palette_composer_overlay = if show_editor_overlays {
+                    self.palette_composer.as_ref().map(|comp| {
+                        render_palette_composer(
+                            comp,
+                            &self.palette_composer_input,
+                            Rc::new(move |action, window, cx| {
+                                if let Some(v) = weak_pal.upgrade() {
+                                    v.update(cx, |this, cx| {
+                                        this.handle_palette_composer_action(action, window, cx);
+                                    });
+                                }
+                            }),
+                        )
+                    })
+                } else {
+                    None
+                };
 
                 let weak_cnt = cx.entity().downgrade();
-                let container_composer_overlay = self.container_composer.as_ref().map(|comp| {
-                    render_container_composer(
-                        comp,
-                        &self.container_composer_input,
-                        Rc::new(move |action, window, cx| {
-                            if let Some(v) = weak_cnt.upgrade() {
-                                v.update(cx, |this, cx| {
-                                    this.handle_container_composer_action(action, window, cx);
-                                });
-                            }
-                        }),
-                    )
-                });
+                let container_composer_overlay = if show_editor_overlays {
+                    self.container_composer.as_ref().map(|comp| {
+                        render_container_composer(
+                            comp,
+                            &self.container_composer_input,
+                            Rc::new(move |action, window, cx| {
+                                if let Some(v) = weak_cnt.upgrade() {
+                                    v.update(cx, |this, cx| {
+                                        this.handle_container_composer_action(action, window, cx);
+                                    });
+                                }
+                            }),
+                        )
+                    })
+                } else {
+                    None
+                };
+
+                let hover_tooltip_overlay = if show_editor_overlays {
+                    self.hover_tooltip.as_ref().map(|(card, tok_bounds)| {
+                        let container_bounds = self.editor.read(cx).input_bounds();
+                        render_hover_doc_tooltip(card.clone(), *tok_bounds, container_bounds)
+                    })
+                } else {
+                    None
+                };
 
                 // Optional toggleable searchable Reference drawer overlaid cleanly inside the panel
                 let ref_overlay = if self.reference_open {
@@ -1911,11 +2178,18 @@ impl Render for FlowCodeEditorView {
                     .children(stale_banner)
                     .child(
                         div()
+                            .id("flow-code-editor-surface")
                             .flex_1()
                             .min_h(px(80.0))
                             .w_full()
                             .relative()
                             .bg(rgba(bg_panel()))
+                            .on_mouse_move(cx.listener(Self::on_editor_mouse_move))
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if !hovered && this.hover_tooltip.take().is_some() {
+                                    cx.notify();
+                                }
+                            }))
                             .child(
                                 Editor::new(&self.editor)
                                     .appearance(false)
@@ -1927,7 +2201,8 @@ impl Render for FlowCodeEditorView {
                             .children(completion_overlay)
                             .children(inline_picker_overlay)
                             .children(palette_composer_overlay)
-                            .children(container_composer_overlay),
+                            .children(container_composer_overlay)
+                            .children(hover_tooltip_overlay),
                     )
                     .children(error_strip)
                     .child(footer)
@@ -1937,9 +2212,222 @@ impl Render for FlowCodeEditorView {
     }
 }
 
+fn render_hover_doc_tooltip(
+    card: HoverDocCard,
+    token_bounds: Bounds<Pixels>,
+    container_bounds: Bounds<Pixels>,
+) -> AnyElement {
+    deferred(FlowHoverTooltipElement {
+        card,
+        token_bounds,
+        container_bounds,
+        palette: current_palette(),
+        content: None,
+    })
+    .with_priority(30)
+    .into_any_element()
+}
+
+struct FlowHoverTooltipElement {
+    card: HoverDocCard,
+    token_bounds: Bounds<Pixels>,
+    container_bounds: Bounds<Pixels>,
+    palette: StudioPalette,
+    content: Option<AnyElement>,
+}
+
+impl Element for FlowHoverTooltipElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = px(0.0).into();
+        style.size.height = px(0.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let palette = self.palette;
+        let vp = window.viewport_size();
+        let has_container = f32::from(self.container_bounds.size.width) > 40.0;
+        let min_x = if has_container {
+            self.container_bounds.left() + px(8.0)
+        } else {
+            px(8.0)
+        };
+        let max_right = if has_container {
+            self.container_bounds.right().min(vp.width) - px(8.0)
+        } else {
+            vp.width - px(8.0)
+        };
+        let avail_w = f32::from(max_right - min_x).max(200.0);
+        let card_max_w = avail_w.min(360.0);
+
+        let mut body = with_palette(palette, || {
+            div()
+                .id("flow-hover-doc-card")
+                .max_w(px(card_max_w))
+                .p(px(9.0))
+                .rounded(px(6.0))
+                .bg(rgba(bg_overlay()))
+                .border_1()
+                .border_color(rgba(border_strong()))
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(5.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(rgba(accent_soft()))
+                                .border_1()
+                                .border_color(rgba(border_active()))
+                                .text_size(px(9.5))
+                                .font_family(FONT_SANS)
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgba(accent_ink()))
+                                .child(self.card.badge.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(rgba(bg_panel()))
+                                .border_1()
+                                .border_color(rgba(border_subtle()))
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.5))
+                                .text_color(rgba(text_primary()))
+                                .whitespace_normal()
+                                .child(self.card.signature.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(FONT_SANS)
+                        .text_size(px(11.0))
+                        .text_color(rgba(text_secondary()))
+                        .whitespace_normal()
+                        .child(self.card.summary.clone()),
+                )
+                .when_some(self.card.detail.as_ref(), |el, det| {
+                    let trimmed = if det.chars().count() > 220 {
+                        let prefix: String = det.chars().take(219).collect();
+                        format!("{prefix}…")
+                    } else {
+                        det.clone()
+                    };
+                    el.child(
+                        div()
+                            .font_family(FONT_SANS)
+                            .text_size(px(10.5))
+                            .text_color(rgba(text_muted()))
+                            .whitespace_normal()
+                            .child(trimmed),
+                    )
+                })
+                .child(
+                    div()
+                        .pt(px(2.0))
+                        .border_t_1()
+                        .border_color(rgba(border_subtle()))
+                        .font_family(FONT_MONO)
+                        .text_size(px(9.5))
+                        .text_color(rgba(text_muted()))
+                        .child("F1 for full docs & examples"),
+                )
+                .into_any_element()
+        });
+
+        let measured = body.layout_as_root(
+            Size {
+                width: AvailableSpace::Definite(px(card_max_w)),
+                height: AvailableSpace::MinContent,
+            },
+            window,
+            cx,
+        );
+        let pw = measured.width;
+        let ph = measured.height;
+        let gap = px(6.0);
+        let margin = px(8.0);
+
+        let max_x = (max_right - pw).max(min_x);
+        let x = self.token_bounds.left().clamp(min_x, max_x);
+
+        let top_limit = if has_container {
+            self.container_bounds.top().max(margin)
+        } else {
+            margin
+        };
+        let above_y = self.token_bounds.top() - ph - gap;
+        let below_y = self.token_bounds.bottom() + gap;
+        let y = if above_y >= top_limit {
+            above_y
+        } else if below_y + ph + margin <= vp.height {
+            below_y
+        } else {
+            (vp.height - ph - margin).max(margin)
+        };
+
+        body.prepaint_at(point(x, y), window, cx);
+        self.content = Some(body);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(content) = self.content.as_mut() {
+            content.paint(window, cx);
+        }
+    }
+}
+
 fn toolbar_btn(
     id: &'static str,
     ic: StudioIcon,
+    show_icon: bool,
     label: Option<&'static str>,
     active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
@@ -1982,7 +2470,7 @@ fn toolbar_btn(
         .text_size(px(11.0))
         .text_color(rgba(fg))
         .on_click(on_click)
-        .child(icon(ic, 11.5, fg))
+        .when(show_icon, |el| el.child(icon(ic, 11.5, fg)))
         .when_some(label, |el, text| el.child(text))
 }
 

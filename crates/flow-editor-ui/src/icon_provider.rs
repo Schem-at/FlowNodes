@@ -65,10 +65,21 @@ pub fn with_icon_provider<R>(provider: &Arc<dyn IconProvider>, f: impl FnOnce() 
     })
 }
 
-fn active_provider() -> Option<Arc<dyn IconProvider>> {
+pub(crate) fn active_provider() -> Option<Arc<dyn IconProvider>> {
     SCOPED_PROVIDER
         .with(|cell| cell.borrow().clone())
         .or_else(|| DEFAULT_PROVIDER.read().ok().and_then(|g| g.clone()))
+}
+
+pub(crate) fn with_optional_icon_provider<R>(
+    provider: Option<&Arc<dyn IconProvider>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    if let Some(p) = provider {
+        with_icon_provider(p, f)
+    } else {
+        f()
+    }
 }
 
 /// Render a `size_px × size_px` block picture using an explicit provider (falling back to a

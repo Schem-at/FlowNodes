@@ -36,13 +36,16 @@ use flow_editor_core::item_catalog::{
     pretty_item_label, search_items,
 };
 
-use crate::icon_provider::{render_block_thumbnail, render_item_thumbnail};
+use crate::icon_provider::{
+    IconProvider, active_provider, render_block_thumbnail, render_item_thumbnail,
+    with_optional_icon_provider,
+};
 use crate::theme::{
-    FONT_MONO, FONT_SANS, accent, accent_ink, accent_invert_bg, accent_invert_text, accent_soft,
-    bg_app, bg_inset, bg_overlay, bg_panel, bg_surface, bg_surface_hover, border_active,
-    border_control, border_strong, border_subtle, semantic_err, semantic_err_bg,
-    semantic_err_border, semantic_err_text, semantic_run_bg, semantic_run_hover,
-    semantic_run_text, text_muted, text_primary, text_secondary,
+    FONT_MONO, FONT_SANS, StudioPalette, accent, accent_ink, accent_invert_bg, accent_invert_text,
+    accent_soft, bg_app, bg_inset, bg_overlay, bg_panel, bg_surface, bg_surface_hover,
+    border_active, border_control, border_strong, border_subtle, current_palette, semantic_err,
+    semantic_err_bg, semantic_err_border, semantic_err_text, semantic_run_bg, semantic_run_hover,
+    semantic_run_text, text_muted, text_primary, text_secondary, with_palette,
 };
 
 const MAX_PILLS_PER_LINE: usize = 6;
@@ -1956,6 +1959,8 @@ pub fn render_inline_value_overlay(
             live_inputs,
             line_errors,
             hovered_range,
+            palette: current_palette(),
+            icon_provider: active_provider(),
             on_click,
             on_hover,
             on_input_action,
@@ -1985,6 +1990,8 @@ struct InlineValueOverlayElement {
     live_inputs: Arc<HashMap<String, InlineInputControlInfo>>,
     line_errors: Arc<HashMap<usize, InlineLineError>>,
     hovered_range: Option<Range<usize>>,
+    palette: StudioPalette,
+    icon_provider: Option<Arc<dyn IconProvider>>,
     on_click: OnInlineValueClick,
     on_hover: OnInlineValueHover,
     on_input_action: OnInlineInputAction,
@@ -2025,6 +2032,32 @@ impl Element for InlineValueOverlayElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        let palette = self.palette;
+        let icons = self.icon_provider.clone();
+        with_palette(palette, || {
+            with_optional_icon_provider(icons.as_ref(), || self.prepaint_inner(window, cx))
+        })
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let palette = self.palette;
+        with_palette(palette, || {
+            self.paint_inner(prepaint, window, cx);
+        });
+    }
+}
+
+impl InlineValueOverlayElement {
+    fn prepaint_inner(&mut self, window: &mut Window, cx: &mut App) -> InlineValueOverlayPrepaint {
         let Some(editor_entity) = self.editor_state.upgrade() else {
             return InlineValueOverlayPrepaint {
                 clip_bounds: None,
@@ -2336,13 +2369,9 @@ impl Element for InlineValueOverlayElement {
         }
     }
 
-    fn paint(
+    fn paint_inner(
         &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
+        prepaint: &mut InlineValueOverlayPrepaint,
         window: &mut Window,
         cx: &mut App,
     ) {

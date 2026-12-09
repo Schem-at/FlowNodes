@@ -14,6 +14,7 @@
 
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -29,11 +30,14 @@ use lsp_types::{CompletionItem, CompletionItemKind, Documentation};
 use flow_editor_core::catalog::catalog;
 use flow_editor_core::item_catalog::{max_stack_size, pretty_item_label};
 
-use crate::icon_provider::{render_block_thumbnail, render_item_thumbnail};
+use crate::icon_provider::{
+    IconProvider, active_provider, render_block_thumbnail, render_item_thumbnail,
+    with_optional_icon_provider,
+};
 use crate::theme::{
-    FONT_MONO, FONT_SANS, accent, accent_ink, bg_app, bg_overlay, bg_panel, bg_surface,
-    bg_surface_active, bg_surface_hover, border_strong, border_subtle, current_palette,
-    text_muted, text_primary, text_secondary,
+    FONT_MONO, FONT_SANS, StudioPalette, accent, accent_ink, bg_app, bg_overlay, bg_panel,
+    bg_surface, bg_surface_active, bg_surface_hover, border_strong, border_subtle,
+    current_palette, text_muted, text_primary, text_secondary, with_palette,
 };
 
 const ROW_HEIGHT: f32 = 28.0;
@@ -341,13 +345,14 @@ pub fn render_completion_popup(
     Some(
         deferred(CaretAnchoredCompletionPopup::new(
             editor,
-            move |anchor, bounds_right, window, _cx| {
-                let right_limit = f32::from(bounds_right)
-                    .max(LIST_WIDTH + VIEWPORT_MARGIN * 2.0)
-                    .min(f32::from(window.viewport_size().width));
-                let show_doc_side =
-                    f32::from(anchor.x) + LIST_WIDTH + POPOVER_GAP + DOC_WIDTH + VIEWPORT_MARGIN
-                        <= right_limit;
+            move |anchor, input_bounds, window, _cx| {
+                let viewport = window.viewport_size();
+                let layout = completion_panel_layout(anchor, input_bounds, viewport, items.len());
+                let show_doc_side = layout.show_doc_side;
+                let list_w = layout.list_w;
+                let list_height = layout.list_height;
+                let doc_w = layout.doc_w;
+                let max_doc_h = layout.max_doc_h;
 
                 let rows: Vec<AnyElement> = items
                     .iter()
@@ -476,13 +481,10 @@ pub fn render_completion_popup(
                     })
                     .collect();
 
-                let list_height = ((items.len().min(MAX_VISIBLE_ROWS) as f32) * ROW_STRIDE)
-                    .min(MAX_LIST_HEIGHT);
-
                 let list_card = div()
                     .id("studio-completion-list-card")
                     .occlude()
-                    .w(px(LIST_WIDTH))
+                    .w(px(list_w))
                     .rounded(px(6.0))
                     .bg(rgba(bg_overlay()))
                     .border_1()
@@ -521,7 +523,7 @@ pub fn render_completion_popup(
                     );
 
                 let selected = &items[selected_index];
-                let doc_card = build_selected_preview_card(selected);
+                let doc_card = build_selected_preview_card(selected, doc_w, max_doc_h);
                 let on_dismiss_out = on_dismiss.clone();
 
                 div()
@@ -547,7 +549,11 @@ pub fn render_completion_popup(
     )
 }
 
-fn build_selected_preview_card(item: &CompletionItem) -> Option<AnyElement> {
+fn build_selected_preview_card(
+    item: &CompletionItem,
+    card_w: f32,
+    max_doc_h: f32,
+) -> Option<AnyElement> {
     if let Some(item_id) = completion_item_id(item) {
         let display_name = pretty_item_label(item_id);
         let stack_meta = format!("Max stack: {}", max_stack_size(item_id));
@@ -555,7 +561,7 @@ fn build_selected_preview_card(item: &CompletionItem) -> Option<AnyElement> {
             div()
                 .id("studio-completion-item-card")
                 .occlude()
-                .w(px(DOC_WIDTH))
+                .w(px(card_w))
                 .p(px(10.0))
                 .rounded(px(6.0))
                 .bg(rgba(bg_overlay()))
@@ -634,7 +640,7 @@ fn build_selected_preview_card(item: &CompletionItem) -> Option<AnyElement> {
             div()
                 .id("studio-completion-block-card")
                 .occlude()
-                .w(px(DOC_WIDTH))
+                .w(px(card_w))
                 .p(px(10.0))
                 .rounded(px(6.0))
                 .bg(rgba(bg_overlay()))
@@ -709,7 +715,9 @@ fn build_selected_preview_card(item: &CompletionItem) -> Option<AnyElement> {
         div()
             .id("studio-completion-doc-card")
             .occlude()
-            .w(px(DOC_WIDTH))
+            .w(px(card_w))
+            .max_h(px(max_doc_h))
+            .overflow_hidden()
             .p(px(10.0))
             .rounded(px(6.0))
             .bg(rgba(bg_overlay()))
@@ -722,6 +730,7 @@ fn build_selected_preview_card(item: &CompletionItem) -> Option<AnyElement> {
             .when_some(sig, |d, s| {
                 d.child(
                     div()
+                        .flex_shrink_0()
                         .px(px(6.0))
                         .py(px(4.0))
                         .rounded(px(4.0))
@@ -731,20 +740,99 @@ fn build_selected_preview_card(item: &CompletionItem) -> Option<AnyElement> {
                         .font_family(FONT_MONO)
                         .text_size(px(11.0))
                         .text_color(rgba(text_primary()))
+                        .whitespace_normal()
                         .child(s),
                 )
             })
             .when_some(doc_text, |d, text| {
                 d.child(
                     div()
+                        .id("studio-completion-doc-scroll")
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_y_scroll()
                         .font_family(FONT_SANS)
                         .text_size(px(11.5))
                         .text_color(rgba(text_secondary()))
+                        .whitespace_normal()
                         .child(text),
                 )
             })
             .into_any_element(),
     )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CompletionPanelLayout {
+    show_doc_side: bool,
+    list_w: f32,
+    list_height: f32,
+    doc_w: f32,
+    max_doc_h: f32,
+}
+
+fn completion_panel_layout(
+    anchor: Point<Pixels>,
+    input_bounds: Bounds<Pixels>,
+    viewport: Size<Pixels>,
+    item_count: usize,
+) -> CompletionPanelLayout {
+    let has_panel = f32::from(input_bounds.size.width) > 40.0
+        && f32::from(input_bounds.size.height) > 40.0;
+    let panel_left = if has_panel {
+        f32::from(input_bounds.left()).max(VIEWPORT_MARGIN)
+    } else {
+        VIEWPORT_MARGIN
+    };
+    let panel_right = if has_panel {
+        f32::from(input_bounds.right()).min(f32::from(viewport.width)) - VIEWPORT_MARGIN
+    } else {
+        f32::from(viewport.width) - VIEWPORT_MARGIN
+    };
+    let panel_top = if has_panel {
+        f32::from(input_bounds.top()).max(VIEWPORT_MARGIN) + 4.0
+    } else {
+        VIEWPORT_MARGIN
+    };
+    let panel_bottom = if has_panel {
+        f32::from(input_bounds.bottom()).min(f32::from(viewport.height)) - VIEWPORT_MARGIN
+    } else {
+        f32::from(viewport.height) - VIEWPORT_MARGIN
+    };
+
+    let avail_w = (panel_right - panel_left).max(240.0);
+    let avail_h = (panel_bottom - panel_top).max(160.0);
+    let list_w = LIST_WIDTH.min(avail_w).max(240.0);
+
+    let side_room = f32::from(anchor.x).max(panel_left) + list_w + POPOVER_GAP + DOC_WIDTH <= panel_right
+        || (list_w + POPOVER_GAP + DOC_WIDTH <= avail_w);
+    let show_doc_side = side_room;
+
+    let raw_list_h = (item_count.min(MAX_VISIBLE_ROWS) as f32) * ROW_STRIDE;
+    let list_height = if show_doc_side {
+        raw_list_h.min(MAX_LIST_HEIGHT).min((avail_h - 40.0).max(120.0))
+    } else {
+        // Stacked vertically inside a compact panel (e.g. 520px panel at 1280×720):
+        // keep list + doc card comfortably within the editor panel height.
+        let cap = (avail_h * 0.44).clamp(120.0, 210.0);
+        raw_list_h.min(cap)
+    };
+
+    let doc_w = if show_doc_side { DOC_WIDTH } else { list_w };
+    let max_doc_h = if show_doc_side {
+        avail_h.clamp(120.0, 320.0)
+    } else {
+        let list_total = list_height + 30.0 + POPOVER_GAP;
+        (avail_h - list_total).clamp(96.0, 172.0)
+    };
+
+    CompletionPanelLayout {
+        show_doc_side,
+        list_w,
+        list_height,
+        doc_w,
+        max_doc_h,
+    }
 }
 
 fn caret_top(geometry: PrepaintCaretGeometry) -> Pixels {
@@ -758,45 +846,85 @@ fn caret_anchor(geometry: PrepaintCaretGeometry) -> Point<Pixels> {
     )
 }
 
+fn clamp_popup_origin_to_bounds(
+    anchor: Point<Pixels>,
+    caret_top_y: Pixels,
+    popup_size: Size<Pixels>,
+    input_bounds: Bounds<Pixels>,
+    viewport: Size<Pixels>,
+) -> Point<Pixels> {
+    let has_panel = f32::from(input_bounds.size.width) > 40.0
+        && f32::from(input_bounds.size.height) > 40.0;
+    let min_x = if has_panel {
+        (input_bounds.left() + px(VIEWPORT_MARGIN)).max(px(VIEWPORT_MARGIN))
+    } else {
+        px(VIEWPORT_MARGIN)
+    };
+    let max_right = if has_panel {
+        input_bounds.right().min(viewport.width) - px(VIEWPORT_MARGIN)
+    } else {
+        viewport.width - px(VIEWPORT_MARGIN)
+    };
+    let max_x = (max_right - popup_size.width).max(min_x);
+    let x = anchor.x.clamp(min_x, max_x);
+
+    // Never allow the completion popup to rise above the editor panel top (or host top bar).
+    let min_y = if has_panel {
+        (input_bounds.top() + px(4.0)).max(px(VIEWPORT_MARGIN))
+    } else {
+        px(VIEWPORT_MARGIN)
+    };
+    let max_bottom = if has_panel {
+        input_bounds.bottom().min(viewport.height) - px(VIEWPORT_MARGIN)
+    } else {
+        viewport.height - px(VIEWPORT_MARGIN)
+    };
+
+    let space_below = max_bottom - anchor.y;
+    let space_above = caret_top_y - px(CARET_GAP) - min_y;
+    let raw_y = if popup_size.height <= space_below || space_above <= space_below {
+        anchor.y
+    } else {
+        caret_top_y - px(CARET_GAP) - popup_size.height
+    };
+    let max_y = (max_bottom - popup_size.height).max(min_y);
+    let y = raw_y.clamp(min_y, max_y);
+
+    Point::new(x, y)
+}
+
 fn fit_popup_origin(
     anchor: Point<Pixels>,
     popup_size: Size<Pixels>,
     geometry: PrepaintCaretGeometry,
     viewport: Size<Pixels>,
 ) -> Point<Pixels> {
-    let editor_right = geometry.input_bounds().right();
-    let horiz_limit = if editor_right > popup_size.width + px(VIEWPORT_MARGIN * 2.0) {
-        editor_right.min(viewport.width)
-    } else {
-        viewport.width
-    };
-    let max_x = (horiz_limit - popup_size.width - px(VIEWPORT_MARGIN)).max(px(VIEWPORT_MARGIN));
-    let x = anchor.x.min(max_x).max(px(VIEWPORT_MARGIN));
-
-    let space_below = viewport.height - anchor.y - px(VIEWPORT_MARGIN);
-    let space_above = caret_top(geometry) - px(CARET_GAP) - px(VIEWPORT_MARGIN);
-    let y = if popup_size.height <= space_below || space_above <= space_below {
-        anchor.y
-    } else {
-        (caret_top(geometry) - px(CARET_GAP) - popup_size.height).max(px(VIEWPORT_MARGIN))
-    };
-
-    Point::new(x, y)
+    clamp_popup_origin_to_bounds(
+        anchor,
+        caret_top(geometry),
+        popup_size,
+        geometry.input_bounds(),
+        viewport,
+    )
 }
 
 struct CaretAnchoredCompletionPopup {
     editor: WeakEntity<EditorState>,
-    build: Box<dyn Fn(Point<Pixels>, Pixels, &mut Window, &mut App) -> AnyElement>,
+    palette: StudioPalette,
+    icon_provider: Option<Arc<dyn IconProvider>>,
+    build: Box<dyn Fn(Point<Pixels>, Bounds<Pixels>, &mut Window, &mut App) -> AnyElement>,
     content: Option<AnyElement>,
 }
 
 impl CaretAnchoredCompletionPopup {
     fn new(
         editor: WeakEntity<EditorState>,
-        build: impl Fn(Point<Pixels>, Pixels, &mut Window, &mut App) -> AnyElement + 'static,
+        build: impl Fn(Point<Pixels>, Bounds<Pixels>, &mut Window, &mut App) -> AnyElement + 'static,
     ) -> Self {
         Self {
             editor,
+            palette: current_palette(),
+            icon_provider: active_provider(),
             build: Box::new(build),
             content: None,
         }
@@ -842,8 +970,14 @@ impl Element for CaretAnchoredCompletionPopup {
             return;
         };
         let anchor = caret_anchor(geometry);
-        let bounds_right = geometry.input_bounds().right();
-        let mut content = (self.build)(anchor, bounds_right, window, cx);
+        let input_bounds = geometry.input_bounds();
+        let palette = self.palette;
+        let icons = self.icon_provider.clone();
+        let mut content = with_palette(palette, || {
+            with_optional_icon_provider(icons.as_ref(), || {
+                (self.build)(anchor, input_bounds, window, cx)
+            })
+        });
         let viewport = window.viewport_size();
         let size = content.layout_as_root(
             Size {
@@ -949,6 +1083,60 @@ mod tests {
         assert_eq!(
             match_highlight_ranges("minecraft:brick", "minecraft:stone_bricks"),
             vec![16..21]
+        );
+    }
+
+    #[test]
+    fn completion_popup_stays_inside_editor_panel_and_clamps_doc_card_at_1280x720() {
+        let viewport = Size::new(px(1280.0), px(720.0));
+        // 520px right-docked editor panel below the connector top bar + panel header (~112px).
+        let input_bounds = Bounds {
+            origin: point(px(760.0), px(112.0)),
+            size: Size::new(px(516.0), px(580.0)),
+        };
+        let anchor = point(px(820.0), px(420.0));
+        let layout = completion_panel_layout(anchor, input_bounds, viewport, 39);
+        assert!(!layout.show_doc_side, "520px panel should stack doc card cleanly");
+        assert!(
+            layout.max_doc_h <= 172.0,
+            "doc card height must be clamped at 720p, got {}",
+            layout.max_doc_h
+        );
+        assert!(
+            layout.list_height + 30.0 + POPOVER_GAP + layout.max_doc_h <= 560.0,
+            "stacked list + doc card must fit inside editor panel height"
+        );
+
+        let popup_size = Size::new(
+            px(layout.list_w),
+            px(layout.list_height + 30.0 + POPOVER_GAP + layout.max_doc_h),
+        );
+        let origin = clamp_popup_origin_to_bounds(
+            anchor,
+            px(400.0),
+            popup_size,
+            input_bounds,
+            viewport,
+        );
+        assert!(
+            origin.y >= input_bounds.top(),
+            "popup y ({:?}) must stay below panel/top bar ({:?})",
+            origin.y,
+            input_bounds.top()
+        );
+        assert!(
+            origin.y + popup_size.height <= input_bounds.bottom(),
+            "popup bottom ({:?}) must stay inside panel bottom ({:?})",
+            origin.y + popup_size.height,
+            input_bounds.bottom()
+        );
+        assert!(
+            origin.x >= input_bounds.left() && origin.x + popup_size.width <= input_bounds.right(),
+            "popup horizontal bounds {:?}..{:?} must stay inside panel {:?}..{:?}",
+            origin.x,
+            origin.x + popup_size.width,
+            input_bounds.left(),
+            input_bounds.right()
         );
     }
 }

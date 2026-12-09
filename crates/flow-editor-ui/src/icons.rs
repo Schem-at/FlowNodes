@@ -163,6 +163,15 @@ impl StudioIcon {
     ];
 }
 
+/// Returns `true` if the host `Application` registered [`StudioAssets`] (or serves `"studio/*.svg"`).
+pub fn has_studio_assets(cx: &gpui::App) -> bool {
+    cx.asset_source()
+        .load(StudioIcon::Code.path())
+        .ok()
+        .flatten()
+        .is_some()
+}
+
 /// Render a crisp vector SVG icon at `size_px` tinted with `color`.
 pub fn icon(which: StudioIcon, size_px: f32, color: u32) -> Svg {
     svg()

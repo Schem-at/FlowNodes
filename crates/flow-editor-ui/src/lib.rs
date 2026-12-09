@@ -39,6 +39,7 @@ pub use icon_provider::{
     render_item_thumbnail, render_item_thumbnail_with, set_default_icon_provider,
     with_icon_provider,
 };
+pub use icons::{StudioAssets, StudioIcon};
 pub use inputs_view::{FlowInputsEvent, FlowInputsOptions, FlowInputsView, InputFieldRow};
 pub use preview_provider::{
     NoopPreviewProvider, PreviewFrame, PreviewProvider, bgra_to_render_image,

@@ -318,23 +318,26 @@ fn render_reference_card(
 
     let api_count = API_SPECS.len();
     let guide_count = SCRIPT_GUIDES.len();
+    let compact = left_w <= 200.0;
 
     // Header bar: Search input + Mode tabs + Close button
     let header = div()
         .flex()
+        .flex_wrap()
         .items_center()
-        .gap(px(10.0))
-        .px(px(14.0))
-        .py(px(10.0))
+        .gap(px(if compact { 6.0 } else { 10.0 }))
+        .px(px(if compact { 10.0 } else { 14.0 }))
+        .py(px(if compact { 8.0 } else { 10.0 }))
         .border_b_1()
         .border_color(rgba(border_subtle()))
         .bg(rgba(bg_panel()))
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .px(px(8.0))
+                .px(px(if compact { 6.0 } else { 8.0 }))
                 .py(px(3.0))
                 .rounded(px(6.0))
                 .bg(rgba(accent_soft()))
@@ -348,11 +351,12 @@ fn render_reference_card(
         .child(
             div()
                 .flex_1()
-                .min_w(px(180.0))
+                .min_w(px(if compact { 110.0 } else { 180.0 }))
                 .child(Input::new(search_input).small().cleanable(true)),
         )
         .child({
             let mut seg = div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap(px(2.0))
@@ -366,13 +370,15 @@ fn render_reference_card(
                 let cb = on_action.clone();
                 let label: SharedString = match mode {
                     ReferenceMode::All => "All".into(),
+                    ReferenceMode::Api if compact => "API".into(),
                     ReferenceMode::Api => format!("API ({api_count})").into(),
+                    ReferenceMode::Guides if compact => "Guides".into(),
                     ReferenceMode::Guides => format!("Guides ({guide_count})").into(),
                 };
                 seg = seg.child(
                     div()
                         .id(SharedString::from(format!("ref-mode-{}", mode.label())))
-                        .px(px(9.0))
+                        .px(px(if compact { 6.0 } else { 9.0 }))
                         .py(px(4.0))
                         .rounded(px(5.0))
                         .cursor_pointer()
@@ -413,7 +419,8 @@ fn render_reference_card(
             el.child(
                 div()
                     .id("ref-modal-close")
-                    .px(px(8.0))
+                    .flex_shrink_0()
+                    .px(px(if compact { 6.0 } else { 8.0 }))
                     .py(px(4.0))
                     .rounded(px(6.0))
                     .cursor_pointer()
@@ -436,15 +443,14 @@ fn render_reference_card(
         let mut bar = div()
             .id("ref-cat-strip")
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(4.0))
-            .px(px(12.0))
-            .py(px(6.0))
+            .px(px(if compact { 10.0 } else { 12.0 }))
+            .py(px(5.0))
             .border_b_1()
             .border_color(rgba(border_subtle()))
-            .bg(rgba(bg_overlay()))
-            .overflow_x_scroll()
-            .on_scroll(|_, _, cx| cx.stop_propagation());
+            .bg(rgba(bg_overlay()));
 
         // "All" pill
         let all_active = state.category.is_none();
@@ -529,11 +535,17 @@ fn render_reference_card(
     let right_pane = render_detail_pane(state, doc_images, on_action.clone());
 
     // Footer status / shortcut bar
+    let footer_hint = if compact {
+        "↑↓ · Enter insert · Esc close"
+    } else {
+        "↑↓ navigate · Enter insert · Esc close · Live-verified against flow-engine"
+    };
     let footer = div()
         .flex()
         .items_center()
         .justify_between()
-        .px(px(14.0))
+        .gap(px(8.0))
+        .px(px(if compact { 10.0 } else { 14.0 }))
         .py(px(6.0))
         .border_t_1()
         .border_color(rgba(border_subtle()))
@@ -542,9 +554,10 @@ fn render_reference_card(
         .text_color(rgba(text_muted()))
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(12.0))
+                .gap(px(8.0))
                 .child(format!("{} results", state.hits.len()))
                 .when_some(state.status_toast.as_ref(), |el, msg| {
                     el.child(
@@ -559,7 +572,7 @@ fn render_reference_card(
                     )
                 }),
         )
-        .child("↑↓ navigate · Enter insert · Esc close · Live-verified against flow-engine");
+        .child(div().min_w_0().truncate().child(footer_hint));
 
     div()
         .id("reference-modal-card")
