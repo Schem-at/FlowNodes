@@ -3947,6 +3947,10 @@ pub fn extract_hex_colors(src: &str, rope: &Rope) -> Vec<ColorInformation> {
 // 6. Live Diagnostics + Signature Hint Helper
 // ============================================================================
 
+pub use flow_workspace::{
+    ScriptInputsSyncStatus, script_syntax_error_count, sync_script_inputs_if_valid,
+};
+
 /// Lint a Flow TypeScript / Psychoscript node body using the real Oxc TypeScript parser
 /// plus Flow-specific port & return checks, producing pinpoint LSP diagnostics.
 pub fn analyze_flow_script(
@@ -4668,5 +4672,77 @@ return { schematic: b };
         let set_block =
             compute_hover_doc_card(src, set_block_off, &ctx).expect("hover for b.setBlock");
         assert!(set_block.signature.contains("setBlock"));
+    }
+
+    #[test]
+    fn parse_error_preserves_last_good_inputs_and_reports_diagnostic() {
+        use flow_editor_core::flow_doc::{FlowDocument, FlowNode, FlowPosition, FlowType};
+        use crate::inputs_view::visible_input_rows;
+
+        let mut doc = FlowDocument {
+            id: "script".into(),
+            name: "Script".into(),
+            format: 3,
+            version: None,
+            metadata: None,
+            interface: None,
+            nodes: vec![
+                FlowNode {
+                    id: "height".into(),
+                    node_type: "input".into(),
+                    position: FlowPosition { x: 20.0, y: 20.0 },
+                    data: serde_json::json!({
+                        "field": { "name": "height", "type": { "kind": "number", "min": 4, "max": 24, "default": 10 } },
+                        "value": 14
+                    }),
+                    extra: Default::default(),
+                },
+                FlowNode {
+                    id: "build".into(),
+                    node_type: "code".into(),
+                    position: FlowPosition { x: 320.0, y: 20.0 },
+                    data: serde_json::json!({
+                        "label": "Build",
+                        "code": "const height = input.slider('height', { min: 4, max: 24, default: 10 });\nreturn { schematic: Build.create('P') };",
+                        "contract": { "inputs": { "height": { "kind": "number" } }, "outputs": { "schematic": { "kind": "schematic" } } }
+                    }),
+                    extra: Default::default(),
+                },
+            ],
+            edges: vec![],
+            extra: Default::default(),
+        };
+
+        // 1. Mid-typing broken TypeScript -> ParseError, last good `height` (value 14) stays intact!
+        let broken = "const value = input.schematic(\"val\nreturn { schematic: Build.create('P') };";
+        doc.find_node_mut("build").unwrap().set_code(broken.to_owned());
+        let status = sync_script_inputs_if_valid(&mut doc, "build");
+        assert!(matches!(status, ScriptInputsSyncStatus::ParseError { errors } if errors > 0));
+        let rows_during_err = visible_input_rows(&doc);
+        assert_eq!(rows_during_err.len(), 1);
+        assert_eq!(rows_during_err[0].field.name, "height");
+        assert_eq!(rows_during_err[0].value, Some(serde_json::json!(14)));
+
+        // Analyzer reports the syntax problem so Problems view shows it live.
+        let rope = Rope::from(broken);
+        let (_, summary) = analyze_flow_script(&rope, &EditorNodeContext::default());
+        assert!(summary.errors > 0, "broken script must report parse error");
+
+        // 2. Completing `const value = input.schematic("value");` parses cleanly and updates inputs!
+        let fixed = "const value = input.schematic(\"value\");\nreturn { schematic: Build.create('P') };";
+        doc.find_node_mut("build").unwrap().set_code(fixed.to_owned());
+        let status2 = sync_script_inputs_if_valid(&mut doc, "build");
+        match status2 {
+            ScriptInputsSyncStatus::Synced(res) => {
+                assert!(res.changed);
+                assert_eq!(res.added, vec!["value".to_owned()]);
+                assert_eq!(res.removed, vec!["height".to_owned()]);
+            }
+            other => panic!("expected Synced, got {other:?}"),
+        }
+        let rows_after = visible_input_rows(&doc);
+        assert_eq!(rows_after.len(), 1);
+        assert_eq!(rows_after[0].field.name, "value");
+        assert!(matches!(rows_after[0].field.field_type, FlowType::Schematic { .. }));
     }
 }

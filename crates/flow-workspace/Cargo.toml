@@ -1,0 +1,15 @@
+[package]
+name = "flow-workspace"
+version = "0.3.1"
+edition.workspace = true
+license.workspace = true
+description = "Headless shared editor workspace (document, parse-gated script/port sync, dirty, undo/redo, run & problems state, host traits, and in-memory fakes)"
+
+[dependencies]
+flow-editor-core = { path = "../flow-editor-core", default-features = false }
+oxc_allocator = "0.160"
+oxc_parser = "0.160"
+oxc_span = "0.160"
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true

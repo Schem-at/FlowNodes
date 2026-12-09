@@ -29,7 +29,11 @@ pub mod theme;
 
 pub use flow_api_spec;
 pub use flow_editor_core;
+pub use flow_workspace;
 
+pub use code_editor::{
+    ScriptInputsSyncStatus, script_syntax_error_count, sync_script_inputs_if_valid,
+};
 pub use code_view::{FlowCodeEditorEvent, FlowCodeEditorOptions, FlowCodeEditorView};
 #[cfg(feature = "graph")]
 pub use graph_view::{FlowGraphEvent, FlowGraphOptions, FlowGraphView};

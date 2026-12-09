@@ -1812,6 +1812,7 @@ dependencies = [
  "anyhow",
  "flow-api-spec",
  "flow-editor-core",
+ "flow-workspace",
  "gpui-component",
  "gpui-graph",
  "gpui-pre",
@@ -1863,6 +1864,7 @@ dependencies = [
  "flow-editor-core",
  "flow-editor-ui",
  "flow-engine",
+ "flow-workspace",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
  "gpui-component",
@@ -1884,6 +1886,19 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "flow-workspace"
+version = "0.3.1"
+dependencies = [
+ "flow-editor-core",
+ "indexmap",
+ "oxc_allocator",
+ "oxc_parser",
+ "oxc_span",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

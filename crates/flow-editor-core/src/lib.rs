@@ -5,9 +5,11 @@
 //! across the website editor, desktop studio, and in-game `panel-lib` host.
 
 pub mod bundle;
+#[cfg(feature = "catalog")]
 pub mod catalog;
 pub mod flow_doc;
 pub mod host;
+#[cfg(feature = "catalog")]
 pub mod item_catalog;
 pub mod node_focus;
 pub mod pigments;

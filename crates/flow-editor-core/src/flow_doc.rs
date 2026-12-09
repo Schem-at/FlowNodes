@@ -1887,56 +1887,1020 @@ fn infer_script_var_flow_types(src: &str) -> HashMap<String, FlowType> {
 
 /// Parse `input.<type>('name')` calls and `return { ... }` entries from a Code node's source,
 /// adding any missing ports AND updating existing port types when the code infers a concrete
-/// type that differs from the current contract.
+/// One `input.<method>(...)` declaration extracted from a script's source code.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeclaredScriptInput {
+    pub name: String,
+    pub label: Option<String>,
+    pub description: Option<String>,
+    pub field_type: FlowType,
+    pub is_file_node: bool,
+}
+
+/// Summary of reconciling a single-script flow's inputs against its code source.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScriptInputsSyncResult {
+    pub changed: bool,
+    pub added: Vec<String>,
+    pub updated: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn title_case_field_name(name: &str) -> String {
+    name.split('_')
+        .filter(|s| !s.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Split top-level comma-separated argument slices inside `args_src` (respecting nested brackets and strings).
+fn split_top_level_args(args_src: &str) -> Vec<&str> {
+    let bytes = args_src.as_bytes();
+    let len = bytes.len();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = (depth - 1).max(0),
+            b',' if depth == 0 => {
+                parts.push(args_src[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = args_src[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn parse_js_string_literal(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let bytes = t.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let q = bytes[0];
+    if !matches!(q, b'\'' | b'"') || bytes[bytes.len() - 1] != q {
+        return None;
+    }
+    let mut out = String::with_capacity(bytes.len() - 2);
+    let inner = &t[1..t.len() - 1];
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some(other) => out.push(other),
+                None => break,
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+fn parse_js_number_literal(raw: &str) -> Option<f64> {
+    raw.trim().replace('_', "").parse::<f64>().ok()
+}
+
+fn parse_js_bool_literal(raw: &str) -> Option<bool> {
+    match raw.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_js_string_array(raw: &str) -> Option<Vec<String>> {
+    let t = raw.trim();
+    let inner = t.strip_prefix('[')?.strip_suffix(']')?;
+    let mut out = Vec::new();
+    for item in split_top_level_args(inner) {
+        if let Some(s) = parse_js_string_literal(item) {
+            out.push(s);
+        }
+    }
+    Some(out)
+}
+
+fn parse_js_value_array(raw: &str) -> Option<Vec<Value>> {
+    let t = raw.trim();
+    let inner = t.strip_prefix('[')?.strip_suffix(']')?;
+    let mut out = Vec::new();
+    for item in split_top_level_args(inner) {
+        if let Some(s) = parse_js_string_literal(item) {
+            out.push(Value::String(s));
+        } else if let Some(b) = parse_js_bool_literal(item) {
+            out.push(Value::Bool(b));
+        } else if let Some(n) = parse_js_number_literal(item) {
+            if (n - n.round()).abs() < 1e-9 {
+                out.push(Value::from(n.round() as i64));
+            } else if let Some(num) = serde_json::Number::from_f64(n) {
+                out.push(Value::Number(num));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Parse top-level `key: value` entries of a JS object literal `{ ... }` into raw value slices.
+fn parse_js_object_props(raw: &str) -> HashMap<String, &str> {
+    let mut props = HashMap::new();
+    let t = raw.trim();
+    let Some(inner) = t.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return props;
+    };
+    for entry in split_top_level_args(inner) {
+        let bytes = entry.as_bytes();
+        let mut quote: Option<u8> = None;
+        let mut colon_idx = None;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+            } else if matches!(b, b'\'' | b'"') {
+                quote = Some(b);
+            } else if b == b':' {
+                colon_idx = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        if let Some(ci) = colon_idx {
+            let k_raw = entry[..ci].trim();
+            let k = parse_js_string_literal(k_raw).unwrap_or_else(|| k_raw.to_owned());
+            let v_raw = entry[ci + 1..].trim();
+            if !k.is_empty() && !v_raw.is_empty() {
+                props.insert(k, v_raw);
+            }
+        }
+    }
+    props
+}
+
+fn normalize_mc_block_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains(':') {
+        trimmed.to_owned()
+    } else {
+        format!("minecraft:{trimmed}")
+    }
+}
+
+fn build_declared_input(method: &str, name: String, args: &[&str]) -> DeclaredScriptInput {
+    let arg1 = args.get(1).copied().unwrap_or("");
+    let arg2 = args.get(2).copied().unwrap_or("");
+    let opts = if arg1.trim_start().starts_with('{') {
+        parse_js_object_props(arg1)
+    } else if arg2.trim_start().starts_with('{') {
+        parse_js_object_props(arg2)
+    } else {
+        HashMap::new()
+    };
+
+    let label = opts.get("label").and_then(|v| parse_js_string_literal(v));
+    let description = opts
+        .get("description")
+        .and_then(|v| parse_js_string_literal(v));
+
+    let is_whole = |v: f64| (v - v.round()).abs() < 1e-6;
+
+    let (field_type, is_file_node) = match method {
+        "slider" | "number" | "int" | "float" => {
+            let min = opts.get("min").and_then(|v| parse_js_number_literal(v));
+            let max = opts.get("max").and_then(|v| parse_js_number_literal(v));
+            let step = opts
+                .get("step")
+                .and_then(|v| parse_js_number_literal(v))
+                .or_else(|| if method == "float" { Some(0.1) } else { Some(1.0) });
+            let default = opts
+                .get("default")
+                .and_then(|v| parse_js_number_literal(v))
+                .or_else(|| parse_js_number_literal(arg1))
+                .or(min)
+                .or_else(|| if method == "slider" { Some(10.0) } else { Some(0.0) });
+            let integer = opts
+                .get("integer")
+                .and_then(|v| parse_js_bool_literal(v))
+                .or_else(|| match method {
+                    "int" => Some(true),
+                    "float" => Some(false),
+                    _ => {
+                        let s_int = step.is_none_or(is_whole);
+                        let d_int = default.is_none_or(is_whole);
+                        let lo_int = min.is_none_or(is_whole);
+                        let hi_int = max.is_none_or(is_whole);
+                        Some(s_int && d_int && lo_int && hi_int)
+                    }
+                });
+            let widget = opts
+                .get("widget")
+                .and_then(|v| parse_js_string_literal(v))
+                .or_else(|| {
+                    if method == "slider" || (min.is_some() && max.is_some()) {
+                        Some("slider".to_owned())
+                    } else {
+                        None
+                    }
+                });
+            (
+                FlowType::Number {
+                    min,
+                    max,
+                    step,
+                    integer,
+                    default,
+                    widget,
+                },
+                false,
+            )
+        }
+        "toggle" | "bool" | "boolean" => {
+            let default = opts
+                .get("default")
+                .and_then(|v| parse_js_bool_literal(v))
+                .or_else(|| parse_js_bool_literal(arg1))
+                .or(Some(false));
+            (FlowType::Boolean { default }, false)
+        }
+        "text" | "string" => {
+            let default = opts
+                .get("default")
+                .and_then(|v| parse_js_string_literal(v))
+                .or_else(|| parse_js_string_literal(arg1));
+            let multiline = opts
+                .get("multiline")
+                .and_then(|v| parse_js_bool_literal(v));
+            let required = opts
+                .get("required")
+                .and_then(|v| parse_js_bool_literal(v));
+            (
+                FlowType::String {
+                    default,
+                    multiline,
+                    required,
+                },
+                false,
+            )
+        }
+        "username" => {
+            let default = opts
+                .get("default")
+                .and_then(|v| parse_js_string_literal(v))
+                .or_else(|| parse_js_string_literal(arg1));
+            (FlowType::Username { default }, false)
+        }
+        "choice" | "select" => {
+            let options = opts
+                .get("options")
+                .and_then(|v| parse_js_value_array(v))
+                .or_else(|| parse_js_value_array(arg1))
+                .unwrap_or_default();
+            let default = opts
+                .get("default")
+                .and_then(|v| {
+                    parse_js_string_literal(v)
+                        .map(Value::String)
+                        .or_else(|| parse_js_bool_literal(v).map(Value::Bool))
+                        .or_else(|| parse_js_number_literal(v).map(Value::from))
+                })
+                .or_else(|| {
+                    parse_js_string_literal(arg2)
+                        .map(Value::String)
+                        .or_else(|| parse_js_bool_literal(arg2).map(Value::Bool))
+                        .or_else(|| parse_js_number_literal(arg2).map(Value::from))
+                })
+                .or_else(|| options.first().cloned());
+            (
+                FlowType::Enum {
+                    options,
+                    labels: None,
+                    default,
+                },
+                false,
+            )
+        }
+        "set" => {
+            let options = opts
+                .get("options")
+                .and_then(|v| parse_js_string_array(v))
+                .or_else(|| parse_js_string_array(arg1))
+                .unwrap_or_default();
+            let default = opts
+                .get("default")
+                .and_then(|v| parse_js_string_array(v))
+                .or_else(|| parse_js_string_array(arg2));
+            (
+                FlowType::Set {
+                    options,
+                    labels: None,
+                    default,
+                },
+                false,
+            )
+        }
+        "block" => {
+            let default = opts
+                .get("default")
+                .and_then(|v| parse_js_string_literal(v))
+                .or_else(|| parse_js_string_literal(arg1))
+                .map(|s| normalize_mc_block_id(&s))
+                .or_else(|| Some("minecraft:stone".to_owned()));
+            let tag = opts.get("tag").and_then(|v| parse_js_string_literal(v));
+            let block_kind = opts
+                .get("blockKind")
+                .or_else(|| opts.get("block_kind"))
+                .and_then(|v| parse_js_string_literal(v));
+            (
+                FlowType::Block {
+                    default,
+                    tag,
+                    block_kind,
+                },
+                false,
+            )
+        }
+        "palette" => {
+            let preset = opts
+                .get("preset")
+                .and_then(|v| parse_js_string_literal(v))
+                .or_else(|| parse_js_string_literal(arg1))
+                .unwrap_or_else(|| "solid".to_owned());
+            let presets = opts
+                .get("presets")
+                .and_then(|v| parse_js_string_array(v));
+            (
+                FlowType::Palette {
+                    default: Some(serde_json::json!({
+                        "preset": preset,
+                        "include": [],
+                        "exclude": [],
+                        "replace": {}
+                    })),
+                    presets,
+                },
+                false,
+            )
+        }
+        "vec3" => {
+            let default = opts
+                .get("default")
+                .or_else(|| (!arg1.is_empty()).then_some(&arg1))
+                .and_then(|raw| {
+                    let inner = raw.trim().strip_prefix('[')?.strip_suffix(']')?;
+                    let nums: Vec<f64> = split_top_level_args(inner)
+                        .into_iter()
+                        .filter_map(parse_js_number_literal)
+                        .collect();
+                    (nums.len() == 3).then_some([nums[0], nums[1], nums[2]])
+                })
+                .or(Some([0.0, 0.0, 0.0]));
+            (FlowType::Vec3 { default }, false)
+        }
+        "schematic" | "build" => (FlowType::Schematic { default: None }, true),
+        "image" => (FlowType::Image { default: None }, true),
+        "file" => {
+            let accept = opts.get("accept").and_then(|v| {
+                parse_js_string_array(v).or_else(|| {
+                    parse_js_string_literal(v)
+                        .map(|s| s.split(',').map(|p| p.trim().to_owned()).collect())
+                })
+            });
+            (
+                FlowType::File {
+                    accept,
+                    max_bytes: None,
+                    default: None,
+                },
+                true,
+            )
+        }
+        other => (infer_flow_type_from_input_method(other), false),
+    };
+
+    DeclaredScriptInput {
+        name,
+        label,
+        description,
+        field_type,
+        is_file_node,
+    }
+}
+
+/// Extract all `input.<method>('name', ...)` declarations from `src` in source order, skipping
+/// line/block comments and string/template literals.
+pub fn parse_script_input_declarations(src: &str) -> Vec<DeclaredScriptInput> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out: Vec<DeclaredScriptInput> = Vec::new();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+
+        if src[i..].starts_with("input.")
+            && (i == 0 || (!is_ident_byte(bytes[i - 1]) && bytes[i - 1] != b'.'))
+        {
+            let m_start = i + 6;
+            let mut m_end = m_start;
+            while m_end < len && (bytes[m_end].is_ascii_alphanumeric() || bytes[m_end] == b'_') {
+                m_end += 1;
+            }
+            let method = &src[m_start..m_end];
+            let mut p = m_end;
+            while p < len && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if !method.is_empty() && p < len && bytes[p] == b'(' {
+                // Find balanced closing `)`
+                let args_start = p + 1;
+                let mut depth = 1i32;
+                let mut inner_q: Option<u8> = None;
+                let mut k = args_start;
+                while k < len && depth > 0 {
+                    let cb = bytes[k];
+                    if let Some(q) = inner_q {
+                        if cb == b'\\' && k + 1 < len {
+                            k += 2;
+                            continue;
+                        }
+                        if cb == q {
+                            inner_q = None;
+                        }
+                        k += 1;
+                        continue;
+                    }
+                    match cb {
+                        b'\'' | b'"' | b'`' => inner_q = Some(cb),
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                if depth == 0 {
+                    let args_str = &src[args_start..k - 1];
+                    let args = split_top_level_args(args_str);
+                    if let Some(first) = args.first()
+                        && let Some(name) = parse_js_string_literal(first)
+                        && is_valid_field_name(&name)
+                        && !out.iter().any(|d| d.name == name)
+                    {
+                        out.push(build_declared_input(method, name, &args));
+                    }
+                    i = k;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    out
+}
+
+/// Extract legacy `inputs.<name>` identifier references (skipping comments and strings) so
+/// classic `function generate(inputs)` single-script flows keep their existing input nodes.
+fn collect_legacy_inputs_refs(src: &str) -> HashSet<String> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut refs = HashSet::new();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if src[i..].starts_with("inputs.")
+            && (i == 0 || (!is_ident_byte(bytes[i - 1]) && bytes[i - 1] != b'.'))
+        {
+            let start = i + 7;
+            let mut end = start;
+            while end < len && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            let name = &src[start..end];
+            if is_valid_field_name(name) {
+                refs.insert(name.to_owned());
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    refs
+}
+
+fn retain_compatible_value(val: &Value, new_type: &FlowType) -> Option<Value> {
+    if val.is_null() {
+        return None;
+    }
+    match new_type {
+        FlowType::Number {
+            min,
+            max,
+            integer,
+            ..
+        } => {
+            let mut n = val.as_f64()?;
+            if let Some(lo) = min {
+                n = n.max(*lo);
+            }
+            if let Some(hi) = max {
+                n = n.min(*hi);
+            }
+            if *integer == Some(true) {
+                Some(Value::from(n.round() as i64))
+            } else {
+                serde_json::Number::from_f64(n).map(Value::Number)
+            }
+        }
+        FlowType::Boolean { .. } => val.as_bool().map(Value::Bool),
+        FlowType::String { .. } | FlowType::Username { .. } | FlowType::Block { .. } => {
+            val.as_str().map(|s| Value::String(s.to_owned()))
+        }
+        FlowType::Enum { options, .. } => {
+            if options.is_empty() || options.iter().any(|o| o == val) {
+                Some(val.clone())
+            } else {
+                None
+            }
+        }
+        FlowType::Set { options, .. } => {
+            let arr = val.as_array()?;
+            let kept: Vec<Value> = arr
+                .iter()
+                .filter(|v| {
+                    v.as_str()
+                        .is_some_and(|s| options.is_empty() || options.iter().any(|o| o == s))
+                })
+                .cloned()
+                .collect();
+            Some(Value::Array(kept))
+        }
+        FlowType::Vec3 { .. } => val.as_array().filter(|a| a.len() == 3).map(|_| val.clone()),
+        FlowType::Palette { .. } => {
+            if val.is_object() || val.is_string() {
+                Some(val.clone())
+            } else {
+                None
+            }
+        }
+        FlowType::File { .. } | FlowType::Schematic { .. } | FlowType::Image { .. } => {
+            Some(val.clone())
+        }
+        _ => Some(val.clone()),
+    }
+}
+
+/// Synchronize a single-script [`FlowDocument`]'s input nodes, wires, contract ports, and
+/// `interface` directly from `code_node_id`'s `input.<kind>(...)` declarations.
 ///
-/// Returns `(inputs_synced, outputs_synced)`.
-pub fn sync_code_node_ports_from_source(node: &mut FlowNode) -> (usize, usize) {
+/// - For single-script flows (`!is_multi_node_flow(doc)`), the code's `input.*(...)` calls are
+///   authoritative: adding, renaming, removing, or changing the kind of an input updates the
+///   flow's `input`/`file_input` nodes, edges, `contract.inputs`, and `interface` in place.
+/// - User-set working values (`data.value` / `data.inputFilePath`) are preserved for inputs whose
+///   name and kind survive; values for removed or kind-changed inputs are cleared.
+/// - For multi-node flows, only updates `code_node_id`'s own `contract` ports additively/by-kind
+///   without removing upstream-wired graph nodes.
+pub fn sync_script_inputs_from_source(
+    doc: &mut FlowDocument,
+    code_node_id: &str,
+) -> ScriptInputsSyncResult {
+    let Some(code_node_snap) = doc.find_node(code_node_id).cloned() else {
+        return ScriptInputsSyncResult::default();
+    };
+    if code_node_snap.node_type != "code" {
+        return ScriptInputsSyncResult::default();
+    }
+    let Some(src) = code_node_snap.code().map(str::to_owned) else {
+        return ScriptInputsSyncResult::default();
+    };
+
+    if crate::node_focus::is_multi_node_flow(doc) {
+        let mut res = ScriptInputsSyncResult::default();
+        if let Some(n) = doc.find_node_mut(code_node_id) {
+            let (si, so) = sync_code_node_ports_from_source(n);
+            res.changed = si > 0 || so > 0;
+        }
+        return res;
+    }
+
+    let before_json = serde_json::to_string(&(&doc.nodes, &doc.edges, &doc.interface)).ok();
+    let declared = parse_script_input_declarations(&src);
+    let legacy_refs = collect_legacy_inputs_refs(&src);
+
+    // Index existing non-constant field nodes by field name.
+    let mut existing_by_name: HashMap<String, FlowNode> = HashMap::new();
+    let mut existing_order: Vec<String> = Vec::new();
+    for node in &doc.nodes {
+        if node.is_field_node()
+            && let Some(f) = node.field()
+            && !existing_by_name.contains_key(&f.name)
+        {
+            existing_order.push(f.name.clone());
+            existing_by_name.insert(f.name, node.clone());
+        }
+    }
+
+    let mut result = ScriptInputsSyncResult::default();
+    let mut desired_nodes: Vec<FlowNode> = Vec::new();
+    let mut desired_contract: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut active_names: HashSet<String> = HashSet::new();
+
+    let code_pos = code_node_snap.position;
+    let mut next_new_idx = 0usize;
+
+    // 1. Reconcile every explicit `input.<kind>(...)` declaration in source order.
+    for decl in &declared {
+        active_names.insert(decl.name.clone());
+        let expected_node_type = if decl.is_file_node {
+            "file_input"
+        } else {
+            "input"
+        };
+
+        let node = if let Some(mut prev_node) = existing_by_name.remove(&decl.name) {
+            let prev_field = prev_node.field();
+            let prev_tag = prev_field
+                .as_ref()
+                .map(|f| port_tag_for_flow_type(&f.field_type))
+                .unwrap_or("unknown");
+            let new_tag = port_tag_for_flow_type(&decl.field_type);
+            let same_kind = prev_tag == new_tag;
+
+            let label = decl.label.clone().or_else(|| {
+                if same_kind {
+                    prev_field.as_ref().and_then(|f| f.label.clone())
+                } else {
+                    Some(title_case_field_name(&decl.name))
+                }
+            });
+            let description = decl.description.clone().or_else(|| {
+                if same_kind {
+                    prev_field.as_ref().and_then(|f| f.description.clone())
+                } else {
+                    None
+                }
+            });
+
+            let new_field = FlowField {
+                name: decl.name.clone(),
+                label,
+                description,
+                field_type: decl.field_type.clone(),
+                required: prev_field
+                    .as_ref()
+                    .and_then(|f| f.required)
+                    .or(Some(true)),
+                advanced: prev_field.as_ref().and_then(|f| f.advanced),
+                width: prev_field.as_ref().and_then(|f| f.width.clone()),
+                widget: prev_field.as_ref().and_then(|f| f.widget.clone()),
+                when: prev_field.as_ref().and_then(|f| f.when.clone()),
+            };
+
+            let prev_fv = prev_field.as_ref().and_then(|f| serde_json::to_value(f).ok());
+            let new_fv = serde_json::to_value(&new_field).ok();
+            let field_changed = prev_fv != new_fv
+                || prev_node.node_type != expected_node_type;
+            prev_node.node_type = expected_node_type.to_owned();
+
+            if let Some(obj) = prev_node.data.as_object_mut() {
+                if let Ok(fv) = serde_json::to_value(&new_field) {
+                    obj.insert("field".to_owned(), fv);
+                }
+                if !same_kind {
+                    // Drop incompatible working values / file attachments from previous kind.
+                    obj.remove("value");
+                    obj.remove("inputFilePath");
+                    obj.remove("file");
+                } else if let Some(prev_val) = obj.get("value").cloned() {
+                    match retain_compatible_value(&prev_val, &decl.field_type) {
+                        Some(kept) => {
+                            obj.insert("value".to_owned(), kept);
+                        }
+                        None => {
+                            obj.remove("value");
+                        }
+                    }
+                }
+            }
+            if field_changed {
+                result.updated.push(decl.name.clone());
+            }
+            prev_node
+        } else {
+            // Fresh input node positioned cleanly to the left of the code node.
+            let taken_ids: HashSet<String> = doc
+                .nodes
+                .iter()
+                .filter(|n| !n.is_field_node())
+                .map(|n| n.id.clone())
+                .chain(desired_nodes.iter().map(|n| n.id.clone()))
+                .collect();
+            let mut id = decl.name.clone();
+            if taken_ids.contains(&id) {
+                let mut n = 2usize;
+                loop {
+                    let cand = format!("{}_{n}", decl.name);
+                    if !taken_ids.contains(&cand) {
+                        id = cand;
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+            let pos = FlowPosition {
+                x: (code_pos.x - 320.0).max(20.0),
+                y: code_pos.y + (next_new_idx as f64) * 130.0,
+            };
+            next_new_idx += 1;
+            let field = FlowField {
+                name: decl.name.clone(),
+                label: decl
+                    .label
+                    .clone()
+                    .or_else(|| Some(title_case_field_name(&decl.name))),
+                description: decl.description.clone(),
+                field_type: decl.field_type.clone(),
+                required: Some(true),
+                advanced: None,
+                width: None,
+                widget: None,
+                when: None,
+            };
+            result.added.push(decl.name.clone());
+            FlowNode {
+                id,
+                node_type: expected_node_type.to_owned(),
+                position: pos,
+                data: serde_json::json!({ "field": field }),
+                extra: Default::default(),
+            }
+        };
+
+        if let Ok(port_val) = serde_json::to_value(&decl.field_type) {
+            desired_contract.insert(decl.name.clone(), port_val);
+        }
+        desired_nodes.push(node);
+    }
+
+    // 2. Preserve legacy `inputs.<name>` field nodes when the script references them directly.
+    for prev_name in existing_order {
+        if active_names.contains(&prev_name) {
+            continue;
+        }
+        if legacy_refs.contains(&prev_name)
+            && let Some(prev_node) = existing_by_name.remove(&prev_name)
+        {
+            if let Some(f) = prev_node.field()
+                && let Ok(port_val) = serde_json::to_value(&f.field_type)
+            {
+                desired_contract.insert(prev_name.clone(), port_val);
+            }
+            active_names.insert(prev_name);
+            desired_nodes.push(prev_node);
+        }
+    }
+
+    // 3. Any remaining old field nodes are no longer declared in code -> remove them.
+    let mut removed_node_ids: HashSet<String> = HashSet::new();
+    for (name, old_node) in existing_by_name {
+        result.removed.push(name);
+        removed_node_ids.insert(old_node.id);
+    }
+
+    // Rebuild `doc.nodes`: desired field nodes followed by all non-field nodes (preserving order).
+    let non_field_nodes: Vec<FlowNode> = doc
+        .nodes
+        .drain(..)
+        .filter(|n| !n.is_field_node())
+        .collect();
+    doc.nodes = desired_nodes;
+    doc.nodes.extend(non_field_nodes);
+
+    // Update the code node's `data.contract.inputs` to match the exact active set of inputs.
+    if let Some(cnode) = doc.find_node_mut(code_node_id) {
+        if let Some(obj) = cnode.data.as_object_mut() {
+            let contract = obj
+                .entry("contract".to_owned())
+                .or_insert_with(|| serde_json::json!({ "inputs": {}, "outputs": {} }));
+            if let Some(c_obj) = contract.as_object_mut() {
+                c_obj.insert("inputs".to_owned(), Value::Object(desired_contract));
+            }
+        }
+        // Also keep output ports synced from `return { ... }`
+        let _ = sync_code_node_outputs_only(cnode);
+    }
+
+    // Reconcile edges into `code_node_id`: drop edges from removed input nodes or stale input ports,
+    // and ensure every active field node is wired into `(code_node_id, field.name)`.
+    let active_field_nodes: Vec<(String, String)> = doc
+        .nodes
+        .iter()
+        .filter(|n| n.is_field_node())
+        .filter_map(|n| n.field().map(|f| (n.id.clone(), f.name)))
+        .collect();
+    let active_field_ids: HashSet<&str> = active_field_nodes
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .collect();
+
+    doc.edges.retain(|e| {
+        if removed_node_ids.contains(&e.source) || removed_node_ids.contains(&e.target) {
+            return false;
+        }
+        if e.target == code_node_id && !active_field_ids.contains(e.source.as_str()) {
+            // Keep non-field edges (e.g. from constants or assets), drop stale field edges
+            if let Some(th) = e.target_handle.as_deref()
+                && !active_names.contains(th)
+            {
+                return false;
+            }
+        }
+        true
+    });
+
+    for (in_id, field_name) in &active_field_nodes {
+        let already_wired = doc.edges.iter().any(|e| {
+            e.source == *in_id
+                && e.target == code_node_id
+                && e.target_handle.as_deref() == Some(field_name.as_str())
+        });
+        if !already_wired {
+            doc.edges.push(FlowEdge {
+                id: format!("{in_id}-output-{code_node_id}-{field_name}"),
+                source: in_id.clone(),
+                target: code_node_id.to_owned(),
+                source_handle: Some("output".to_owned()),
+                target_handle: Some(field_name.clone()),
+                extra: Default::default(),
+            });
+        }
+    }
+
+    // Normalize `doc.interface` so removed fields & empty sections vanish and new inputs appear.
+    if doc.interface.is_some() {
+        doc.interface = Some(doc.normalized_interface());
+    }
+
+    let after_json = serde_json::to_string(&(&doc.nodes, &doc.edges, &doc.interface)).ok();
+    result.changed = before_json != after_json;
+    result
+}
+
+fn sync_code_node_outputs_only(node: &mut FlowNode) -> usize {
     let Some(src) = node.code().map(|s| s.to_owned()) else {
-        return (0, 0);
+        return 0;
     };
     let existing = extract_node_ports(node);
-    let existing_in: HashMap<String, FlowType> = existing
-        .inputs
-        .into_iter()
-        .map(|p| (p.id, p.flow_type))
-        .collect();
     let existing_out: HashMap<String, FlowType> = existing
         .outputs
         .into_iter()
         .map(|p| (p.id, p.flow_type))
         .collect();
-
     let var_types = infer_script_var_flow_types(&src);
-
-    let mut discovered_in: Vec<(String, FlowType)> = Vec::new();
-    let mut search = src.as_str();
-    while let Some(idx) = search.find("input.") {
-        let rest = &search[idx + 6..];
-        let method: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        let after_method = rest[method.len()..].trim_start();
-        if let Some(after_paren) = after_method.strip_prefix('(') {
-            let trimmed = after_paren.trim_start();
-            let quote = trimmed.chars().next();
-            if matches!(quote, Some('\'' | '"')) {
-                let q = quote.unwrap();
-                let inner = &trimmed[1..];
-                if let Some(end_q) = inner.find(q) {
-                    let port_name = inner[..end_q].trim();
-                    if is_valid_field_name(port_name)
-                        && !discovered_in.iter().any(|(n, _)| n == port_name)
-                    {
-                        let ft = infer_flow_type_from_input_method(&method);
-                        discovered_in.push((port_name.to_owned(), ft));
-                    }
+    let discovered_out = discover_return_outputs(&src, &var_types);
+    let mut synced_out = 0usize;
+    for (name, ft) in discovered_out {
+        match existing_out.get(&name) {
+            None => {
+                set_code_node_port(node, true, &name, ft);
+                synced_out += 1;
+            }
+            Some(prev) => {
+                let new_tag = port_tag_for_flow_type(&ft);
+                let prev_tag = port_tag_for_flow_type(prev);
+                if new_tag != "unknown" && new_tag != prev_tag {
+                    set_code_node_port(node, true, &name, ft);
+                    synced_out += 1;
                 }
             }
         }
-        search = &search[idx + 6..];
     }
+    synced_out
+}
 
+fn discover_return_outputs(
+    src: &str,
+    var_types: &HashMap<String, FlowType>,
+) -> Vec<(String, FlowType)> {
     let mut discovered_out: Vec<(String, FlowType)> = Vec::new();
     if let Some(ret_idx) = src.rfind("return") {
         let after_ret = src[ret_idx + 6..].trim_start();
@@ -1957,7 +2921,6 @@ pub fn sync_code_node_ports_from_source(node: &mut FlowNode) -> (usize, usize) {
                 }
             }
             let body = &after_brace[..end_idx];
-            // Split top-level comma entries inside `return { ... }`
             let mut cur = String::new();
             let mut nested = 0i32;
             let mut entries = Vec::new();
@@ -1988,47 +2951,48 @@ pub fn sync_code_node_ports_from_source(node: &mut FlowNode) -> (usize, usize) {
                     (trimmed, trimmed)
                 };
                 if is_valid_field_name(key) && !discovered_out.iter().any(|(k, _)| k == key) {
-                    let inferred = infer_expr_flow_type(expr, &var_types, key);
+                    let inferred = infer_expr_flow_type(expr, var_types, key);
                     discovered_out.push((key.to_owned(), inferred));
                 }
             }
         }
     }
+    discovered_out
+}
 
+/// type that differs from the current contract.
+///
+/// Returns `(inputs_synced, outputs_synced)`.
+pub fn sync_code_node_ports_from_source(node: &mut FlowNode) -> (usize, usize) {
+    let Some(src) = node.code().map(|s| s.to_owned()) else {
+        return (0, 0);
+    };
+    let existing = extract_node_ports(node);
+    let existing_in: HashMap<String, FlowType> = existing
+        .inputs
+        .into_iter()
+        .map(|p| (p.id, p.flow_type))
+        .collect();
+
+    let discovered_in = parse_script_input_declarations(&src);
     let mut synced_in = 0usize;
-    for (name, ft) in discovered_in {
-        match existing_in.get(&name) {
+    for decl in discovered_in {
+        match existing_in.get(&decl.name) {
             None => {
-                set_code_node_port(node, false, &name, ft);
+                set_code_node_port(node, false, &decl.name, decl.field_type);
                 synced_in += 1;
             }
             Some(prev) => {
-                let new_tag = port_tag_for_flow_type(&ft);
+                let new_tag = port_tag_for_flow_type(&decl.field_type);
                 let prev_tag = port_tag_for_flow_type(prev);
                 if new_tag != "unknown" && new_tag != prev_tag {
-                    set_code_node_port(node, false, &name, ft);
+                    set_code_node_port(node, false, &decl.name, decl.field_type);
                     synced_in += 1;
                 }
             }
         }
     }
-    let mut synced_out = 0usize;
-    for (name, ft) in discovered_out {
-        match existing_out.get(&name) {
-            None => {
-                set_code_node_port(node, true, &name, ft);
-                synced_out += 1;
-            }
-            Some(prev) => {
-                let new_tag = port_tag_for_flow_type(&ft);
-                let prev_tag = port_tag_for_flow_type(prev);
-                if new_tag != "unknown" && new_tag != prev_tag {
-                    set_code_node_port(node, true, &name, ft);
-                    synced_out += 1;
-                }
-            }
-        }
-    }
+    let synced_out = sync_code_node_outputs_only(node);
     (synced_in, synced_out)
 }
 
@@ -3226,5 +4190,144 @@ mod tests {
         remove_code_node_port(&mut doc, "c1", false, "extra");
         assert!(doc.edges.is_empty());
         assert!(!extract_node_ports(doc.find_node("c1").unwrap()).inputs.iter().any(|p| p.id == "extra"));
+    }
+
+    #[test]
+    fn script_mode_sync_handles_add_rename_remove_kind_change_and_preserves_values() {
+        // Start with a starter-pillar-style single-script flow containing 3 inputs + section interface
+        let mut doc = FlowDocument {
+            id: "pillar".into(),
+            name: "Pillar".into(),
+            format: 3,
+            version: None,
+            metadata: None,
+            interface: Some(FlowInterface {
+                version: 1,
+                inputs: vec![InterfaceItem::Section {
+                    section: FlowSection {
+                        id: "sec-main".into(),
+                        label: "Pillar Settings".into(),
+                        description: None,
+                        columns: None,
+                        collapsed: None,
+                        advanced: None,
+                        emit_object: None,
+                        bundle: None,
+                        items: vec![
+                            FieldRef { field: "height".into() },
+                            FieldRef { field: "radius".into() },
+                            FieldRef { field: "material".into() },
+                        ],
+                    },
+                }],
+                outputs: vec![InterfaceItem::Field(FieldRef { field: "out".into() })],
+            }),
+            nodes: vec![
+                FlowNode {
+                    id: "height".into(),
+                    node_type: "input".into(),
+                    position: FlowPosition { x: 40.0, y: 40.0 },
+                    data: serde_json::json!({
+                        "field": { "name": "height", "label": "Pillar height", "type": { "kind": "number", "min": 4, "max": 24, "step": 1, "integer": true, "default": 10 } },
+                        "value": 18
+                    }),
+                    extra: Default::default(),
+                },
+                FlowNode {
+                    id: "radius".into(),
+                    node_type: "input".into(),
+                    position: FlowPosition { x: 40.0, y: 160.0 },
+                    data: serde_json::json!({
+                        "field": { "name": "radius", "type": { "kind": "number", "min": 2, "max": 6, "default": 3 } },
+                        "value": 5
+                    }),
+                    extra: Default::default(),
+                },
+                FlowNode {
+                    id: "material".into(),
+                    node_type: "input".into(),
+                    position: FlowPosition { x: 40.0, y: 280.0 },
+                    data: serde_json::json!({
+                        "field": { "name": "material", "type": { "kind": "block", "default": "minecraft:stone_bricks" } },
+                        "value": "minecraft:deepslate_bricks"
+                    }),
+                    extra: Default::default(),
+                },
+                FlowNode {
+                    id: "build".into(),
+                    node_type: "code".into(),
+                    position: FlowPosition { x: 380.0, y: 100.0 },
+                    data: serde_json::json!({
+                        "label": "Build pillar",
+                        "code": "const h = input.slider('height', { min: 4, max: 24, default: 10 });\nconst r = input.slider('radius', { min: 2, max: 6, default: 3 });\nconst m = input.block('material', 'minecraft:stone_bricks');\nreturn { schematic: Build.create('P') };",
+                        "contract": { "inputs": { "height": { "kind": "number" }, "radius": { "kind": "number" }, "material": { "kind": "block" } }, "outputs": { "schematic": { "kind": "schematic" } } }
+                    }),
+                    extra: Default::default(),
+                },
+                FlowNode {
+                    id: "out".into(),
+                    node_type: "output".into(),
+                    position: FlowPosition { x: 760.0, y: 100.0 },
+                    data: serde_json::json!({ "label": "Schematic" }),
+                    extra: Default::default(),
+                },
+            ],
+            edges: vec![
+                FlowEdge { id: "e-h".into(), source: "height".into(), target: "build".into(), source_handle: Some("output".into()), target_handle: Some("height".into()), extra: Default::default() },
+                FlowEdge { id: "e-r".into(), source: "radius".into(), target: "build".into(), source_handle: Some("output".into()), target_handle: Some("radius".into()), extra: Default::default() },
+                FlowEdge { id: "e-m".into(), source: "material".into(), target: "build".into(), source_handle: Some("output".into()), target_handle: Some("material".into()), extra: Default::default() },
+                FlowEdge { id: "e-o".into(), source: "build".into(), target: "out".into(), source_handle: Some("schematic".into()), target_handle: Some("input".into()), extra: Default::default() },
+            ],
+            extra: Default::default(),
+        };
+
+        // 1. Keep `height` (with user value 18), rename `radius` -> `width`, remove `material`,
+        //    add `value = input.schematic("value")`, and ignore commented-out input.
+        doc.find_node_mut("build").unwrap().set_code(
+            "// const fake = input.slider('fake', { min: 1, max: 5 });\nconst h = input.slider('height', { min: 4, max: 32, default: 10 });\nconst w = input.slider('width', { min: 2, max: 12, default: 4 });\nconst value = input.schematic(\"value\");\nreturn { schematic: Build.create('P') };".to_owned(),
+        );
+        let res = sync_script_inputs_from_source(&mut doc, "build");
+        assert!(res.changed);
+        assert!(res.added.contains(&"width".to_owned()));
+        assert!(res.added.contains(&"value".to_owned()));
+        assert!(res.removed.contains(&"radius".to_owned()));
+        assert!(res.removed.contains(&"material".to_owned()));
+
+        // Surviving `height` keeps user's value 18 & label, gets updated max=32.
+        let h_node = doc.find_node("height").expect("height kept");
+        assert_eq!(h_node.effective_value(), Some(serde_json::json!(18)));
+        assert_eq!(h_node.field().unwrap().label.as_deref(), Some("Pillar height"));
+        assert!(matches!(h_node.field().unwrap().field_type, FlowType::Number { max: Some(32.0), .. }));
+
+        // Removed inputs + their edges + values are completely gone.
+        assert!(doc.find_node("radius").is_none());
+        assert!(doc.find_node("material").is_none());
+        assert!(doc.find_node("fake").is_none());
+        assert!(doc.edges.iter().all(|e| e.source != "radius" && e.source != "material"));
+
+        // New `value` schematic input is a `file_input` node with FlowType::Schematic, wired to `build`.
+        let v_node = doc.find_node("value").expect("value schematic node added");
+        assert_eq!(v_node.node_type, "file_input");
+        assert!(matches!(v_node.field().unwrap().field_type, FlowType::Schematic { .. }));
+        assert!(doc.edges.iter().any(|e| e.source == "value" && e.target == "build" && e.target_handle.as_deref() == Some("value")));
+
+        // 2. Changing kind of existing `height` from slider -> schematic drops old number value 18.
+        doc.find_node_mut("build").unwrap().set_code(
+            "const value = input.schematic(\"height\");\nreturn { schematic: Build.create('P') };".to_owned(),
+        );
+        let res2 = sync_script_inputs_from_source(&mut doc, "build");
+        assert!(res2.changed);
+        let h_as_schem = doc.find_node("height").expect("height node updated in place");
+        assert_eq!(h_as_schem.node_type, "file_input");
+        assert!(matches!(h_as_schem.field().unwrap().field_type, FlowType::Schematic { .. }));
+        assert_eq!(h_as_schem.effective_value(), None, "incompatible number value must be cleared on kind change");
+
+        // 3. Re-running with identical code is idempotent (`changed == false`) and round-trips JSON.
+        let res3 = sync_script_inputs_from_source(&mut doc, "build");
+        assert!(!res3.changed);
+        let saved_json = doc.to_json_pretty().unwrap();
+        let reloaded = FlowDocument::from_json_str(&saved_json).unwrap();
+        assert_eq!(reloaded.nodes.iter().filter(|n| n.is_field_node()).count(), 1);
+        assert!(matches!(reloaded.find_node("height").unwrap().field().unwrap().field_type, FlowType::Schematic { .. }));
     }
 }

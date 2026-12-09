@@ -97,6 +97,8 @@ struct AddNodeMenuState {
 
 pub struct FlowStudioView {
     flow: FlowDocument,
+    /// Shared headless workspace driving script-to-inputs sync, dirty tracking, and save payloads.
+    workspace: flow_workspace::FlowWorkspace,
     active_sample_id: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     source_path: Option<PathBuf>,
@@ -136,6 +138,7 @@ pub struct FlowStudioView {
     reference_search_input: Entity<InputState>,
     doc_image_cache: HashMap<String, DocImageEntry>,
     diag_generation: u64,
+    script_sync_generation: u64,
     last_code_snapshot: String,
     /// Whole-line payload copied/cut via empty-selection `Cmd/Ctrl+C` or `Cmd/Ctrl+X`,
     /// used so `Cmd/Ctrl+V` with empty selection inserts the line above (VS Code convention).
@@ -963,8 +966,17 @@ impl FlowStudioView {
             }
         });
 
+        let workspace = flow_workspace::FlowWorkspace::from_flow_document(
+            initial
+                .flow_id
+                .clone()
+                .unwrap_or_else(|| flow.id.clone()),
+            flow.name.clone(),
+            flow.clone(),
+        );
         let mut studio = Self {
             flow,
+            workspace,
             active_sample_id: initial.active_sample_id,
             #[cfg(not(target_arch = "wasm32"))]
             source_path: initial.source_path,
@@ -998,6 +1010,7 @@ impl FlowStudioView {
             reference_search_input,
             doc_image_cache: HashMap::new(),
             diag_generation: 0,
+            script_sync_generation: 0,
             last_code_snapshot: String::new(),
             last_line_clipboard: None,
             cmd_d_selections: Vec::new(),
@@ -2012,6 +2025,21 @@ impl FlowStudioView {
     ) -> bool {
         let cmd = keystroke.modifiers.platform || keystroke.modifiers.control;
         let key = keystroke.key.as_str();
+
+        // Cmd/Ctrl+S saves the current flow from anywhere in Studio.
+        if cmd && !keystroke.modifiers.alt && !keystroke.modifiers.shift && key.eq_ignore_ascii_case("s") {
+            #[cfg(target_arch = "wasm32")]
+            {
+                if self.can_edit.unwrap_or(true) && !self.is_saving {
+                    self.save_web_flow(cx);
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.save_export(false, cx);
+            }
+            return true;
+        }
 
         // F1 or Cmd/Ctrl+K toggles the in-editor Reference & Guides modal from anywhere.
         if (key == "f1" && !cmd && !keystroke.modifiers.alt && !keystroke.modifiers.shift)
@@ -3129,7 +3157,11 @@ impl FlowStudioView {
                     ..
                 } => {
                     if let Some(in_node) = self.flow.find_node(&input_node_id) {
-                        let val = in_node.effective_value();
+                        let val = in_node.effective_value().or_else(|| {
+                            in_node
+                                .input_file_path()
+                                .map(|p| Value::String(p.to_owned()))
+                        });
                         if let Some(widget) = flow_type_to_inline_widget(&field.field_type, val.as_ref()) {
                             let info = InlineInputControlInfo {
                                 name: port_name.clone(),
@@ -3173,7 +3205,11 @@ impl FlowStudioView {
                     default_value,
                 } => {
                     if let Some((in_node, field)) = field_nodes_by_name.get(&port_name) {
-                        let val = in_node.effective_value();
+                        let val = in_node.effective_value().or_else(|| {
+                            in_node
+                                .input_file_path()
+                                .map(|p| Value::String(p.to_owned()))
+                        });
                         if let Some(widget) =
                             flow_type_to_inline_widget(&field.field_type, val.as_ref())
                         {
@@ -3405,17 +3441,140 @@ impl FlowStudioView {
         if unchanged {
             return false;
         }
-        if let Some(node) = self.flow.find_node_mut(&node_id) {
+        if self.flow.find_node(&node_id).is_some() {
             let line_count = updated.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
-            node.set_code(updated);
-            self.mark_dirty();
+            let events = self.workspace.dispatch(flow_workspace::WorkspaceCommand::EditCode {
+                node_id: Some(node_id.clone()),
+                source: updated.clone(),
+                sync_now: false,
+            });
+            if let Some(node) = self.flow.find_node_mut(&node_id) {
+                node.set_code(updated);
+            }
+            if self.workspace.is_dirty()
+                || events
+                    .iter()
+                    .any(|e| matches!(e, flow_workspace::WorkspaceEvent::DirtyChanged(true)))
+            {
+                self.mark_dirty();
+            }
             if self.panel_visibility.is_visible(StudioPanelKind::Graph) {
                 self.refresh_code_preview(&node_id, cx);
             }
             self.schedule_code_diagnostics(line_count, cx);
+            self.schedule_script_input_sync(cx);
             return true;
         }
         false
+    }
+
+    fn refresh_editor_node_ctx(&self, node_id: &str) {
+        let Some(node) = self.flow.find_node(node_id) else {
+            return;
+        };
+        let ports = extract_node_ports(node);
+        if let Ok(mut guard) = self.editor_node_ctx.write() {
+            *guard = EditorNodeContext {
+                node_id: node.id.clone(),
+                node_title: node.label(),
+                inputs: ports
+                    .inputs
+                    .into_iter()
+                    .map(|p| PortHint {
+                        id: p.id,
+                        label: p.label,
+                        type_name: p.flow_type.display_name(),
+                    })
+                    .collect(),
+                outputs: ports
+                    .outputs
+                    .into_iter()
+                    .map(|p| PortHint {
+                        id: p.id,
+                        label: p.label,
+                        type_name: p.flow_type.display_name(),
+                    })
+                    .collect(),
+            };
+        }
+    }
+
+    /// Synchronize single-script `input.<kind>(...)` declarations from the active code node into
+    /// `self.flow`'s input nodes, wires, contract, and interface through [`flow_workspace::FlowWorkspace`].
+    /// When the script has syntax errors, the last good inputs stay untouched and diagnostics show
+    /// the error.
+    fn sync_active_script_inputs(&mut self, cx: &mut Context<Self>) -> bool {
+        if is_multi_node_flow(&self.flow) {
+            return false;
+        }
+        let Some(node_id) = self.active_code_node_id() else {
+            return false;
+        };
+        // Keep workspace synced with any inspector/input value edits made outside the code buffer.
+        self.workspace.document = self.flow.clone();
+        self.workspace.active_code_node_id = Some(node_id.clone());
+        let events = self
+            .workspace
+            .dispatch(flow_workspace::WorkspaceCommand::FlushScriptSync);
+        let inputs_changed = events
+            .iter()
+            .any(|e| matches!(e, flow_workspace::WorkspaceEvent::InputsChanged(r) if r.changed));
+        if inputs_changed {
+            self.flow = self.workspace.document().clone();
+            // Drop cached port overrides and file previews for removed or kind-changed inputs.
+            let live_ids: HashSet<String> = self
+                .flow
+                .nodes
+                .iter()
+                .filter(|n| n.is_field_node())
+                .map(|n| n.id.clone())
+                .collect();
+            let live_names: HashSet<String> = self
+                .flow
+                .nodes
+                .iter()
+                .filter(|n| n.is_field_node())
+                .filter_map(|n| n.field().map(|f| f.name))
+                .collect();
+            self.node_port_overrides
+                .retain(|(nid, pname), _| nid != &node_id || live_names.contains(pname));
+            self.input_file_previews
+                .retain(|nid, _| live_ids.contains(nid));
+            #[cfg(target_arch = "wasm32")]
+            self.uploaded_files
+                .retain(|nid, _| live_ids.contains(nid));
+
+            self.mark_dirty();
+            self.refresh_editor_node_ctx(&node_id);
+            self.refresh_code_diagnostics(cx);
+            self.reproject_canvas(false, cx);
+            cx.notify();
+            true
+        } else {
+            if !self.workspace.syntax_problems().is_empty() {
+                self.refresh_code_diagnostics(cx);
+            }
+            false
+        }
+    }
+
+    fn schedule_script_input_sync(&mut self, cx: &mut Context<Self>) {
+        if is_multi_node_flow(&self.flow) {
+            return;
+        }
+        self.script_sync_generation = self.script_sync_generation.wrapping_add(1);
+        let sync_gen = self.script_sync_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(220))
+                .await;
+            let _ = this.update(cx, |studio, cx| {
+                if studio.script_sync_generation == sync_gen {
+                    studio.sync_active_script_inputs(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn adjust_editor_font_size(&mut self, next_size: f32, cx: &mut Context<Self>) {
@@ -3667,9 +3826,16 @@ impl FlowStudioView {
             doc.nodes.len(),
             doc.edges.len()
         );
-        self.flow = doc;
+        self.flow = doc.clone();
+        self.workspace.dispatch(flow_workspace::WorkspaceCommand::LoadFlowDocument {
+            id: self.flow_id.clone().unwrap_or_else(|| doc.id.clone()),
+            title: doc.name.clone(),
+            revision: 0,
+            document: doc,
+            active_code_node_id: None,
+        });
         self.active_sample_id = sample_id;
-        self.dirty = false;
+        self.dirty = self.workspace.is_dirty();
         self.last_run = None;
         self.selected_output_key = None;
         self.editing_code_node = None;
@@ -4284,8 +4450,9 @@ impl FlowStudioView {
     }
 
     fn save_export(&mut self, as_bundle: bool, cx: &mut Context<Self>) {
-        self.flush_code_editor_to_flow(cx);
         sync_graph_to_flow(&self.canvas.read(cx).graph, &self.projection, &mut self.flow);
+        self.flush_code_editor_to_flow(cx);
+        self.sync_active_script_inputs(cx);
 
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -4325,20 +4492,21 @@ impl FlowStudioView {
 
     #[cfg(target_arch = "wasm32")]
     fn save_web_flow(&mut self, cx: &mut Context<Self>) {
-        self.flush_code_editor_to_flow(cx);
         sync_graph_to_flow(&self.canvas.read(cx).graph, &self.projection, &mut self.flow);
-        let json = match self.flow.to_json_pretty() {
-            Ok(s) => s,
-            Err(err) => {
-                self.status = format!("Serialize failed: {err}");
-                cx.notify();
-                return;
-            }
-        };
+        self.flush_code_editor_to_flow(cx);
+        let active_code_id = self.active_code_node_id();
+        let payload = Self::prepare_workspace_save_payload(
+            &mut self.workspace,
+            &mut self.flow,
+            active_code_id,
+        );
+        self.reproject_canvas(false, cx);
+        let json = payload.flow_json;
         self.is_saving = true;
         self.status = "Saving flow...".to_owned();
         cx.notify();
 
+        let saved_content = payload.content;
         cx.spawn(async move |this, cx| {
             let outcome = crate::host::web_save_flow(&json).await;
             let _ = this.update(cx, |studio, cx| {
@@ -4347,14 +4515,46 @@ impl FlowStudioView {
                     if let Some(id) = outcome.flow_id {
                         studio.flow_id = Some(id);
                     }
-                    studio.dirty = false;
-                    crate::host::notify_flow_meta_changed(&studio.flow.name, false);
+                    studio.workspace.dispatch(flow_workspace::WorkspaceCommand::MarkSaved {
+                        content: saved_content,
+                        revision: None,
+                    });
+                    studio.dirty = studio.workspace.is_dirty();
+                    crate::host::notify_flow_meta_changed(&studio.flow.name, studio.dirty);
+                } else {
+                    studio.workspace.dispatch(
+                        flow_workspace::WorkspaceCommand::MarkSaveFailed(outcome.message.clone()),
+                    );
                 }
                 studio.status = outcome.message;
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Reconcile `flow` through `workspace` and produce the canonical [`flow_workspace::SavePayload`].
+    /// Shared by website saves and the host-wiring unit test.
+    pub(crate) fn prepare_workspace_save_payload(
+        workspace: &mut flow_workspace::FlowWorkspace,
+        flow: &mut FlowDocument,
+        active_code_node_id: Option<String>,
+    ) -> flow_workspace::SavePayload {
+        workspace.document = flow.clone();
+        if active_code_node_id.is_some() {
+            workspace.active_code_node_id = active_code_node_id;
+        }
+        // Ensure any un-flushed valid script declarations are reconciled before serialization.
+        let _ = workspace.dispatch(flow_workspace::WorkspaceCommand::FlushScriptSync);
+        let events = workspace.dispatch(flow_workspace::WorkspaceCommand::RequestSave);
+        *flow = workspace.document().clone();
+        events
+            .into_iter()
+            .find_map(|ev| match ev {
+                flow_workspace::WorkspaceEvent::SaveRequested(p) => Some(p),
+                _ => None,
+            })
+            .unwrap_or_else(|| workspace.build_save_payload())
     }
 
     fn schedule_auto_run_if_enabled(&mut self, cx: &mut Context<Self>) {
@@ -4569,8 +4769,9 @@ impl FlowStudioView {
             self.run_queued = true;
             return;
         }
-        self.flush_code_editor_to_flow(cx);
         sync_graph_to_flow(&self.canvas.read(cx).graph, &self.projection, &mut self.flow);
+        self.flush_code_editor_to_flow(cx);
+        self.sync_active_script_inputs(cx);
 
         let (scope, focus_node_id) = self.effective_run_scope();
         let exec_flow = match (&scope, &focus_node_id) {
@@ -5387,7 +5588,11 @@ impl FlowStudioView {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.prompt_input_file(nid_pick.clone(), cx);
                                     }))
-                                    .child("Choose File..."),
+                                    .child(match field.field_type {
+                                        FlowType::Schematic { .. } => "Choose Schematic...",
+                                        FlowType::Image { .. } => "Choose Image...",
+                                        _ => "Choose File...",
+                                    }),
                             )
                             .children(attached_label.as_ref().map(|_| {
                                 div()
@@ -13735,7 +13940,7 @@ fn flow_type_to_inline_widget(
                 .to_owned();
             Some(InlineInputWidget::Palette { preset })
         }
-        FlowType::File { .. } => {
+        FlowType::File { .. } | FlowType::Schematic { .. } | FlowType::Image { .. } => {
             let filename = val
                 .and_then(|v| v.get("name").and_then(Value::as_str).or_else(|| v.as_str()))
                 .map(str::to_owned);
@@ -13907,7 +14112,7 @@ fn infer_widget_from_input_call(
                 .unwrap_or(def);
             Some(InlineInputWidget::Palette { preset })
         }
-        "file" => {
+        "file" | "schematic" | "build" | "image" => {
             let filename = override_val
                 .and_then(|v| v.get("name").and_then(Value::as_str).or_else(|| v.as_str()))
                 .map(str::to_owned);
@@ -13981,4 +14186,89 @@ fn render_stale_preview_banner() -> gpui::AnyElement {
                 ),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flow_workspace::{FlowWorkspace, WorkspaceCommand};
+
+    #[test]
+    fn studio_host_save_bridge_wires_flow_workspace_for_script_mode_inputs() {
+        let mut flow = FlowDocument::from_json_str(
+            r#"{
+              "format": 3,
+              "name": "Lantern Pillar",
+              "nodes": [
+                {
+                  "id": "in_height",
+                  "type": "input",
+                  "position": { "x": 40, "y": 40 },
+                  "data": {
+                    "label": "Pillar height",
+                    "value": 10,
+                    "field": {
+                      "name": "height",
+                      "type": { "kind": "number", "integer": true, "min": 4, "max": 24, "default": 10 }
+                    }
+                  }
+                },
+                {
+                  "id": "build",
+                  "type": "code",
+                  "position": { "x": 360, "y": 100 },
+                  "data": {
+                    "label": "Build pillar",
+                    "code": "const height = input.slider('height', { min: 4, max: 24, default: 10 });\nreturn { schematic: Build.create('P') };",
+                    "contract": {
+                      "inputs": { "height": { "type": "int" } },
+                      "outputs": { "schematic": { "type": "schematic" } }
+                    }
+                  }
+                },
+                {
+                  "id": "out",
+                  "type": "output",
+                  "position": { "x": 720, "y": 120 },
+                  "data": { "label": "Schematic", "portName": "schematic", "portType": "schematic" }
+                }
+              ],
+              "edges": [
+                { "id": "e1", "source": "in_height", "sourceHandle": "value", "target": "build", "targetHandle": "height" },
+                { "id": "e2", "source": "build", "sourceHandle": "schematic", "target": "out", "targetHandle": "schematic" }
+              ]
+            }"#,
+        )
+        .unwrap();
+        let mut workspace =
+            FlowWorkspace::from_flow_document("web-flow", "Lantern Pillar", flow.clone());
+
+        // Simulate website code edit without running debounce first.
+        flow.find_node_mut("build")
+            .unwrap()
+            .set_code("const value = input.schematic(\"value\");\nreturn { schematic: Build.create('W') };".into());
+
+        let payload = FlowStudioView::prepare_workspace_save_payload(
+            &mut workspace,
+            &mut flow,
+            Some("build".into()),
+        );
+        let saved = FlowDocument::from_json_str(&payload.flow_json).unwrap();
+        let fields: Vec<(String, String)> = saved
+            .nodes
+            .iter()
+            .filter(|n| n.is_field_node())
+            .filter_map(|n| {
+                n.field()
+                    .map(|f| (f.name.clone(), f.field_type.display_name()))
+            })
+            .collect();
+        assert_eq!(fields, vec![("value".into(), "schematic".into())]);
+
+        workspace.dispatch(WorkspaceCommand::MarkSaved {
+            content: payload.content,
+            revision: Some(1),
+        });
+        assert!(!workspace.is_dirty());
+    }
 }

@@ -1186,6 +1186,10 @@ fn scan_input_helper_call(
             | "vec3"
             | "palette"
             | "file"
+            | "schematic"
+            | "build"
+            | "image"
+            | "set"
             | "username"
     ) {
         return None;

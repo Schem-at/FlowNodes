@@ -22,6 +22,7 @@ use gpui_component::ActiveTheme as _;
 use gpui_component::input::{Input, InputEvent, InputState};
 use serde_json::{Value, json};
 
+use crate::code_editor::{ScriptInputsSyncStatus, sync_script_inputs_if_valid};
 use crate::icon_provider::{
     IconProvider, SwatchIconProvider, render_block_thumbnail, with_icon_provider,
 };
@@ -40,6 +41,17 @@ pub enum FlowInputsEvent {
         node_id: String,
         field_name: String,
         value: Value,
+    },
+    /// User clicked the schematic/image/file picker button on a file-backed input.
+    PickFile {
+        node_id: String,
+        field_name: String,
+        accept: Vec<String>,
+    },
+    /// User cleared the attached schematic/image/file on a file-backed input.
+    ClearFile {
+        node_id: String,
+        field_name: String,
     },
     ResetDefaults,
     SaveRequested,
@@ -77,6 +89,7 @@ pub struct InputFieldRow {
     pub node_id: String,
     pub field: FlowField,
     pub value: Option<Value>,
+    pub file_path: Option<String>,
     pub is_overridden: bool,
 }
 
@@ -93,6 +106,7 @@ pub fn visible_input_rows(flow: &FlowDocument) -> Vec<InputFieldRow> {
                 node_id: node.id.clone(),
                 field,
                 value: node.effective_value(),
+                file_path: node.input_file_path().map(str::to_owned),
                 is_overridden: node.is_overridden(),
             });
         }
@@ -231,6 +245,45 @@ impl FlowInputsView {
             self.show_title = show;
             cx.notify();
         }
+    }
+
+    /// Update the attached schematic/image/file path shown on a file-backed input row.
+    pub fn set_input_file(
+        &mut self,
+        node_id: &str,
+        path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(node) = self.flow.find_node_mut(node_id) {
+            node.set_input_file_path(path);
+            self.dirty = true;
+            cx.notify();
+        }
+    }
+
+    /// Reconcile single-script `input.<kind>(...)` declarations from `source` into this view's
+    /// [`FlowDocument`] when `source` parses cleanly, preserving values for surviving inputs and
+    /// keeping last good inputs untouched while `source` has syntax errors.
+    pub fn sync_from_script_source(
+        &mut self,
+        code_node_id: &str,
+        source: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ScriptInputsSyncStatus {
+        if let Some(node) = self.flow.find_node_mut(code_node_id) {
+            node.set_code(source.to_owned());
+        }
+        let status = sync_script_inputs_if_valid(&mut self.flow, code_node_id);
+        if let ScriptInputsSyncStatus::Synced(ref res) = status
+            && res.changed
+        {
+            self.dirty = true;
+            self.active_block_picker = None;
+            self.sync_text_inputs(window, cx);
+            cx.notify();
+        }
+        status
     }
 
     fn sync_text_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -926,6 +979,131 @@ impl FlowInputsView {
                 } else {
                     div().into_any_element()
                 }
+            }
+            FlowType::Schematic { .. } | FlowType::Image { .. } | FlowType::File { .. } => {
+                let (btn_label, accept_exts): (&'static str, Vec<String>) =
+                    match &row.field.field_type {
+                        FlowType::Schematic { .. } => (
+                            "Choose Schematic…",
+                            vec![
+                                ".schem".into(),
+                                ".litematic".into(),
+                                ".mcstructure".into(),
+                                ".nbt".into(),
+                                ".schematic".into(),
+                            ],
+                        ),
+                        FlowType::Image { .. } => (
+                            "Choose Image…",
+                            vec![
+                                ".png".into(),
+                                ".jpg".into(),
+                                ".jpeg".into(),
+                                ".webp".into(),
+                                ".gif".into(),
+                            ],
+                        ),
+                        FlowType::File { accept, .. } => (
+                            "Choose File…",
+                            accept.clone().unwrap_or_else(|| vec!["*/*".into()]),
+                        ),
+                        _ => ("Choose File…", vec!["*/*".into()]),
+                    };
+                let attached = row
+                    .file_path
+                    .as_deref()
+                    .or_else(|| {
+                        row.value.as_ref().and_then(|v| {
+                            v.get("name")
+                                .and_then(Value::as_str)
+                                .or_else(|| v.as_str())
+                        })
+                    })
+                    .map(|p| {
+                        std::path::Path::new(p)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(p)
+                            .to_owned()
+                    });
+                let nid_pick = nid.clone();
+                let fn_pick = fname.clone();
+                let nid_clr = nid.clone();
+                let fn_clr = fname.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("finp-file-pick-{idx}")))
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .rounded(px(5.0))
+                                    .cursor_pointer()
+                                    .bg(rgba(bg_surface()))
+                                    .border_1()
+                                    .border_color(rgba(border_control()))
+                                    .hover(|s| {
+                                        s.bg(rgba(bg_surface_hover()))
+                                            .border_color(rgba(border_strong()))
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(rgba(text_primary()))
+                                    .on_click(cx.listener(move |_this, _, _, cx| {
+                                        cx.emit(FlowInputsEvent::PickFile {
+                                            node_id: nid_pick.clone(),
+                                            field_name: fn_pick.clone(),
+                                            accept: accept_exts.clone(),
+                                        });
+                                    }))
+                                    .child(btn_label),
+                            )
+                            .when(attached.is_some(), |el| {
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!("finp-file-clr-{idx}")))
+                                        .h(px(24.0))
+                                        .px(px(7.0))
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .bg(rgba(bg_surface()))
+                                        .border_1()
+                                        .border_color(rgba(border_control()))
+                                        .hover(|s| s.bg(rgba(bg_surface_hover())))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(10.5))
+                                        .text_color(rgba(text_secondary()))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_input_file(&nid_clr, None, cx);
+                                            cx.emit(FlowInputsEvent::ClearFile {
+                                                node_id: nid_clr.clone(),
+                                                field_name: fn_clr.clone(),
+                                            });
+                                        }))
+                                        .child("Clear"),
+                                )
+                            }),
+                    )
+                    .when_some(attached, |el, fname| {
+                        el.child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.5))
+                                .text_color(rgba(text_secondary()))
+                                .truncate()
+                                .child(fname),
+                        )
+                    })
+                    .into_any_element()
             }
             _ => {
                 let summary = row

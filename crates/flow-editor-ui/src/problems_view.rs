@@ -50,6 +50,31 @@ pub struct ProblemItem {
     pub message: String,
 }
 
+impl From<flow_workspace::WorkspaceProblem> for ProblemItem {
+    fn from(p: flow_workspace::WorkspaceProblem) -> Self {
+        let severity = match p.severity {
+            flow_workspace::WorkspaceProblemSeverity::Error => ProblemSeverity::Error,
+            flow_workspace::WorkspaceProblemSeverity::Warning => ProblemSeverity::Warning,
+            flow_workspace::WorkspaceProblemSeverity::Info => ProblemSeverity::Hint,
+        };
+        let source = match p.source {
+            flow_workspace::WorkspaceProblemSource::Syntax => "syntax",
+            flow_workspace::WorkspaceProblemSource::Runtime => "runtime",
+            flow_workspace::WorkspaceProblemSource::Save => "save",
+            flow_workspace::WorkspaceProblemSource::Workspace => "workspace",
+        };
+        Self {
+            doc_id: p.node_id.unwrap_or_default(),
+            doc_title: p.node_label.unwrap_or_else(|| "Flow".to_owned()),
+            severity,
+            source: source.to_owned(),
+            line_1: p.line_1,
+            col_1: p.col_1,
+            message: p.message,
+        }
+    }
+}
+
 /// Events emitted by [`FlowProblemsView`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlowProblemsEvent {

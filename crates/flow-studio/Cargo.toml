@@ -11,6 +11,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 flow-api-spec = { path = "../flow-api-spec" }
 flow-editor-core = { path = "../flow-editor-core" }
+flow-workspace = { path = "../flow-workspace" }
 flow-editor-ui = { path = "../flow-editor-ui", features = ["graph"] }
 gpui-graph = { path = "../gpui-graph" }
 gpui.workspace = true
