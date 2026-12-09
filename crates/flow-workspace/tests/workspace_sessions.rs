@@ -501,3 +501,75 @@ fn declarative_json_scenario_reproduces_owner_bug_without_rust_boilerplate() {
 
     run_scenario_json(&scenario.to_string()).expect("declarative scenario must pass");
 }
+
+#[test]
+fn reloads_server_persisted_flow_json_with_null_id_and_schematic_file_input() {
+    // OpenSchematic persists newly-created flows with `"id": null` at the document root.
+    let server_json = r#"{
+      "id": null,
+      "name": "New script",
+      "format": 3,
+      "nodes": [
+        {
+          "id": "value",
+          "type": "file_input",
+          "position": { "x": 100, "y": 140 },
+          "data": {
+            "field": {
+              "name": "value",
+              "label": "Value",
+              "type": { "kind": "schematic", "default": null },
+              "required": true
+            }
+          }
+        },
+        {
+          "id": "build",
+          "type": "code",
+          "position": { "x": 420, "y": 140 },
+          "data": {
+            "label": "Build pillar",
+            "code": "const value = input.schematic(\"value\");\nreturn { schematic: Build.create('W') };",
+            "contract": {
+              "inputs": { "value": { "kind": "schematic", "default": null } },
+              "outputs": { "schematic": { "kind": "schematic" } }
+            }
+          }
+        },
+        {
+          "id": "out-schematic",
+          "type": "output",
+          "position": { "x": 960, "y": 180 },
+          "data": { "label": "schematic", "dataType": "schematic" }
+        }
+      ],
+      "edges": [
+        { "id": "e1", "source": "value", "sourceHandle": "output", "target": "build", "targetHandle": "value" },
+        { "id": "e2", "source": "build", "sourceHandle": "schematic", "target": "out-schematic", "targetHandle": "input" }
+      ],
+      "interface": { "inputs": [{ "field": "value" }], "outputs": [{ "field": "out-schematic" }], "version": 1 }
+    }"#;
+
+    let mut session = WorkspaceSession::with_fakes();
+    session.store.insert(stored_flow_json(
+        "hpyS5Xaz5vs",
+        "New script",
+        server_json,
+    ));
+    session.open("hpyS5Xaz5vs").unwrap();
+
+    assert_eq!(session.workspace.document().name, "New script");
+    assert_eq!(session.workspace.input_summaries().len(), 1);
+    assert_eq!(session.workspace.input_summaries()[0].name, "value");
+    assert_eq!(
+        session.workspace.input_summaries()[0].field_type.display_name(),
+        "schematic"
+    );
+    assert!(
+        session
+            .workspace
+            .active_code_source()
+            .unwrap()
+            .contains("input.schematic(\"value\")")
+    );
+}

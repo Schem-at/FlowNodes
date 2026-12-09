@@ -9,12 +9,20 @@ use crate::pigments::*;
 pub const FLOW_FORMAT: u32 = 3;
 pub const SECTION_HANDLE: &str = "section";
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Top-level Flow format-3 document.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FlowDocument {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
     #[serde(default)]
     pub version: Option<String>,
