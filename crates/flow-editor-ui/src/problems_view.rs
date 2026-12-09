@@ -155,6 +155,7 @@ pub struct FlowProblemsView {
     items: Vec<ProblemItem>,
     filter: ProblemFilter,
     palette_override: Option<StudioPalette>,
+    compact_embedded: bool,
     focus_handle: FocusHandle,
 }
 
@@ -172,6 +173,7 @@ impl FlowProblemsView {
             items: Vec::new(),
             filter: ProblemFilter::All,
             palette_override: None,
+            compact_embedded: false,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -179,6 +181,29 @@ impl FlowProblemsView {
     pub fn set_problems(&mut self, items: Vec<ProblemItem>, cx: &mut Context<Self>) {
         self.items = items;
         cx.notify();
+    }
+
+    /// Synchronize problem rows directly from a shared [`flow_workspace::FlowWorkspace`].
+    pub fn set_from_workspace(
+        &mut self,
+        ws: &flow_workspace::FlowWorkspace,
+        cx: &mut Context<Self>,
+    ) {
+        self.items = ws.all_problems().into_iter().map(ProblemItem::from).collect();
+        cx.notify();
+    }
+
+    /// When `true`, omits the standalone panel header and empty placeholder so hosts can embed
+    /// compact clickable problem cards inside an output panel or drawer.
+    pub fn set_compact_embedded(&mut self, compact: bool, cx: &mut Context<Self>) {
+        if self.compact_embedded != compact {
+            self.compact_embedded = compact;
+            cx.notify();
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
     }
 
     pub fn set_palette_override(&mut self, pal: Option<StudioPalette>, cx: &mut Context<Self>) {
@@ -272,38 +297,32 @@ impl Render for FlowProblemsView {
                         )),
                 );
 
-            let mut list = div()
-                .id("flow-problems-scroll")
-                .flex_1()
-                .min_h(px(0.0))
-                .overflow_y_scroll()
-                .p(px(8.0))
-                .flex()
-                .flex_col()
-                .gap(px(5.0));
-
+            let mut row_els: Vec<gpui::AnyElement> = Vec::new();
             if visible.is_empty() {
-                list = list.child(
-                    div()
-                        .p(px(12.0))
-                        .rounded(px(6.0))
-                        .bg(rgba(bg_inset()))
-                        .border_1()
-                        .border_color(rgba(border_subtle()))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(px(11.5))
-                        .text_color(rgba(semantic_ok()))
-                        .child(
-                            div()
-                                .w(px(6.0))
-                                .h(px(6.0))
-                                .rounded_full()
-                                .bg(rgba(semantic_ok())),
-                        )
-                        .child("No problems detected"),
-                );
+                if !self.compact_embedded {
+                    row_els.push(
+                        div()
+                            .p(px(12.0))
+                            .rounded(px(6.0))
+                            .bg(rgba(bg_inset()))
+                            .border_1()
+                            .border_color(rgba(border_subtle()))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.5))
+                            .text_color(rgba(semantic_ok()))
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(rgba(semantic_ok())),
+                            )
+                            .child("No problems detected")
+                            .into_any_element(),
+                    );
+                }
             } else {
                 for (ix, item) in visible.into_iter().enumerate() {
                     let dot_color = match item.severity {
@@ -323,9 +342,10 @@ impl Render for FlowProblemsView {
                         ProblemSeverity::Error => semantic_err_text(),
                         _ => text_primary(),
                     };
-                    let jump_loc = item.line_1.map(|l| (item.doc_id.clone(), l, item.col_1.unwrap_or(1)));
+                    let jump_loc =
+                        item.line_1.map(|l| (item.doc_id.clone(), l, item.col_1.unwrap_or(1)));
 
-                    list = list.child(
+                    row_els.push(
                         div()
                             .id(SharedString::from(format!("flow-prob-row-{ix}")))
                             .px(px(9.0))
@@ -408,22 +428,46 @@ impl Render for FlowProblemsView {
                                     .text_size(px(11.0))
                                     .text_color(rgba(msg_color))
                                     .child(item.message),
-                            ),
+                            )
+                            .into_any_element(),
                     );
                 }
             }
 
-            div()
-                .id("flow-problems-view")
-                .size_full()
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .bg(rgba(bg_panel()))
-                .font_family(FONT_SANS)
-                .track_focus(&self.focus_handle)
-                .child(header)
-                .child(list)
+            if self.compact_embedded {
+                div()
+                    .id("flow-problems-view")
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .font_family(FONT_SANS)
+                    .track_focus(&self.focus_handle)
+                    .children(row_els)
+            } else {
+                let list = div()
+                    .id("flow-problems-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .p(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .children(row_els);
+
+                div()
+                    .id("flow-problems-view")
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .bg(rgba(bg_panel()))
+                    .font_family(FONT_SANS)
+                    .track_focus(&self.focus_handle)
+                    .child(header)
+                    .child(list)
+            }
         })
     }
 }

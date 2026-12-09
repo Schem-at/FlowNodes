@@ -13,8 +13,8 @@ use crate::syntax::{
     ScriptInputsSyncStatus, parse_script_diagnostics, sync_script_inputs_if_valid,
 };
 use flow_editor_core::flow_doc::{
-    FLOW_FORMAT, FlowDocument, FlowEdge, FlowNode, FlowPosition, FlowType, NodeTemplate,
-    ScriptInputsSyncResult, create_node_from_template,
+    FLOW_FORMAT, FlowDocument, FlowEdge, FlowNode, FlowPosition, FlowType, InterfaceItem,
+    NodeTemplate, ScriptInputsSyncResult, create_node_from_template, is_field_visible,
 };
 use flow_editor_core::host::ScriptDocument;
 use flow_editor_core::preview::BuildSummary;
@@ -58,6 +58,18 @@ pub struct WorkspaceInputSummary {
     pub field_type: FlowType,
     pub value: Value,
     pub file: Option<String>,
+}
+
+/// A visible required input that has no value yet, causing the workspace to wait quietly
+/// instead of running and failing with a red validation error.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MissingRequiredInput {
+    pub node_id: String,
+    pub name: String,
+    pub label: String,
+    pub field_type: FlowType,
+    /// Human-friendly prompt shown quietly (e.g. `"Choose a schematic for value"`).
+    pub prompt: String,
 }
 
 /// Snapshot stored on undo/redo stacks.
@@ -161,6 +173,8 @@ pub enum WorkspaceEvent {
     SaveSucceeded { revision: Option<i64> },
     SaveFailed(String),
     RunRequested(RunRequest),
+    /// Run was deferred cleanly because one or more required inputs have no value yet.
+    RunWaitingForInputs(Vec<MissingRequiredInput>),
     RunFinished(RunStatus),
     PreviewUpdated(PreviewUpdate),
     CodeNodeActivated { node_id: String },
@@ -568,6 +582,16 @@ impl FlowWorkspace {
                 if self.pending_script_sync {
                     self.flush_script_sync_inner(&mut events);
                 }
+                let missing = self.missing_required_inputs();
+                if !missing.is_empty() {
+                    self.run_status = RunStatus::Idle;
+                    self.run_error_node_id = None;
+                    self.generations.run_gen += 1;
+                    self.generations.problems_gen += 1;
+                    events.push(WorkspaceEvent::ProblemsChanged);
+                    events.push(WorkspaceEvent::RunWaitingForInputs(missing));
+                    return events;
+                }
                 self.run_status = RunStatus::Running;
                 self.run_error_node_id = None;
                 self.generations.run_gen += 1;
@@ -745,6 +769,79 @@ impl FlowWorkspace {
             });
         }
         out
+    }
+
+    /// Visible required inputs that currently have no value/file attached.
+    ///
+    /// Both the website and in-game hosts use this rule so an unset required input (such as a
+    /// freshly declared `input.schematic("value")`) enters a quiet waiting state instead of
+    /// firing an auto-run that fails with red validation errors.
+    pub fn missing_required_inputs(&self) -> Vec<MissingRequiredInput> {
+        let iface = self.document.normalized_interface();
+        let eff_vals = self.document.effective_input_values();
+        let mut ordered_ids: Vec<String> = Vec::new();
+        for item in &iface.inputs {
+            match item {
+                InterfaceItem::Field(r) => ordered_ids.push(r.field.clone()),
+                InterfaceItem::Section { section } => {
+                    for r in &section.items {
+                        ordered_ids.push(r.field.clone());
+                    }
+                }
+            }
+        }
+        // Fallback for any field node not referenced in interface.
+        for node in &self.document.nodes {
+            if node.is_field_node() && !ordered_ids.iter().any(|id| id == &node.id) {
+                ordered_ids.push(node.id.clone());
+            }
+        }
+
+        let mut missing = Vec::new();
+        for node_id in ordered_ids {
+            let Some(node) = self.document.find_node(&node_id) else {
+                continue;
+            };
+            if !node.is_field_node() {
+                continue;
+            }
+            let Some(field) = node.field() else {
+                continue;
+            };
+            if !is_field_visible(&field, &eff_vals) {
+                continue;
+            }
+            let is_required = field.required.unwrap_or(false)
+                || matches!(field.field_type, FlowType::String { required: Some(true), .. });
+            if !is_required {
+                continue;
+            }
+            if is_input_node_unset(node, &field.field_type) {
+                let prompt = missing_required_prompt(&field.name, &field.field_type);
+                missing.push(MissingRequiredInput {
+                    node_id: node.id.clone(),
+                    name: field.name.clone(),
+                    label: field
+                        .label
+                        .clone()
+                        .unwrap_or_else(|| node.label()),
+                    field_type: field.field_type,
+                    prompt,
+                });
+            }
+        }
+        missing
+    }
+
+    /// Quiet, user-facing waiting prompt when required inputs are unset (e.g.
+    /// `"Choose a schematic for value"`), or `None` when the workspace is ready to run.
+    pub fn waiting_prompt(&self) -> Option<String> {
+        let missing = self.missing_required_inputs();
+        match missing.len() {
+            0 => None,
+            1 => Some(missing[0].prompt.clone()),
+            n => Some(format!("{} (+{} more)", missing[0].prompt, n - 1)),
+        }
     }
 
     /// All active problems (runtime error + save error + syntax errors).
@@ -1009,6 +1106,59 @@ impl FlowWorkspace {
         self.recompute_syntax_problems(events);
         self.recompute_dirty(events);
         events.push(WorkspaceEvent::DocumentChanged);
+    }
+}
+
+fn is_input_node_unset(node: &FlowNode, field_type: &FlowType) -> bool {
+    let is_file_kind = node.node_type == "file_input"
+        || matches!(
+            field_type,
+            FlowType::Schematic { .. } | FlowType::Image { .. } | FlowType::File { .. }
+        );
+    if is_file_kind {
+        let has_file_path = node
+            .input_file_path()
+            .is_some_and(|p| !p.trim().is_empty());
+        if has_file_path {
+            return false;
+        }
+        let has_value = match node.effective_value() {
+            Some(Value::String(s)) => !s.trim().is_empty(),
+            Some(Value::Object(map)) => !map.is_empty(),
+            Some(Value::Array(arr)) => !arr.is_empty(),
+            Some(Value::Null) | None => false,
+            Some(_) => true,
+        };
+        return !has_value;
+    }
+
+    match node.effective_value() {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s))
+            if matches!(
+                field_type,
+                FlowType::String { .. }
+                    | FlowType::Username { .. }
+                    | FlowType::Block { .. }
+                    | FlowType::Enum { .. }
+            ) =>
+        {
+            s.trim().is_empty()
+        }
+        Some(_) => false,
+    }
+}
+
+fn missing_required_prompt(name: &str, field_type: &FlowType) -> String {
+    match field_type {
+        FlowType::Schematic { .. } => format!("Choose a schematic for {name}"),
+        FlowType::Image { .. } => format!("Choose an image for {name}"),
+        FlowType::File { .. } => format!("Choose a file for {name}"),
+        FlowType::Block { .. } => format!("Choose a block for {name}"),
+        FlowType::Palette { .. } => format!("Choose a palette for {name}"),
+        FlowType::Enum { .. } => format!("Choose an option for {name}"),
+        FlowType::String { .. } | FlowType::Username { .. } => format!("Enter a value for {name}"),
+        _ => format!("Set a value for {name}"),
     }
 }
 

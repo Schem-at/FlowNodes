@@ -200,6 +200,8 @@ pub struct ScenarioExpect {
     pub saved_count: Option<usize>,
     pub code_contains: Option<String>,
     pub preview_stale: Option<bool>,
+    pub waiting_prompt: Option<Option<String>>,
+    pub run_count: Option<usize>,
 }
 
 /// Execute a JSON-encoded [`SessionScenario`] against in-memory fakes.
@@ -415,6 +417,22 @@ fn verify_expect(
         return Err(format!(
             "scenario '{name}' step {step_idx}: expected preview_stale={stale}, got {}",
             ws.is_preview_stale()
+        ));
+    }
+    if let Some(expected_prompt) = &expect.waiting_prompt {
+        let actual = ws.waiting_prompt();
+        if &actual != expected_prompt {
+            return Err(format!(
+                "scenario '{name}' step {step_idx}: expected waiting_prompt={expected_prompt:?}, got {actual:?}"
+            ));
+        }
+    }
+    if let Some(expected_runs) = expect.run_count
+        && session.runner.requests.len() != expected_runs
+    {
+        return Err(format!(
+            "scenario '{name}' step {step_idx}: expected {expected_runs} runs, got {}",
+            session.runner.requests.len()
         ));
     }
     Ok(())

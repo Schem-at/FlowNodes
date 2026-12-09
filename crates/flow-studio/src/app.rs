@@ -4,6 +4,9 @@ use gpui::{
     AppContext, Context, Entity, Focusable as _, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgba,
 };
+use flow_editor_ui::{
+    FlowInputsEvent, FlowInputsOptions, FlowInputsView, FlowProblemsEvent, FlowProblemsView,
+};
 use gpui_component::dock::{DockArea, DockEvent, DockLayout, DockPlacement, InsertTarget, PanelId};
 use gpui_component::input::{
     Editor, EditorState, Input, InputEvent, InputState, Rope, Search, ToggleCodeActions,
@@ -97,8 +100,13 @@ struct AddNodeMenuState {
 
 pub struct FlowStudioView {
     flow: FlowDocument,
-    /// Shared headless workspace driving script-to-inputs sync, dirty tracking, and save payloads.
+    /// Shared headless workspace driving script-to-inputs sync, dirty tracking, waiting state,
+    /// problems, and save payloads.
     workspace: flow_workspace::FlowWorkspace,
+    /// Shared embeddable Inputs view driven directly by `workspace`.
+    inputs_view: Entity<FlowInputsView>,
+    /// Shared embeddable Problems view driven directly by `workspace`.
+    problems_view: Entity<FlowProblemsView>,
     active_sample_id: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     source_path: Option<PathBuf>,
@@ -974,9 +982,113 @@ impl FlowStudioView {
             flow.name.clone(),
             flow.clone(),
         );
+
+        let inputs_view = cx.new(|cx| {
+            FlowInputsView::new(
+                flow.clone(),
+                FlowInputsOptions {
+                    icons: Arc::new(crate::PackIconProvider),
+                    palette_override: None,
+                    show_header: false,
+                    show_title: false,
+                    show_save_button: false,
+                    show_run_button: false,
+                    in_world_preview: false,
+                    show_edit_buttons: true,
+                    embedded_scroll: false,
+                },
+                window,
+                cx,
+            )
+        });
+        cx.subscribe_in(&inputs_view, window, |this, _, event, window, cx| {
+            match event {
+                FlowInputsEvent::ValueChanged { node_id, value, .. } => {
+                    this.workspace
+                        .dispatch(flow_workspace::WorkspaceCommand::SetInputValue {
+                            node_id: node_id.clone(),
+                            value: value.clone(),
+                        });
+                    this.set_node_value(node_id, value.clone(), cx);
+                }
+                FlowInputsEvent::PickFile { node_id, .. } => {
+                    this.prompt_input_file(node_id.clone(), cx);
+                }
+                FlowInputsEvent::ClearFile { node_id, .. } => {
+                    this.clear_input_file(node_id, cx);
+                }
+                FlowInputsEvent::EditField { node_id } => {
+                    this.focus_field_in_inspector(node_id, window, cx);
+                }
+                FlowInputsEvent::EditSection { section_id } => {
+                    let sec_id = section_id.clone();
+                    this.canvas.update(cx, |c, cx| {
+                        c.graph.selection.select_only_node(NodeId::new(sec_id));
+                        cx.notify();
+                    });
+                    this.focus_panel(StudioPanelKind::Inspect, window, cx);
+                    this.sync_inspector_from_selection(window, cx);
+                }
+                FlowInputsEvent::ResetDefaults => {
+                    this.workspace
+                        .dispatch(flow_workspace::WorkspaceCommand::ResetInputs);
+                    this.flow = this.workspace.document().clone();
+                    this.mark_dirty();
+                    this.reproject_canvas(false, cx);
+                    this.schedule_auto_run_if_enabled(cx);
+                    cx.notify();
+                }
+                FlowInputsEvent::SaveRequested => {
+                    #[cfg(target_arch = "wasm32")]
+                    if this.can_edit.unwrap_or(true) && !this.is_saving {
+                        this.save_web_flow(cx);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    this.save_export(false, cx);
+                }
+                FlowInputsEvent::RunRequested => {
+                    this.run_current_flow(window, cx);
+                }
+            }
+        })
+        .detach();
+
+        let problems_view = cx.new(|cx| {
+            let mut pv = FlowProblemsView::new(cx);
+            pv.set_compact_embedded(true, cx);
+            pv
+        });
+        cx.subscribe_in(&problems_view, window, |this, _, event, window, cx| {
+            let FlowProblemsEvent::JumpTo {
+                doc_id,
+                line_1,
+                col_1,
+            } = event;
+            let node_id = (!doc_id.is_empty()).then(|| doc_id.clone());
+            this.workspace
+                .dispatch(flow_workspace::WorkspaceCommand::JumpToProblem {
+                    node_id: node_id.clone(),
+                    line_1: *line_1,
+                    col_1: *col_1,
+                });
+            if let Some(nid) = node_id
+                && this
+                    .flow
+                    .find_node(&nid)
+                    .is_some_and(|n| n.node_type == "code")
+                && this.editing_code_node.as_deref() != Some(nid.as_str())
+            {
+                this.load_code_node_into_editor(&nid, window, cx);
+            }
+            this.jump_to_code_location(*line_1, *col_1, window, cx);
+        })
+        .detach();
+
         let mut studio = Self {
             flow,
             workspace,
+            inputs_view,
+            problems_view,
             active_sample_id: initial.active_sample_id,
             #[cfg(not(target_arch = "wasm32"))]
             source_path: initial.source_path,
@@ -1121,6 +1233,10 @@ impl FlowStudioView {
             canvas.theme = graph_theme;
             cx.notify();
         });
+        self.inputs_view
+            .update(cx, |iv, cx| iv.set_palette_override(Some(pal), cx));
+        self.problems_view
+            .update(cx, |pv, cx| pv.set_palette_override(Some(pal), cx));
         self.viewer_panel.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
@@ -1374,6 +1490,21 @@ impl FlowStudioView {
                 canvas.replace_graph_silent(graph, cx);
             }
         });
+        self.sync_shared_views(cx);
+    }
+
+    /// Keep the shared `FlowInputsView` and `FlowProblemsView` synchronized with `self.workspace`.
+    fn sync_shared_views(&mut self, cx: &mut Context<Self>) {
+        self.workspace.document = self.flow.clone();
+        if let Some(active_id) = self.active_code_node_id() {
+            self.workspace.active_code_node_id = Some(active_id);
+        }
+        self.inputs_view.update(cx, |iv, cx| {
+            iv.sync_from_workspace_deferred(&self.workspace, cx);
+        });
+        self.problems_view.update(cx, |pv, cx| {
+            pv.set_from_workspace(&self.workspace, cx);
+        });
     }
 
     fn refresh_code_diagnostics(&mut self, cx: &mut Context<Self>) {
@@ -1430,6 +1561,9 @@ impl FlowStudioView {
                 set.extend(diags);
             }
             cx.notify();
+        });
+        self.problems_view.update(cx, |pv, cx| {
+            pv.set_from_workspace(&self.workspace, cx);
         });
     }
 
@@ -4537,6 +4671,7 @@ impl FlowStudioView {
 
     /// Reconcile `flow` through `workspace` and produce the canonical [`flow_workspace::SavePayload`].
     /// Shared by website saves and the host-wiring unit test.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn prepare_workspace_save_payload(
         workspace: &mut flow_workspace::FlowWorkspace,
         flow: &mut FlowDocument,
@@ -4715,6 +4850,36 @@ impl FlowStudioView {
                 result.error.as_deref().unwrap_or("unknown error")
             );
         }
+        let ws_status = if result.success {
+            flow_editor_core::run_types::RunStatus::Succeeded {
+                summary: self.status.clone(),
+            }
+        } else {
+            let msg = result
+                .error
+                .clone()
+                .unwrap_or_else(|| "Flow run failed".to_owned());
+            let loc = extract_error_location(&msg);
+            flow_editor_core::run_types::RunStatus::Failed {
+                message: msg,
+                location: loc,
+            }
+        };
+        let err_node_id = if result.success {
+            None
+        } else {
+            result
+                .trace
+                .iter()
+                .find(|(_, t)| t.error.is_some() || t.status == "error")
+                .map(|(id, _)| id.clone())
+                .or_else(|| self.active_code_node_id())
+        };
+        self.workspace
+            .dispatch(flow_workspace::WorkspaceCommand::ApplyRunStatus {
+                status: ws_status,
+                error_node_id: err_node_id,
+            });
         self.last_run = Some(result);
         self.refresh_code_diagnostics(cx);
         self.sync_inspect_viewer(cx);
@@ -4788,6 +4953,29 @@ impl FlowStudioView {
         }
 
         let (scope, focus_node_id) = self.effective_run_scope();
+
+        // Workspace-level rule: when a required input simply has no value yet (e.g. an unset
+        // `input.schematic("value")`), wait quietly without firing a run or showing red errors.
+        self.workspace.document = self.flow.clone();
+        if let Some(active_id) = self.active_code_node_id() {
+            self.workspace.active_code_node_id = Some(active_id);
+        }
+        if scope == RunScope::Flow
+            && let Some(prompt) = self.workspace.waiting_prompt()
+        {
+            let _ = self
+                .workspace
+                .dispatch(flow_workspace::WorkspaceCommand::RequestRun);
+            if self.last_run.as_ref().is_some_and(|r| !r.success) {
+                self.last_run = None;
+            }
+            self.status = prompt;
+            self.refresh_code_diagnostics(cx);
+            self.sync_shared_views(cx);
+            cx.notify();
+            return;
+        }
+
         let exec_flow = match (&scope, &focus_node_id) {
             (RunScope::Node, Some(fid)) => {
                 build_node_focused_flow(&self.flow, fid, &self.node_port_overrides)
@@ -7943,25 +8131,29 @@ impl FlowStudioView {
         let in_code_mode = self.active_preset == Some(WorkspacePreset::Code);
         let show_return_to_graph = in_code_mode && self.return_from_code_preset.is_some();
 
-        // Active runtime / parse error for this node (if last run failed and wasn't dismissed)
+        // Active runtime / parse error for this node (suppressed when waiting for required inputs)
         let runtime_err: Option<(u64, String, Option<(usize, usize)>)> =
-            self.last_run.as_ref().and_then(|r| {
-                if self.dismissed_runtime_error_gen == Some(r.generation) {
-                    return None;
-                }
-                let node_err = r
-                    .trace
-                    .get(&active_id)
-                    .and_then(|t| t.error.clone())
-                    .or_else(|| if !r.success { r.error.clone() } else { None })?;
-                let loc = extract_error_location(&node_err).or_else(|| {
-                    self.editor_diag_summary
-                        .line_errors
-                        .first()
-                        .map(|e| (e.line_0 + 1, e.col_1))
-                });
-                Some((r.generation, node_err, loc))
-            });
+            if self.workspace.waiting_prompt().is_some() {
+                None
+            } else {
+                self.last_run.as_ref().and_then(|r| {
+                    if self.dismissed_runtime_error_gen == Some(r.generation) {
+                        return None;
+                    }
+                    let node_err = r
+                        .trace
+                        .get(&active_id)
+                        .and_then(|t| t.error.clone())
+                        .or_else(|| if !r.success { r.error.clone() } else { None })?;
+                    let loc = extract_error_location(&node_err).or_else(|| {
+                        self.editor_diag_summary
+                            .line_errors
+                            .first()
+                            .map(|e| (e.line_0 + 1, e.col_1))
+                    });
+                    Some((r.generation, node_err, loc))
+                })
+            };
 
         // Script file tabs across all code nodes in the flow
         let script_tabs: Vec<gpui::AnyElement> = code_nodes
@@ -10914,134 +11106,111 @@ impl FlowStudioView {
         panel.into_any_element()
     }
 
-    fn render_input_widgets(
+    fn render_waiting_inputs_card(
         &self,
-        id_prefix: &'static str,
-        show_edit_group: bool,
+        missing: &[flow_workspace::MissingRequiredInput],
+        prompt: String,
         cx: &Context<Self>,
-    ) -> Vec<gpui::AnyElement> {
-        let iface = self.flow.normalized_interface();
-        let eff_vals = self.flow.effective_input_values();
+    ) -> gpui::AnyElement {
+        let primary_file = missing.first().and_then(|m| match m.field_type {
+            FlowType::Schematic { .. } => Some((m.node_id.clone(), "Choose Schematic…")),
+            FlowType::Image { .. } => Some((m.node_id.clone(), "Choose Image…")),
+            FlowType::File { .. } => Some((m.node_id.clone(), "Choose File…")),
+            _ => None,
+        });
 
-        iface
-            .inputs
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, item)| match item {
-                InterfaceItem::Field(r) => {
-                    let node = self.flow.find_node(&r.field)?;
-                    let field = node.field()?;
-                    if !is_field_visible(&field, &eff_vals) {
-                        return None;
-                    }
-                    Some(
-                        self.render_typed_field_widget(
-                            &node.id,
-                            &field,
-                            node.effective_value(),
-                            node.is_overridden(),
-                            node.input_file_path(),
-                            id_prefix,
-                            cx,
-                        )
-                        .into_any_element(),
-                    )
-                }
-                InterfaceItem::Section { section } => {
-                    let member_els: Vec<_> = section
-                        .items
-                        .iter()
-                        .filter_map(|r| {
-                            let node = self.flow.find_node(&r.field)?;
-                            let field = node.field()?;
-                            if !is_field_visible(&field, &eff_vals) {
-                                return None;
-                            }
-                            Some(self.render_typed_field_widget(
-                                &node.id,
-                                &field,
-                                node.effective_value(),
-                                node.is_overridden(),
-                                node.input_file_path(),
-                                id_prefix,
-                                cx,
-                            ))
-                        })
-                        .collect();
-
-                    if member_els.is_empty() {
-                        return None;
-                    }
-
-                    let sec_id = section.id.clone();
-                    Some(
+        div()
+            .id("workspace-waiting-inputs-card")
+            .p(px(10.0))
+            .flex_shrink_0()
+            .rounded(px(6.0))
+            .bg(rgba(bg_inset()))
+            .border_1()
+            .border_color(rgba(border_subtle()))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .pt(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgba(text_muted()))
-                                            .child(section.label.to_uppercase()),
-                                    )
-                                    .when(show_edit_group, |el| {
-                                        el.child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "{id_prefix}-sec-insp-{idx}"
-                                                )))
-                                                .px_1p5()
-                                                .py(px(1.0))
-                                                .rounded(px(4.0))
-                                                .cursor_pointer()
-                                                .hover(|s| {
-                                                    s.bg(rgba(bg_surface()))
-                                                        .text_color(rgba(text_primary()))
-                                                })
-                                                .text_size(px(11.0))
-                                                .text_color(rgba(text_muted()))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.canvas.update(cx, |c, cx| {
-                                                            c.graph.selection.select_only_node(
-                                                                NodeId::new(sec_id.clone()),
-                                                            );
-                                                            cx.notify();
-                                                        });
-                                                        this.focus_panel(
-                                                            StudioPanelKind::Inspect,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                        this.sync_inspector_from_selection(
-                                                            window, cx,
-                                                        );
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                                .child("Edit Group"),
-                                        )
-                                    }),
-                            )
-                            .children(member_els)
-                            .into_any_element(),
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgba(text_muted())),
                     )
-                }
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_family(FONT_SANS)
+                            .text_color(rgba(text_secondary()))
+                            .child(prompt),
+                    ),
+            )
+            .child(if let Some((node_id, btn_label)) = primary_file {
+                div()
+                    .id("workspace-waiting-pick-file")
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .flex_shrink_0()
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .bg(rgba(bg_surface()))
+                    .border_1()
+                    .border_color(rgba(border_control()))
+                    .hover(|s| {
+                        s.bg(rgba(bg_surface_hover()))
+                            .border_color(rgba(border_strong()))
+                    })
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgba(text_primary()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.prompt_input_file(node_id.clone(), cx);
+                    }))
+                    .child(btn_label)
+            } else {
+                div()
+                    .id("workspace-waiting-open-inputs")
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .flex_shrink_0()
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .bg(rgba(bg_surface()))
+                    .border_1()
+                    .border_color(rgba(border_control()))
+                    .hover(|s| {
+                        s.bg(rgba(bg_surface_hover()))
+                            .border_color(rgba(border_strong()))
+                    })
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgba(text_primary()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.code_inputs_drawer_open = true;
+                        this.run_inputs_collapsed = false;
+                        cx.notify();
+                    }))
+                    .child("Open Inputs")
             })
-            .collect()
+            .into_any_element()
     }
 
     fn render_fp_immersive_workspace(&self, cx: &Context<Self>) -> gpui::Div {
-        let input_els = self.render_input_widgets("fp", false, cx);
         let total_inputs = self.flow.nodes.iter().filter(|n| n.is_field_node()).count();
+        let has_visible_inputs = !flow_editor_ui::inputs_view::visible_input_rows(&self.flow).is_empty();
         let schem_meta = self.viewer_panel.read(cx).schematic_summary();
         let (active_title, active_summary) = schem_meta.unwrap_or_else(|| {
             (
@@ -11418,7 +11587,7 @@ impl FlowStudioView {
                         .flex()
                         .flex_col()
                         .gap_2p5()
-                        .when(input_els.is_empty(), |el| {
+                        .when(!has_visible_inputs, |el| {
                             el.child(
                                 div()
                                     .p_3()
@@ -11433,7 +11602,7 @@ impl FlowStudioView {
                                     ),
                             )
                         })
-                        .children(input_els),
+                        .when(has_visible_inputs, |el| el.child(self.inputs_view.clone())),
                 )
         });
 
@@ -12080,16 +12249,20 @@ impl FlowStudioView {
         let is_node_scope = effective_scope == RunScope::Node && focus_node_id.is_some();
 
         let inputs_collapsed = self.run_inputs_collapsed;
-        let input_els = if let (true, Some(fid)) = (is_node_scope, focus_node_id.as_deref()) {
-            self.render_focused_node_inputs(fid, cx)
-        } else {
-            self.render_input_widgets("run", true, cx)
+        let focused_input_els: Option<Vec<gpui::AnyElement>> =
+            if let (true, Some(fid)) = (is_node_scope, focus_node_id.as_deref()) {
+                Some(self.render_focused_node_inputs(fid, cx))
+            } else {
+                None
+            };
+        let visible_flow_inputs = flow_editor_ui::inputs_view::visible_input_rows(&self.flow).len();
+        let has_inputs = match &focused_input_els {
+            Some(els) => !els.is_empty(),
+            None => visible_flow_inputs > 0,
         };
-        let has_inputs = !input_els.is_empty();
-        let total_inputs = if is_node_scope {
-            input_els.len()
-        } else {
-            self.flow.nodes.iter().filter(|n| n.is_field_node()).count()
+        let total_inputs = match &focused_input_els {
+            Some(els) => els.len(),
+            None => self.flow.nodes.iter().filter(|n| n.is_field_node()).count(),
         };
         let inputs_heading = if is_node_scope { "NODE INPUTS" } else { "INPUTS" };
         let outputs_heading = if is_node_scope { "NODE OUTPUTS" } else { "OUTPUTS" };
@@ -12102,7 +12275,8 @@ impl FlowStudioView {
                 multi_node,
                 effective_scope,
                 is_node_scope,
-                input_els,
+                focused_input_els,
+                has_inputs,
                 total_inputs,
                 inputs_heading,
                 cx,
@@ -12227,7 +12401,23 @@ impl FlowStudioView {
             );
         }
 
-        if let Some(res) = &self.last_run {
+        let waiting_missing = if !is_node_scope {
+            self.workspace.missing_required_inputs()
+        } else {
+            Vec::new()
+        };
+        let waiting_prompt = if !waiting_missing.is_empty() {
+            self.workspace.waiting_prompt()
+        } else {
+            None
+        };
+        let has_problems = !self.problems_view.read(cx).is_empty();
+
+        if let Some(prompt) = waiting_prompt.clone() {
+            container = container
+                .child(self.render_waiting_inputs_card(&waiting_missing, prompt, cx))
+                .child(dashed_rule(border_subtle()));
+        } else if let Some(res) = &self.last_run {
             let stats_banner = if let Some(stats) = &res.stats {
                 format!(
                     "{} nodes · {:.1}ms run · {:.1}ms total",
@@ -12292,69 +12482,16 @@ impl FlowStudioView {
                                 .child("Running...")
                         })),
                 )
-                .children(res.error.as_ref().map(|err| {
-                    let loc = extract_error_location(err).or_else(|| {
-                        self.editor_diag_summary
-                            .line_errors
-                            .first()
-                            .map(|e| (e.line_0 + 1, e.col_1))
-                    });
-                    div()
-                        .id("run-panel-err-card")
-                        .p(px(10.0))
-                        .rounded(px(6.0))
-                        .bg(rgba(semantic_err_bg()))
-                        .border_1()
-                        .border_color(rgba(semantic_err_border()))
-                        .when(loc.is_some(), |el| {
-                            el.cursor_pointer()
-                                .hover(|s| s.border_color(rgba(semantic_err())))
-                        })
-                        .when_some(loc, |el, (ln, col)| {
-                            el.on_click(cx.listener(move |this, _, window, cx| {
-                                this.jump_to_code_location(ln, col, window, cx);
-                            }))
-                        })
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_family(FONT_MONO)
-                                .text_color(rgba(semantic_err_text()))
-                                .child(err.clone()),
-                        )
-                        .when_some(loc, |el, (ln, col)| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .text_size(px(10.5))
-                                    .font_family(FONT_SANS)
-                                    .text_color(rgba(semantic_err_text()))
-                                    .child(format!("Click to jump to line {ln}, col {col}"))
-                                    .child(
-                                        div()
-                                            .px(px(5.5))
-                                            .py(px(1.5))
-                                            .rounded(px(4.0))
-                                            .bg(rgba(bg_panel()))
-                                            .border_1()
-                                            .border_color(rgba(semantic_err_border()))
-                                            .font_family(FONT_MONO)
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .child(format!("Ln {ln}:{col} ↗")),
-                                    ),
-                            )
-                        })
-                }))
+                .when(has_problems, |el| el.child(self.problems_view.clone()))
+                .child(dashed_rule(border_subtle()));
+        } else if has_problems {
+            container = container
+                .child(self.problems_view.clone())
                 .child(dashed_rule(border_subtle()));
         }
 
         // Inputs section (collapsible so the 3D viewer / outputs can expand freely)
-        if !input_els.is_empty() {
+        if has_inputs {
             container = container.child(
                 div()
                     .flex()
@@ -12395,8 +12532,9 @@ impl FlowStudioView {
                                     .child(if inputs_collapsed { "Show" } else { "Hide" }),
                             ),
                     )
-                    .when(!inputs_collapsed, |el| {
-                        el.child(div().flex().flex_col().gap_2().children(input_els))
+                    .when(!inputs_collapsed, |el| match focused_input_els {
+                        Some(els) => el.child(div().flex().flex_col().gap_2().children(els)),
+                        None => el.child(self.inputs_view.clone()),
                     }),
             );
         }
@@ -12658,18 +12796,33 @@ impl FlowStudioView {
         &self,
         multi_node: bool,
         effective_scope: RunScope,
-        _is_node_scope: bool,
-        input_els: Vec<gpui::AnyElement>,
+        is_node_scope: bool,
+        focused_input_els: Option<Vec<gpui::AnyElement>>,
+        has_inputs: bool,
         total_inputs: usize,
         inputs_heading: &str,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
-        let has_inputs = !input_els.is_empty();
         let drawer_open = self.code_inputs_drawer_open && has_inputs;
+        let waiting_missing = if !is_node_scope {
+            self.workspace.missing_required_inputs()
+        } else {
+            Vec::new()
+        };
+        let waiting_prompt = if !waiting_missing.is_empty() {
+            self.workspace.waiting_prompt()
+        } else {
+            None
+        };
+        let has_problems = !self.problems_view.read(cx).is_empty();
 
         // Compact single-row status + output tabs + Inputs drawer toggle
         let dot_col = if self.is_running {
             accent()
+        } else if has_problems {
+            semantic_err()
+        } else if waiting_prompt.is_some() {
+            text_muted()
         } else if let Some(res) = &self.last_run {
             if res.success {
                 semantic_ok()
@@ -12681,6 +12834,10 @@ impl FlowStudioView {
         };
         let timing_lbl = if self.is_running {
             "Running…".to_owned()
+        } else if has_problems {
+            "Error".to_owned()
+        } else if waiting_prompt.is_some() {
+            "Waiting".to_owned()
         } else if let Some(res) = &self.last_run {
             if let Some(stats) = &res.stats {
                 format!("{:.1}ms", stats.run_ms)
@@ -12918,76 +13075,31 @@ impl FlowStudioView {
             )
         });
 
-        let err_banner = self
-            .last_run
-            .as_ref()
-            .and_then(|r| r.error.as_ref())
-            .map(|err| {
-                let loc = extract_error_location(err).or_else(|| {
-                    self.editor_diag_summary
-                        .line_errors
-                        .first()
-                        .map(|e| (e.line_0 + 1, e.col_1))
-                });
-                div()
-                    .id("code-live-err-card")
-                    .mx(px(10.0))
-                    .mt(px(8.0))
-                    .p(px(9.0))
-                    .flex_shrink_0()
-                    .rounded(px(6.0))
-                    .bg(rgba(semantic_err_bg()))
-                    .border_1()
-                    .border_color(rgba(semantic_err_border()))
-                    .when(loc.is_some(), |el| {
-                        el.cursor_pointer()
-                            .hover(|s| s.border_color(rgba(semantic_err())))
-                    })
-                    .when_some(loc, |el, (ln, col)| {
-                        el.on_click(cx.listener(move |this, _, window, cx| {
-                            this.jump_to_code_location(ln, col, window, cx);
-                        }))
-                    })
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_family(FONT_MONO)
-                            .text_color(rgba(semantic_err_text()))
-                            .child(err.clone()),
-                    )
-                    .when_some(loc, |el, (ln, col)| {
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .text_size(px(10.5))
-                                .font_family(FONT_SANS)
-                                .text_color(rgba(semantic_err_text()))
-                                .child(format!("Click to jump to line {ln}, col {col}"))
-                                .child(
-                                    div()
-                                        .px(px(5.5))
-                                        .py(px(1.5))
-                                        .rounded(px(4.0))
-                                        .bg(rgba(bg_panel()))
-                                        .border_1()
-                                        .border_color(rgba(semantic_err_border()))
-                                        .font_family(FONT_MONO)
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(format!("Ln {ln}:{col} ↗")),
-                                ),
-                        )
-                    })
-            });
+        let problems_strip = has_problems.then(|| {
+            div()
+                .mx(px(10.0))
+                .mt(px(8.0))
+                .flex_shrink_0()
+                .child(self.problems_view.clone())
+        });
 
-        let preview_is_stale = self
-            .last_run
-            .as_ref()
-            .is_some_and(|r| !r.success || r.error.is_some())
+        let waiting_strip = (!has_problems)
+            .then(|| {
+                waiting_prompt.clone().map(|prompt| {
+                    div()
+                        .mx(px(10.0))
+                        .mt(px(8.0))
+                        .flex_shrink_0()
+                        .child(self.render_waiting_inputs_card(&waiting_missing, prompt, cx))
+                })
+            })
+            .flatten();
+
+        let preview_is_stale = (has_problems
+            || self
+                .last_run
+                .as_ref()
+                .is_some_and(|r| !r.success || r.error.is_some()))
             && self.viewer_panel.read(cx).has_data();
 
         // Always-visible full-height live output area
@@ -13033,27 +13145,31 @@ impl FlowStudioView {
                         .text_color(rgba(text_muted()))
                         .child(if self.is_running {
                             "Executing script…"
+                        } else if waiting_prompt.is_some() {
+                            "Preview updates automatically once required inputs are set."
                         } else {
                             "Live 3D output appears here as you code."
                         }),
                 )
-                .child(
-                    div()
-                        .id("code-live-run-cta")
-                        .px_3()
-                        .py_1p5()
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .bg(rgba(semantic_run_bg()))
-                        .hover(|s| s.bg(rgba(semantic_run_hover())))
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgba(semantic_run_text()))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.run_current_flow(window, cx);
-                        }))
-                        .child(if self.is_running { "Running…" } else { "Run (⌘↵)" }),
-                )
+                .when(waiting_prompt.is_none(), |el| {
+                    el.child(
+                        div()
+                            .id("code-live-run-cta")
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .bg(rgba(semantic_run_bg()))
+                            .hover(|s| s.bg(rgba(semantic_run_hover())))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgba(semantic_run_text()))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.run_current_flow(window, cx);
+                            }))
+                            .child(if self.is_running { "Running…" } else { "Run (⌘↵)" }),
+                    )
+                })
         };
 
         let logs_strip = self.last_run.as_ref().and_then(|res| {
@@ -13121,7 +13237,15 @@ impl FlowStudioView {
                                 .child("Hide"),
                         ),
                 )
-                .children(input_els)
+                .child(match focused_input_els {
+                    Some(els) => div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .children(els)
+                        .into_any_element(),
+                    None => self.inputs_view.clone().into_any_element(),
+                })
         });
 
         div()
@@ -13133,7 +13257,8 @@ impl FlowStudioView {
             .bg(rgba(bg_panel()))
             .child(header)
             .children(output_bar)
-            .children(err_banner)
+            .children(problems_strip)
+            .children(waiting_strip)
             .child(viewer_area)
             .children(logs_strip)
             .children(inputs_drawer)
@@ -13618,10 +13743,16 @@ impl Render for FlowStudioView {
                     .child(self.dock_area.clone()),
             )
             .child({
-                let status_dot = match &self.last_run {
-                    Some(r) if r.success => Some(semantic_ok()),
-                    Some(_) => Some(semantic_err()),
-                    None => None,
+                let status_dot = if !self.problems_view.read(cx).is_empty() {
+                    Some(semantic_err())
+                } else if self.workspace.waiting_prompt().is_some() {
+                    None
+                } else {
+                    match &self.last_run {
+                        Some(r) if r.success => Some(semantic_ok()),
+                        Some(_) => Some(semantic_err()),
+                        None => None,
+                    }
                 };
                 let kbd_hint = |key: &'static str, label: &'static str| {
                     div()
@@ -14284,5 +14415,18 @@ mod tests {
             revision: Some(1),
         });
         assert!(!workspace.is_dirty());
+
+        // Workspace-level waiting rule: unset required schematic input waits quietly without running.
+        assert_eq!(
+            workspace.waiting_prompt().as_deref(),
+            Some("Choose a schematic for value")
+        );
+        let run_events = workspace.dispatch(WorkspaceCommand::RequestRun);
+        assert!(
+            run_events
+                .iter()
+                .any(|e| matches!(e, flow_workspace::WorkspaceEvent::RunWaitingForInputs(_)))
+        );
+        assert!(workspace.all_problems().is_empty());
     }
 }

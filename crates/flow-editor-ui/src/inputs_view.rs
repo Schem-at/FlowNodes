@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use flow_editor_core::catalog::{PALETTE_PRESETS, catalog};
-use flow_editor_core::flow_doc::{FlowDocument, FlowField, FlowType, is_field_visible};
+use flow_editor_core::flow_doc::{
+    FlowDocument, FlowField, FlowType, InterfaceItem, is_field_visible,
+};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -53,6 +55,14 @@ pub enum FlowInputsEvent {
         node_id: String,
         field_name: String,
     },
+    /// User clicked the optional `"Edit"` action on an input row (e.g. website Inspector).
+    EditField {
+        node_id: String,
+    },
+    /// User clicked the optional `"Edit Group"` action on a section header.
+    EditSection {
+        section_id: String,
+    },
     ResetDefaults,
     SaveRequested,
     RunRequested,
@@ -62,12 +72,20 @@ pub enum FlowInputsEvent {
 pub struct FlowInputsOptions {
     pub icons: Arc<dyn IconProvider>,
     pub palette_override: Option<StudioPalette>,
+    /// Show the top header bar (`Inputs (N)`, Reset, Save, Run). Set to `false` when embedded
+    /// inside a host panel/drawer that already renders its own header chrome.
+    pub show_header: bool,
     /// Show the `"Inputs (N)"` title in the panel header. Set to `false` when embedded inside a
     /// dock tab that already displays the title (e.g. `panel-lib`'s `"Inputs (3)"` tab).
     pub show_title: bool,
     pub show_save_button: bool,
     pub show_run_button: bool,
     pub in_world_preview: bool,
+    /// Show subtle `"Edit"` / `"Edit Group"` buttons on fields and sections for host inspectors.
+    pub show_edit_buttons: bool,
+    /// When `true` (default), fills the parent (`size_full()`) with its own scroll container.
+    /// When `false`, expands vertically inside an outer scrollable panel.
+    pub embedded_scroll: bool,
 }
 
 impl Default for FlowInputsOptions {
@@ -75,10 +93,13 @@ impl Default for FlowInputsOptions {
         Self {
             icons: Arc::new(SwatchIconProvider),
             palette_override: None,
+            show_header: true,
             show_title: true,
             show_save_button: true,
             show_run_button: true,
             in_world_preview: false,
+            show_edit_buttons: false,
+            embedded_scroll: true,
         }
     }
 }
@@ -145,15 +166,19 @@ pub struct FlowInputsView {
     flow: FlowDocument,
     icons: Arc<dyn IconProvider>,
     palette_override: Option<StudioPalette>,
+    show_header: bool,
     show_title: bool,
     show_save_button: bool,
     show_run_button: bool,
     in_world_preview: bool,
+    show_edit_buttons: bool,
+    embedded_scroll: bool,
     dirty: bool,
     active_block_picker: Option<String>,
     block_search_input: Entity<InputState>,
     block_search_query: String,
     text_inputs: HashMap<String, Entity<InputState>>,
+    text_inputs_dirty: bool,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -190,15 +215,19 @@ impl FlowInputsView {
             flow,
             icons: options.icons,
             palette_override: options.palette_override,
+            show_header: options.show_header,
             show_title: options.show_title,
             show_save_button: options.show_save_button,
             show_run_button: options.show_run_button,
             in_world_preview: options.in_world_preview,
+            show_edit_buttons: options.show_edit_buttons,
+            embedded_scroll: options.embedded_scroll,
             dirty: false,
             active_block_picker: None,
             block_search_input,
             block_search_query: String::new(),
             text_inputs: HashMap::new(),
+            text_inputs_dirty: false,
             focus_handle: cx.focus_handle(),
             _subscriptions: vec![sub_blk],
         };
@@ -224,6 +253,54 @@ impl FlowInputsView {
 
     pub fn set_palette_override(&mut self, pal: Option<StudioPalette>, cx: &mut Context<Self>) {
         self.palette_override = pal;
+        cx.notify();
+    }
+
+    pub fn set_icon_provider(&mut self, icons: Arc<dyn IconProvider>, cx: &mut Context<Self>) {
+        self.icons = icons;
+        cx.notify();
+    }
+
+    pub fn set_embedded_scroll(&mut self, embedded_scroll: bool, cx: &mut Context<Self>) {
+        if self.embedded_scroll != embedded_scroll {
+            self.embedded_scroll = embedded_scroll;
+            cx.notify();
+        }
+    }
+
+    pub fn set_show_edit_buttons(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.show_edit_buttons != show {
+            self.show_edit_buttons = show;
+            cx.notify();
+        }
+    }
+
+    /// Sync document & dirty state directly from a shared [`flow_workspace::FlowWorkspace`].
+    pub fn sync_from_workspace(
+        &mut self,
+        ws: &flow_workspace::FlowWorkspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.flow = ws.document().clone();
+        self.dirty = ws.is_dirty();
+        self.active_block_picker = None;
+        self.sync_text_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// Sync document & dirty state from a shared [`flow_workspace::FlowWorkspace`] without
+    /// requiring a `&mut Window` (e.g. from debounced async tasks); text input controls refresh
+    /// automatically on the next render frame.
+    pub fn sync_from_workspace_deferred(
+        &mut self,
+        ws: &flow_workspace::FlowWorkspace,
+        cx: &mut Context<Self>,
+    ) {
+        self.flow = ws.document().clone();
+        self.dirty = ws.is_dirty();
+        self.active_block_picker = None;
+        self.text_inputs_dirty = true;
         cx.notify();
     }
 
@@ -287,6 +364,7 @@ impl FlowInputsView {
     }
 
     fn sync_text_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.text_inputs_dirty = false;
         self.text_inputs.clear();
         for node in &self.flow.nodes {
             if !node.is_field_node() {
@@ -376,7 +454,10 @@ impl FlowInputsView {
 }
 
 impl Render for FlowInputsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.text_inputs_dirty {
+            self.sync_text_inputs(window, cx);
+        }
         let pal = self
             .palette_override
             .unwrap_or_else(|| StudioPalette::from_gpui_theme(cx.theme()));
@@ -396,11 +477,12 @@ impl Render for FlowInputsView {
                 } else {
                     text_secondary()
                 };
-                let show_header = self.show_title
-                    || self.dirty
-                    || overridden_count > 0
-                    || self.show_save_button
-                    || self.show_run_button;
+                let show_header = self.show_header
+                    && (self.show_title
+                        || self.dirty
+                        || overridden_count > 0
+                        || self.show_save_button
+                        || self.show_run_button);
                 let header = show_header.then(|| {
                     div()
                         .h(px(if self.show_title { 34.0 } else { 30.0 }))
@@ -559,18 +641,9 @@ impl Render for FlowInputsView {
                         )
                 });
 
-                let mut body = div()
-                    .id("flow-inputs-scroll")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .p(px(10.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0));
-
+                let mut list_items: Vec<gpui::AnyElement> = Vec::new();
                 if rows.is_empty() {
-                    body = body.child(
+                    list_items.push(
                         div()
                             .p(px(14.0))
                             .rounded(px(6.0))
@@ -579,26 +652,133 @@ impl Render for FlowInputsView {
                             .border_color(rgba(border_subtle()))
                             .text_size(px(11.5))
                             .text_color(rgba(text_muted()))
-                            .child("This flow has no exposed input parameters."),
+                            .child("This flow has no exposed input parameters.")
+                            .into_any_element(),
                     );
                 } else {
-                    for (idx, row) in rows.into_iter().enumerate() {
-                        body = body.child(self.render_row(idx, row, cx));
+                    let mut by_id: HashMap<String, InputFieldRow> = rows
+                        .into_iter()
+                        .map(|r| (r.node_id.clone(), r))
+                        .collect();
+                    let iface = self.flow.normalized_interface();
+                    let mut row_idx = 0usize;
+
+                    for (sec_idx, item) in iface.inputs.iter().enumerate() {
+                        match item {
+                            InterfaceItem::Field(r) => {
+                                if let Some(row) = by_id.remove(&r.field) {
+                                    list_items.push(self.render_row(row_idx, row, cx));
+                                    row_idx += 1;
+                                }
+                            }
+                            InterfaceItem::Section { section } => {
+                                let mut members = Vec::new();
+                                for r in &section.items {
+                                    if let Some(row) = by_id.remove(&r.field) {
+                                        members.push(self.render_row(row_idx, row, cx));
+                                        row_idx += 1;
+                                    }
+                                }
+                                if !members.is_empty() {
+                                    let sec_id = section.id.clone();
+                                    let sec_label = section.label.to_uppercase();
+                                    list_items.push(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(rgba(text_muted()))
+                                                            .child(sec_label),
+                                                    )
+                                                    .when(self.show_edit_buttons, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "finp-edit-sec-{sec_idx}"
+                                                                )))
+                                                                .cursor_pointer()
+                                                                .text_size(px(10.0))
+                                                                .text_color(rgba(text_muted()))
+                                                                .hover(|s| {
+                                                                    s.text_color(rgba(text_primary()))
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |_this, _, _, cx| {
+                                                                        cx.emit(
+                                                                            FlowInputsEvent::EditSection {
+                                                                                section_id: sec_id
+                                                                                    .clone(),
+                                                                            },
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child("Edit Group"),
+                                                        )
+                                                    }),
+                                            )
+                                            .children(members)
+                                            .into_any_element(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    // Render any remaining visible field nodes not referenced by `interface`.
+                    for node in &self.flow.nodes {
+                        if let Some(row) = by_id.remove(&node.id) {
+                            list_items.push(self.render_row(row_idx, row, cx));
+                            row_idx += 1;
+                        }
                     }
                 }
 
-                div()
-                    .id("flow-inputs-view")
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .bg(rgba(bg_panel()))
-                    .font_family(FONT_SANS)
-                    .track_focus(&self.focus_handle)
-                    .capture_key_down(cx.listener(Self::on_capture_key_down))
-                    .children(header)
-                    .child(body)
+                if self.embedded_scroll {
+                    let body = div()
+                        .id("flow-inputs-scroll")
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_y_scroll()
+                        .p(px(10.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .children(list_items);
+
+                    div()
+                        .id("flow-inputs-view")
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .bg(rgba(bg_panel()))
+                        .font_family(FONT_SANS)
+                        .track_focus(&self.focus_handle)
+                        .capture_key_down(cx.listener(Self::on_capture_key_down))
+                        .children(header)
+                        .child(body)
+                } else {
+                    div()
+                        .id("flow-inputs-view")
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .font_family(FONT_SANS)
+                        .track_focus(&self.focus_handle)
+                        .capture_key_down(cx.listener(Self::on_capture_key_down))
+                        .children(header)
+                        .children(list_items)
+                }
             })
         })
     }
@@ -980,6 +1160,153 @@ impl FlowInputsView {
                     div().into_any_element()
                 }
             }
+            FlowType::Set {
+                options,
+                labels,
+                default,
+            } => {
+                let selected: Vec<String> = row
+                    .value
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .or_else(|| default.clone())
+                    .unwrap_or_default();
+                let mut chips = div().flex().flex_wrap().gap(px(4.0));
+                for (opt_ix, opt) in options.iter().enumerate() {
+                    let active = selected.iter().any(|s| s == opt);
+                    let display = labels
+                        .as_ref()
+                        .and_then(|m| m.get(opt).cloned())
+                        .unwrap_or_else(|| opt.clone());
+                    let nid_c = nid.clone();
+                    let fn_c = fname.clone();
+                    let opt_c = opt.clone();
+                    let cur_sel = selected.clone();
+                    chips = chips.child(
+                        div()
+                            .id(SharedString::from(format!("finp-set-{idx}-{opt_ix}")))
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .bg(rgba(if active {
+                                accent_invert_bg()
+                            } else {
+                                bg_surface()
+                            }))
+                            .border_1()
+                            .border_color(rgba(if active {
+                                border_active()
+                            } else {
+                                border_control()
+                            }))
+                            .text_size(px(11.0))
+                            .text_color(rgba(if active {
+                                accent_invert_text()
+                            } else {
+                                text_secondary()
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let mut next = cur_sel.clone();
+                                if let Some(pos) = next.iter().position(|s| s == &opt_c) {
+                                    next.remove(pos);
+                                } else {
+                                    next.push(opt_c.clone());
+                                }
+                                let arr: Vec<Value> = next.into_iter().map(Value::String).collect();
+                                this.apply_value(&nid_c, &fn_c, Value::Array(arr), cx);
+                            }))
+                            .child(display),
+                    );
+                }
+                chips.into_any_element()
+            }
+            FlowType::Vec3 { default, .. } => {
+                let coords: [f64; 3] = row
+                    .value
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .filter(|a| a.len() == 3)
+                    .map(|a| {
+                        [
+                            a[0].as_f64().unwrap_or(0.0),
+                            a[1].as_f64().unwrap_or(0.0),
+                            a[2].as_f64().unwrap_or(0.0),
+                        ]
+                    })
+                    .or(*default)
+                    .unwrap_or([0.0, 0.0, 0.0]);
+                let min_v = None;
+                let max_v = None;
+                let step_v = Some(1.0);
+                let int_v = Some(true);
+                let mut axis_row = div().flex().items_center().gap(px(4.0));
+                for (axis_ix, axis_lbl) in ["X", "Y", "Z"].iter().enumerate() {
+                    let v = coords[axis_ix];
+                    let formatted = if int_v.unwrap_or(false) {
+                        format!("{}", v.round() as i64)
+                    } else {
+                        format!("{v:.1}")
+                            .trim_end_matches('0')
+                            .trim_end_matches('.')
+                            .to_owned()
+                    };
+                    let nid_dec = nid.clone();
+                    let fn_dec = fname.clone();
+                    let nid_inc = nid.clone();
+                    let fn_inc = fname.clone();
+                    axis_row = axis_row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(step_btn(
+                                format!("finp-vec-{idx}-{axis_ix}-dec"),
+                                "−",
+                                cx.listener(move |this, _, _, cx| {
+                                    let mut next = coords;
+                                    let nv = step_number_value(v, -1.0, min_v, max_v, step_v, int_v);
+                                    next[axis_ix] = nv.as_f64().unwrap_or(v);
+                                    this.apply_value(&nid_dec, &fn_dec, json!(next), cx);
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h(px(24.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgba(bg_inset()))
+                                    .border_1()
+                                    .border_color(rgba(border_subtle()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.5))
+                                    .text_color(rgba(text_primary()))
+                                    .child(format!("{axis_lbl}:{formatted}")),
+                            )
+                            .child(step_btn(
+                                format!("finp-vec-{idx}-{axis_ix}-inc"),
+                                "+",
+                                cx.listener(move |this, _, _, cx| {
+                                    let mut next = coords;
+                                    let nv = step_number_value(v, 1.0, min_v, max_v, step_v, int_v);
+                                    next[axis_ix] = nv.as_f64().unwrap_or(v);
+                                    this.apply_value(&nid_inc, &fn_inc, json!(next), cx);
+                                }),
+                            )),
+                    );
+                }
+                axis_row.into_any_element()
+            }
             FlowType::Schematic { .. } | FlowType::Image { .. } | FlowType::File { .. } => {
                 let (btn_label, accept_exts): (&'static str, Vec<String>) =
                     match &row.field.field_type {
@@ -1162,10 +1489,33 @@ impl FlowInputsView {
                     )
                     .child(
                         div()
-                            .font_family(FONT_MONO)
-                            .text_size(px(9.5))
-                            .text_color(rgba(text_muted()))
-                            .child(row.field.field_type.display_name()),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(self.show_edit_buttons, |el| {
+                                let nid_edit = nid.clone();
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!("finp-edit-{idx}")))
+                                        .cursor_pointer()
+                                        .text_size(px(10.0))
+                                        .text_color(rgba(text_muted()))
+                                        .hover(|s| s.text_color(rgba(text_primary())))
+                                        .on_click(cx.listener(move |_this, _, _, cx| {
+                                            cx.emit(FlowInputsEvent::EditField {
+                                                node_id: nid_edit.clone(),
+                                            });
+                                        }))
+                                        .child("Edit"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(9.5))
+                                    .text_color(rgba(text_muted()))
+                                    .child(row.field.field_type.display_name()),
+                            ),
                     ),
             )
             .when_some(desc.filter(|d| !d.trim().is_empty()), |el, d| {

@@ -32,6 +32,6 @@ pub use syntax::{
     sync_script_inputs_if_valid,
 };
 pub use workspace::{
-    FlowWorkspace, JumpTarget, WorkspaceCommand, WorkspaceEvent, WorkspaceGenerations,
-    WorkspaceInputSummary, first_code_node_id, synthetic_ts_document,
+    FlowWorkspace, JumpTarget, MissingRequiredInput, WorkspaceCommand, WorkspaceEvent,
+    WorkspaceGenerations, WorkspaceInputSummary, first_code_node_id, synthetic_ts_document,
 };

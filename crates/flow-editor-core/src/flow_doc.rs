@@ -1902,6 +1902,7 @@ pub struct DeclaredScriptInput {
     pub label: Option<String>,
     pub description: Option<String>,
     pub field_type: FlowType,
+    pub required: Option<bool>,
     pub is_file_node: bool,
 }
 
@@ -2126,6 +2127,9 @@ fn build_declared_input(method: &str, name: String, args: &[&str]) -> DeclaredSc
     let description = opts
         .get("description")
         .and_then(|v| parse_js_string_literal(v));
+    let required = opts
+        .get("required")
+        .and_then(|v| parse_js_bool_literal(v));
 
     let is_whole = |v: f64| (v - v.round()).abs() < 1e-6;
 
@@ -2347,6 +2351,7 @@ fn build_declared_input(method: &str, name: String, args: &[&str]) -> DeclaredSc
         label,
         description,
         field_type,
+        required,
         is_file_node,
     }
 }
@@ -2673,9 +2678,9 @@ pub fn sync_script_inputs_from_source(
                 label,
                 description,
                 field_type: decl.field_type.clone(),
-                required: prev_field
-                    .as_ref()
-                    .and_then(|f| f.required)
+                required: decl
+                    .required
+                    .or_else(|| prev_field.as_ref().and_then(|f| f.required))
                     .or(Some(true)),
                 advanced: prev_field.as_ref().and_then(|f| f.advanced),
                 width: prev_field.as_ref().and_then(|f| f.width.clone()),
@@ -2747,7 +2752,7 @@ pub fn sync_script_inputs_from_source(
                     .or_else(|| Some(title_case_field_name(&decl.name))),
                 description: decl.description.clone(),
                 field_type: decl.field_type.clone(),
-                required: Some(true),
+                required: decl.required.or(Some(true)),
                 advanced: None,
                 width: None,
                 widget: None,

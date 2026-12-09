@@ -573,3 +573,96 @@ fn reloads_server_persisted_flow_json_with_null_id_and_schematic_file_input() {
             .contains("input.schematic(\"value\")")
     );
 }
+
+#[test]
+fn unset_required_input_waits_quietly_without_running_or_reporting_errors() {
+    let mut session = WorkspaceSession::with_fakes();
+    session.store.insert(stored_flow_json(
+        "flow-wait",
+        "Lantern Pillar",
+        &starter_pillar_json(),
+    ));
+    session.open("flow-wait").unwrap();
+
+    // Edit code to require a schematic input with nothing chosen yet.
+    session.dispatch(WorkspaceCommand::EditCode {
+        node_id: None,
+        source: [
+            "const value = input.schematic(\"value\");",
+            "const b = Build.create(\"Wrapper\");",
+            "if (value) b.paste(value, 0, 0, 0);",
+            "return { schematic: b };",
+        ]
+        .join("\n"),
+        sync_now: true,
+    });
+
+    let missing = session.workspace.missing_required_inputs();
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].name, "value");
+    assert_eq!(missing[0].prompt, "Choose a schematic for value");
+    assert_eq!(
+        session.workspace.waiting_prompt().as_deref(),
+        Some("Choose a schematic for value")
+    );
+
+    // Requesting a run must NOT call the runner and must NOT produce any red error / problem.
+    let events = session.dispatch(WorkspaceCommand::RequestRun);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, WorkspaceEvent::RunWaitingForInputs(m) if m.len() == 1)),
+        "expected RunWaitingForInputs event, got {events:?}"
+    );
+    assert!(
+        session.runner.requests.is_empty(),
+        "runner must not be called while a required input is unset"
+    );
+    assert!(
+        session.workspace.all_problems().is_empty(),
+        "unset required input must not appear as a red error problem"
+    );
+    assert_eq!(session.workspace.run_status, RunStatus::Idle);
+
+    // Once the user picks a schematic file, waiting clears and RequestRun runs normally.
+    let node_id = missing[0].node_id.clone();
+    session.dispatch(WorkspaceCommand::SetInputFile {
+        node_id,
+        file_path: Some("castle.litematic".into()),
+    });
+    assert!(session.workspace.missing_required_inputs().is_empty());
+    assert_eq!(session.workspace.waiting_prompt(), None);
+
+    session.dispatch(WorkspaceCommand::RequestRun);
+    assert_eq!(session.runner.requests.len(), 1);
+    assert!(matches!(
+        session.workspace.run_status,
+        RunStatus::Succeeded { .. }
+    ));
+}
+
+#[test]
+fn optional_unset_schematic_input_does_not_block_run() {
+    let mut session = WorkspaceSession::with_fakes();
+    session.store.insert(stored_flow_json(
+        "flow-opt",
+        "Lantern Pillar",
+        &starter_pillar_json(),
+    ));
+    session.open("flow-opt").unwrap();
+
+    session.dispatch(WorkspaceCommand::EditCode {
+        node_id: None,
+        source: [
+            "const value = input.schematic(\"value\", { required: false });",
+            "return { schematic: Build.create(\"Wrapper\") };",
+        ]
+        .join("\n"),
+        sync_now: true,
+    });
+
+    assert!(session.workspace.missing_required_inputs().is_empty());
+    assert_eq!(session.workspace.waiting_prompt(), None);
+    session.dispatch(WorkspaceCommand::RequestRun);
+    assert_eq!(session.runner.requests.len(), 1);
+}
