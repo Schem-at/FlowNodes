@@ -27,7 +27,7 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{ActiveTheme as _, Sizable as _};
-use gpui_graph::{GraphCanvasEvent, GraphCanvasView, GraphHooks, NodeId, Vec2};
+use gpui_graph::{GraphCanvasEvent, GraphCanvasView, GraphHooks, InitialFrameAnchor, NodeId, Vec2};
 use serde_json::Value;
 
 use crate::icon_provider::{IconProvider, SwatchIconProvider, with_icon_provider};
@@ -38,11 +38,10 @@ use crate::projection::{
     project_flow_to_graph_with_run, sync_graph_to_flow,
 };
 use crate::theme::{
-    FONT_MONO, FONT_SANS, StudioPalette, accent_ink, accent_invert_bg, accent_invert_text,
-    accent_soft, bg_inset, bg_overlay, bg_panel, bg_surface, bg_surface_hover, border_active,
-    border_control, border_strong, border_subtle, semantic_err_text, semantic_modified,
-    semantic_run_bg, semantic_run_hover, semantic_run_text, text_muted, text_primary,
-    text_secondary, with_palette,
+    FONT_MONO, FONT_SANS, StudioPalette, accent_ink, accent_soft, bg_inset, bg_overlay, bg_panel,
+    bg_surface, bg_surface_hover, border_active, border_control, border_strong, border_subtle,
+    semantic_err_text, semantic_modified, semantic_run_bg, semantic_run_hover, semantic_run_text,
+    text_muted, text_primary, text_secondary, with_palette,
 };
 
 /// Events emitted by [`FlowGraphView`] for the host (connector, `panel-lib`, or `flow-studio`).
@@ -155,6 +154,9 @@ impl FlowGraphView {
             let mut view = GraphCanvasView::new(graph, cx);
             view.theme.font_family = Some(FONT_SANS.into());
             view.theme.mono_font_family = Some(FONT_MONO.into());
+            // Default to a readable 80% zoom centered vertically on the output end so compact
+            // in-game docks open directly on readable build/output nodes; Fit still shows all.
+            view.set_initial_framing(0.80, InitialFrameAnchor::End);
             view.set_hooks(hooks);
             view.set_body_renderer(body_renderer);
             view.set_section_row_renderer(section_row_renderer);
@@ -1355,8 +1357,9 @@ fn graph_toolbar_btn(
     active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
+    // Active toggles use a quiet tinted/bordered state so orange Run stays the sole primary CTA.
     let fg = if active {
-        accent_invert_text()
+        accent_ink()
     } else {
         text_secondary()
     };
@@ -1369,13 +1372,13 @@ fn graph_toolbar_btn(
         .rounded(px(5.0))
         .cursor_pointer()
         .bg(rgba(if active {
-            accent_invert_bg()
+            accent_soft()
         } else {
             bg_surface()
         }))
         .border_1()
         .border_color(rgba(if active {
-            border_active()
+            border_strong()
         } else {
             border_control()
         }))
@@ -1391,6 +1394,11 @@ fn graph_toolbar_btn(
         .items_center()
         .gap(px(4.0))
         .text_size(px(11.0))
+        .font_weight(if active {
+            gpui::FontWeight::MEDIUM
+        } else {
+            gpui::FontWeight::NORMAL
+        })
         .text_color(rgba(fg))
         .on_click(on_click)
         .when(show_icon, |el| el.child(icon(ic, 11.5, fg)))

@@ -9,7 +9,7 @@ pub mod theme;
 
 pub use canvas::{GraphCanvasEvent, GraphCanvasView};
 pub use commands::{CommandStack, GraphCommand};
-pub use geometry::{CubicBezier, Rect, Vec2, Viewport};
+pub use geometry::{CubicBezier, InitialFrameAnchor, Rect, Vec2, Viewport};
 pub use hooks::{
     CanConnectFn, CopyPasteHook, GraphHooks, HighlightSpan, NodeBodyRenderer, SectionRowRenderer,
     SyntaxHighlighter,

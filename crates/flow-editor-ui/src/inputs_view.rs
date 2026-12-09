@@ -50,6 +50,9 @@ pub enum FlowInputsEvent {
 pub struct FlowInputsOptions {
     pub icons: Arc<dyn IconProvider>,
     pub palette_override: Option<StudioPalette>,
+    /// Show the `"Inputs (N)"` title in the panel header. Set to `false` when embedded inside a
+    /// dock tab that already displays the title (e.g. `panel-lib`'s `"Inputs (3)"` tab).
+    pub show_title: bool,
     pub show_save_button: bool,
     pub show_run_button: bool,
     pub in_world_preview: bool,
@@ -60,6 +63,7 @@ impl Default for FlowInputsOptions {
         Self {
             icons: Arc::new(SwatchIconProvider),
             palette_override: None,
+            show_title: true,
             show_save_button: true,
             show_run_button: true,
             in_world_preview: false,
@@ -127,6 +131,7 @@ pub struct FlowInputsView {
     flow: FlowDocument,
     icons: Arc<dyn IconProvider>,
     palette_override: Option<StudioPalette>,
+    show_title: bool,
     show_save_button: bool,
     show_run_button: bool,
     in_world_preview: bool,
@@ -171,6 +176,7 @@ impl FlowInputsView {
             flow,
             icons: options.icons,
             palette_override: options.palette_override,
+            show_title: options.show_title,
             show_save_button: options.show_save_button,
             show_run_button: options.show_run_button,
             in_world_preview: options.in_world_preview,
@@ -215,6 +221,14 @@ impl FlowInputsView {
     pub fn set_dirty(&mut self, dirty: bool, cx: &mut Context<Self>) {
         if self.dirty != dirty {
             self.dirty = dirty;
+            cx.notify();
+        }
+    }
+
+    /// Show or hide the `"Inputs (N)"` header title (useful when a host dock tab already shows it).
+    pub fn set_show_title(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.show_title != show {
+            self.show_title = show;
             cx.notify();
         }
     }
@@ -329,151 +343,168 @@ impl Render for FlowInputsView {
                 } else {
                     text_secondary()
                 };
-                let header = div()
-                    .h(px(34.0))
-                    .px(px(10.0))
-                    .flex_shrink_0()
-                    .bg(rgba(bg_panel()))
-                    .border_b_1()
-                    .border_color(rgba(border_subtle()))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .min_w_0()
-                            .when(has_icons, |el| {
-                                el.child(icon(StudioIcon::Sliders, 12.5, text_secondary()))
-                            })
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgba(text_primary()))
-                                    .truncate()
-                                    .child(format!("Inputs ({})", rows.len())),
-                            )
-                            .when(self.dirty, |el| {
-                                el.child(
-                                    div()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .flex_shrink_0()
-                                        .rounded_full()
-                                        .bg(rgba(semantic_modified())),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .flex_shrink_0()
-                            .when(overridden_count > 0, |el| {
-                                el.child(
-                                    div()
-                                        .id("flow-inputs-reset")
-                                        .h(px(22.0))
-                                        .px(px(6.0))
-                                        .rounded(px(4.0))
-                                        .cursor_pointer()
-                                        .bg(rgba(bg_surface()))
-                                        .border_1()
-                                        .border_color(rgba(border_control()))
-                                        .hover(|s| s.bg(rgba(bg_surface_hover())))
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(10.5))
-                                        .text_color(rgba(text_secondary()))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.reset_all_defaults(window, cx);
-                                        }))
-                                        .child("Reset"),
-                                )
-                            })
-                            .when(self.show_save_button, |el| {
-                                el.child(
-                                    div()
-                                        .id("flow-inputs-save")
-                                        .h(px(24.0))
-                                        .px(px(6.0))
-                                        .rounded(px(5.0))
-                                        .cursor_pointer()
-                                        .bg(rgba(bg_surface()))
-                                        .border_1()
-                                        .border_color(rgba(if self.dirty {
-                                            border_strong()
-                                        } else {
-                                            border_control()
-                                        }))
-                                        .hover(|s| {
-                                            s.bg(rgba(bg_surface_hover()))
-                                                .text_color(rgba(text_primary()))
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .text_size(px(10.5))
-                                        .font_weight(if self.dirty {
-                                            gpui::FontWeight::MEDIUM
-                                        } else {
-                                            gpui::FontWeight::NORMAL
-                                        })
-                                        .text_color(rgba(save_fg))
-                                        .on_click(cx.listener(|_this, _, _, cx| {
-                                            cx.emit(FlowInputsEvent::SaveRequested);
-                                        }))
-                                        .when(self.dirty, |el| {
-                                            el.child(
-                                                div()
-                                                    .w(px(5.0))
-                                                    .h(px(5.0))
-                                                    .flex_shrink_0()
-                                                    .rounded_full()
-                                                    .bg(rgba(semantic_modified())),
-                                            )
-                                        })
-                                        .when(has_icons, |el| {
-                                            el.child(icon(StudioIcon::Save, 10.5, save_fg))
-                                        })
-                                        .child("Save"),
-                                )
-                            })
-                            .when(self.show_run_button, |el| {
-                                el.child(
-                                    div()
-                                        .id("flow-inputs-run")
-                                        .h(px(24.0))
-                                        .px(px(7.0))
-                                        .rounded(px(5.0))
-                                        .cursor_pointer()
-                                        .bg(rgba(semantic_run_bg()))
-                                        .hover(|s| s.bg(rgba(semantic_run_hover())))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .text_size(px(11.0))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(rgba(semantic_run_text()))
-                                        .on_click(cx.listener(|_this, _, _, cx| {
-                                            cx.emit(FlowInputsEvent::RunRequested);
-                                        }))
-                                        .when(has_icons, |el| {
-                                            el.child(icon(
-                                                StudioIcon::Play,
-                                                10.0,
-                                                semantic_run_text(),
-                                            ))
-                                        })
-                                        .child(run_label),
-                                )
-                            }),
-                    );
+                let show_header = self.show_title
+                    || self.dirty
+                    || overridden_count > 0
+                    || self.show_save_button
+                    || self.show_run_button;
+                let header = show_header.then(|| {
+                    div()
+                        .h(px(if self.show_title { 34.0 } else { 30.0 }))
+                        .px(px(10.0))
+                        .flex_shrink_0()
+                        .bg(rgba(bg_panel()))
+                        .border_b_1()
+                        .border_color(rgba(border_subtle()))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .min_w_0()
+                                .when(self.show_title && has_icons, |el| {
+                                    el.child(icon(StudioIcon::Sliders, 12.5, text_secondary()))
+                                })
+                                .when(self.show_title, |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgba(text_primary()))
+                                            .truncate()
+                                            .child(format!("Inputs ({})", rows.len())),
+                                    )
+                                })
+                                .when(self.dirty, |el| {
+                                    el.child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(rgba(semantic_modified())),
+                                    )
+                                })
+                                .when(!self.show_title && self.dirty, |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgba(text_muted()))
+                                            .child("Unsaved"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .flex_shrink_0()
+                                .when(overridden_count > 0, |el| {
+                                    el.child(
+                                        div()
+                                            .id("flow-inputs-reset")
+                                            .h(px(22.0))
+                                            .px(px(6.0))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .bg(rgba(bg_surface()))
+                                            .border_1()
+                                            .border_color(rgba(border_control()))
+                                            .hover(|s| s.bg(rgba(bg_surface_hover())))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(10.5))
+                                            .text_color(rgba(text_secondary()))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.reset_all_defaults(window, cx);
+                                            }))
+                                            .child("Reset"),
+                                    )
+                                })
+                                .when(self.show_save_button, |el| {
+                                    el.child(
+                                        div()
+                                            .id("flow-inputs-save")
+                                            .h(px(24.0))
+                                            .px(px(6.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .bg(rgba(bg_surface()))
+                                            .border_1()
+                                            .border_color(rgba(if self.dirty {
+                                                border_strong()
+                                            } else {
+                                                border_control()
+                                            }))
+                                            .hover(|s| {
+                                                s.bg(rgba(bg_surface_hover()))
+                                                    .text_color(rgba(text_primary()))
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .text_size(px(10.5))
+                                            .font_weight(if self.dirty {
+                                                gpui::FontWeight::MEDIUM
+                                            } else {
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .text_color(rgba(save_fg))
+                                            .on_click(cx.listener(|_this, _, _, cx| {
+                                                cx.emit(FlowInputsEvent::SaveRequested);
+                                            }))
+                                            .when(self.dirty, |el| {
+                                                el.child(
+                                                    div()
+                                                        .w(px(5.0))
+                                                        .h(px(5.0))
+                                                        .flex_shrink_0()
+                                                        .rounded_full()
+                                                        .bg(rgba(semantic_modified())),
+                                                )
+                                            })
+                                            .when(has_icons, |el| {
+                                                el.child(icon(StudioIcon::Save, 10.5, save_fg))
+                                            })
+                                            .child("Save"),
+                                    )
+                                })
+                                .when(self.show_run_button, |el| {
+                                    el.child(
+                                        div()
+                                            .id("flow-inputs-run")
+                                            .h(px(24.0))
+                                            .px(px(7.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .bg(rgba(semantic_run_bg()))
+                                            .hover(|s| s.bg(rgba(semantic_run_hover())))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .text_size(px(11.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgba(semantic_run_text()))
+                                            .on_click(cx.listener(|_this, _, _, cx| {
+                                                cx.emit(FlowInputsEvent::RunRequested);
+                                            }))
+                                            .when(has_icons, |el| {
+                                                el.child(icon(
+                                                    StudioIcon::Play,
+                                                    10.0,
+                                                    semantic_run_text(),
+                                                ))
+                                            })
+                                            .child(run_label),
+                                    )
+                                }),
+                        )
+                });
 
                 let mut body = div()
                     .id("flow-inputs-scroll")
@@ -513,7 +544,7 @@ impl Render for FlowInputsView {
                     .font_family(FONT_SANS)
                     .track_focus(&self.focus_handle)
                     .capture_key_down(cx.listener(Self::on_capture_key_down))
-                    .child(header)
+                    .children(header)
                     .child(body)
             })
         })

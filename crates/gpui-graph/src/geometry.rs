@@ -152,6 +152,17 @@ impl Rect {
     }
 }
 
+/// Horizontal edge anchored when an opened graph is wider than the canvas at `min_readable_zoom`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InitialFrameAnchor {
+    /// Anchor the left (input/start) edge at padding.
+    #[default]
+    Start,
+    /// Anchor the right (output/end) edge at padding, centered vertically, so compact panels
+    /// open directly on the output and final build nodes while upstream nodes pan off-left.
+    End,
+}
+
 /// Camera / viewport transform between graph world coordinates and canvas-local pixels.
 ///
 /// Mapping: `screen = world * zoom + pan`
@@ -223,6 +234,30 @@ impl Viewport {
         padding: f32,
         min_readable_zoom: f32,
     ) {
+        self.frame_for_reading_aligned(
+            world_bounds,
+            canvas_w,
+            canvas_h,
+            padding,
+            min_readable_zoom,
+            InitialFrameAnchor::Start,
+            None,
+        );
+    }
+
+    /// Frame a graph for reading with a configurable horizontal anchor (`Start` or `End`) and an
+    /// optional vertical focus coordinate (used when centering the output end vertically).
+    #[allow(clippy::too_many_arguments)]
+    pub fn frame_for_reading_aligned(
+        &mut self,
+        world_bounds: Rect,
+        canvas_w: f32,
+        canvas_h: f32,
+        padding: f32,
+        min_readable_zoom: f32,
+        anchor: InitialFrameAnchor,
+        vertical_focus_y: Option<f32>,
+    ) {
         if canvas_w <= padding * 2.0 || canvas_h <= padding * 2.0 {
             return;
         }
@@ -237,12 +272,22 @@ impl Viewport {
         self.zoom = zoom;
         let center = world_bounds.center();
         let x = if bw * zoom > avail_w {
-            padding - world_bounds.x * zoom
+            match anchor {
+                InitialFrameAnchor::Start => padding - world_bounds.x * zoom,
+                InitialFrameAnchor::End => {
+                    (canvas_w - padding) - (world_bounds.x + world_bounds.w) * zoom
+                }
+            }
         } else {
             canvas_w * 0.5 - center.x * zoom
         };
-        let y = if bh * zoom > avail_h {
-            padding - world_bounds.y * zoom
+        let y = if let Some(focus_y) = vertical_focus_y {
+            canvas_h * 0.5 - focus_y * zoom
+        } else if bh * zoom > avail_h {
+            match anchor {
+                InitialFrameAnchor::Start => padding - world_bounds.y * zoom,
+                InitialFrameAnchor::End => canvas_h * 0.5 - center.y * zoom,
+            }
         } else {
             canvas_h * 0.5 - center.y * zoom
         };
@@ -439,5 +484,29 @@ mod tests {
         let after = viewport.screen_to_world(cursor);
 
         assert!((before.x - after.x).abs() < 0.01 && (before.y - after.y).abs() < 0.01);
+    }
+
+    #[test]
+    fn compact_panel_opens_readable_centered_on_output_end() {
+        let mut viewport = Viewport::default();
+        // 6-node Watchtower-sized graph (~1200 x 380) in a 540 x 620 720p right dock.
+        let bounds = Rect::new(20.0, 40.0, 1200.0, 380.0);
+        viewport.frame_for_reading_aligned(
+            bounds,
+            540.0,
+            620.0,
+            44.0,
+            0.80,
+            InitialFrameAnchor::End,
+            None,
+        );
+
+        assert!((viewport.zoom - 0.80).abs() < 1e-4);
+        // Right (output) edge sits cleanly at canvas_w - padding (496 px), upstream pans off-left.
+        let right_edge_screen = viewport.world_to_screen(Vec2::new(bounds.x + bounds.w, 0.0)).x;
+        assert!((right_edge_screen - (540.0 - 44.0)).abs() < 0.01);
+        // Vertically dead-centered in the 620 px canvas (310 px).
+        let mid_y_screen = viewport.world_to_screen(Vec2::new(0.0, bounds.center().y)).y;
+        assert!((mid_y_screen - 310.0).abs() < 0.01);
     }
 }

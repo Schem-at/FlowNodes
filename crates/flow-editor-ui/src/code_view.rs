@@ -65,12 +65,11 @@ use crate::palette_composer::{
 use crate::preview_provider::{NoopPreviewProvider, PreviewProvider};
 use crate::reference_view::{FlowReferenceEvent, FlowReferenceView};
 use crate::theme::{
-    FONT_MONO, FONT_SANS, StudioPalette, accent_ink, accent_invert_bg, accent_invert_text,
-    accent_soft, bg_app, bg_inset, bg_overlay, bg_panel, bg_surface, bg_surface_hover,
-    border_active, border_control, border_strong, border_subtle, current_palette, semantic_err,
-    semantic_err_bg, semantic_err_border, semantic_err_text, semantic_modified, semantic_ok,
-    semantic_run_bg, semantic_run_hover, semantic_run_text, semantic_warn, text_muted,
-    text_primary, text_secondary, with_palette,
+    FONT_MONO, FONT_SANS, StudioPalette, accent_ink, accent_soft, bg_app, bg_inset, bg_overlay,
+    bg_panel, bg_surface, bg_surface_hover, border_active, border_control, border_strong,
+    border_subtle, current_palette, semantic_err, semantic_err_bg, semantic_err_border,
+    semantic_err_text, semantic_modified, semantic_ok, semantic_run_bg, semantic_run_hover,
+    semantic_run_text, semantic_warn, text_muted, text_primary, text_secondary, with_palette,
 };
 
 /// Configuration passed by the host when constructing [`FlowCodeEditorView`].
@@ -2452,8 +2451,9 @@ fn toolbar_btn(
     active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
+    // Active toggles (Wrap, Docs) use a quiet tinted/bordered state so orange Run stays primary.
     let fg = if active {
-        accent_invert_text()
+        accent_ink()
     } else {
         text_secondary()
     };
@@ -2466,13 +2466,13 @@ fn toolbar_btn(
         .rounded(px(5.0))
         .cursor_pointer()
         .bg(rgba(if active {
-            accent_invert_bg()
+            accent_soft()
         } else {
             bg_surface()
         }))
         .border_1()
         .border_color(rgba(if active {
-            border_active()
+            border_strong()
         } else {
             border_control()
         }))
@@ -2488,6 +2488,11 @@ fn toolbar_btn(
         .items_center()
         .gap(px(4.0))
         .text_size(px(11.0))
+        .font_weight(if active {
+            gpui::FontWeight::MEDIUM
+        } else {
+            gpui::FontWeight::NORMAL
+        })
         .text_color(rgba(fg))
         .on_click(on_click)
         .when(show_icon, |el| el.child(icon(ic, 11.5, fg)))

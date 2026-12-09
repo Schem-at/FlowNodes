@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::commands::{CommandStack, GraphCommand};
-use crate::geometry::{CubicBezier, Rect, Vec2, Viewport};
+use crate::geometry::{CubicBezier, InitialFrameAnchor, Rect, Vec2, Viewport};
 use crate::hooks::{GraphHooks, NodeBodyRenderer, SectionRowRenderer};
 use crate::ids::{EdgeId, FrameId, NodeId};
 use crate::input::{self, WheelDevice};
@@ -117,6 +117,8 @@ pub struct GraphCanvasView {
     /// Canvas size the view was last framed for on its own. Until the user moves the view, a
     /// change of size (panels settling, a split opening) frames it again.
     auto_framed_for: Option<(f32, f32)>,
+    initial_min_readable_zoom: f32,
+    initial_frame_anchor: InitialFrameAnchor,
     space_panning: bool,
     pub pan_mode: bool,
 }
@@ -151,9 +153,18 @@ impl GraphCanvasView {
             clipboard_fallback: None,
             needs_initial_fit: true,
             auto_framed_for: None,
+            initial_min_readable_zoom: MIN_READABLE_ZOOM,
+            initial_frame_anchor: InitialFrameAnchor::Start,
             space_panning: false,
             pan_mode: false,
         }
+    }
+
+    /// Configure the minimum readable zoom and horizontal edge anchor used when opening or
+    /// replacing a graph (`set_graph(..., true, cx)`). Does not affect `fit_to_content()`.
+    pub fn set_initial_framing(&mut self, min_readable_zoom: f32, anchor: InitialFrameAnchor) {
+        self.initial_min_readable_zoom = min_readable_zoom.clamp(self.viewport.min_zoom, 1.0);
+        self.initial_frame_anchor = anchor;
     }
 
     pub fn set_pan_mode(&mut self, pan: bool, cx: &mut Context<Self>) {
@@ -260,13 +271,48 @@ impl GraphCanvasView {
         self.needs_initial_fit = false;
     }
 
-    /// Frame a graph that was just opened: everything if it stays legible, otherwise its start.
+    /// Frame a graph that was just opened: everything if it stays legible, otherwise its configured
+    /// reading edge (`Start` or `End`) at `initial_min_readable_zoom`, centered vertically.
     fn frame_for_reading(&mut self) {
         if let Some((w, h)) = self.canvas_size()
             && let Some(content) = self.graph.content_bounds()
         {
-            self.viewport
-                .frame_for_reading(content, w, h, FRAME_PADDING, MIN_READABLE_ZOOM);
+            let focus_y = if self.initial_frame_anchor == InitialFrameAnchor::End {
+                // When focusing the output end on a narrow panel, center vertically on the
+                // nodes visible in that rightmost viewport slice so output/build nodes sit
+                // right in the vertical middle even if upstream inputs are offset vertically.
+                let min_z = self.initial_min_readable_zoom;
+                let avail_w = (w - FRAME_PADDING * 2.0).max(1.0);
+                let avail_h = (h - FRAME_PADDING * 2.0).max(1.0);
+                let fit = (avail_w / content.w.max(1.0)).min(avail_h / content.h.max(1.0));
+                let zoom = fit
+                    .clamp(min_z, 1.0)
+                    .clamp(self.viewport.min_zoom, self.viewport.max_zoom);
+                let slice_right = content.x + content.w;
+                let slice_left = slice_right - avail_w / zoom;
+                let mut acc: Option<Rect> = None;
+                for node in self.graph.nodes.values() {
+                    let b = node.bounds();
+                    if b.x + b.w >= slice_left {
+                        acc = Some(match acc {
+                            Some(prev) => prev.union(b),
+                            None => b,
+                        });
+                    }
+                }
+                acc.map(|r| r.center().y)
+            } else {
+                None
+            };
+            self.viewport.frame_for_reading_aligned(
+                content,
+                w,
+                h,
+                FRAME_PADDING,
+                self.initial_min_readable_zoom,
+                self.initial_frame_anchor,
+                focus_y,
+            );
             self.needs_initial_fit = false;
             self.auto_framed_for = Some((w, h));
         }
