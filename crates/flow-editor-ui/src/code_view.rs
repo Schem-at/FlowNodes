@@ -12,6 +12,7 @@
 //!   pills & quick-pickers, Format, searchable Reference drawer (`F1` / `Cmd+K`), Save (`Cmd/Ctrl+S`),
 //!   and Run (`Cmd/Ctrl+Enter`) wired through [`FlowEditorHost`].
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -26,9 +27,9 @@ use flow_editor_core::snippets::{FLOW_SNIPPETS, SnippetSession, expand_snippet_t
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Point, Pixels, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
-    rgba,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Point, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div,
+    px, rgba,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::highlighter::{Diagnostic, DiagnosticSeverity};
@@ -144,6 +145,7 @@ pub struct FlowCodeEditorView {
 
     font_size: f32,
     soft_wrap: bool,
+    header_width: Rc<Cell<f32>>,
     last_snapshot: String,
     suppress_sync: bool,
 
@@ -300,6 +302,7 @@ impl FlowCodeEditorView {
             status_note: None,
             font_size: options.font_size.clamp(10.0, 22.0),
             soft_wrap: options.soft_wrap,
+            header_width: Rc::new(Cell::new(0.0)),
             last_snapshot: doc.source,
             suppress_sync: false,
             focus_handle: cx.focus_handle(),
@@ -361,10 +364,38 @@ impl FlowCodeEditorView {
         self.dirty
     }
 
+    pub fn is_reference_open(&self) -> bool {
+        self.reference_open
+    }
+
+    /// Update the status bar note shown in the footer (pass `None` to restore shortcut hints).
+    pub fn set_status_note(&mut self, note: Option<String>, cx: &mut Context<Self>) {
+        self.status_note = note;
+        cx.notify();
+    }
+
+    /// Mark the current editor buffer as saved (for synchronous hosts or when the async host
+    /// confirms the latest buffer has been persisted).
     pub fn mark_saved(&mut self, cx: &mut Context<Self>) {
-        self.saved_source = self.source(cx);
-        self.dirty = false;
+        let current = self.source(cx);
+        self.mark_saved_source(current, cx);
+    }
+
+    /// Confirm an asynchronous save of `saved_source`. If the user kept typing while the write
+    /// was in flight, `dirty` stays `true` until the newer edits are saved too.
+    pub fn mark_saved_source(&mut self, saved_source: String, cx: &mut Context<Self>) {
+        let current = self.source(cx);
+        self.saved_source = saved_source;
+        self.dirty = current != self.saved_source;
         self.status_note = Some("Saved".into());
+        cx.notify();
+    }
+
+    /// Report that an asynchronous save failed after [`trigger_save`] queued it. Keeps/restores
+    /// the dirty indicator and displays the error in the status bar.
+    pub fn mark_save_failed(&mut self, err: impl Into<String>, cx: &mut Context<Self>) {
+        self.dirty = true;
+        self.status_note = Some(format!("Save failed: {}", err.into()));
         cx.notify();
     }
 
@@ -403,6 +434,8 @@ impl FlowCodeEditorView {
         cx.notify();
     }
 
+    /// Override the resolved [`StudioPalette`] without mutating global theme state or opening
+    /// any overlays (specifically never changes `reference_open`).
     pub fn set_palette_override(&mut self, pal: Option<StudioPalette>, cx: &mut Context<Self>) {
         self.palette_override = pal;
         if let Some(ref_view) = &self.reference_view {
@@ -490,15 +523,20 @@ impl FlowCodeEditorView {
     }
 
     pub fn trigger_save(&mut self, cx: &mut Context<Self>) {
-        if !self.host.capabilities().can_save {
+        let caps = self.host.capabilities();
+        if !caps.can_save {
             return;
         }
         let doc = self.document(cx);
         match self.host.save_script(&doc) {
             Ok(()) => {
-                self.saved_source = doc.source.clone();
-                self.dirty = false;
-                self.status_note = Some("Saved".into());
+                if caps.async_save {
+                    self.status_note = Some("Saving…".into());
+                } else {
+                    self.saved_source = doc.source.clone();
+                    self.dirty = false;
+                    self.status_note = Some("Saved".into());
+                }
                 cx.emit(FlowCodeEditorEvent::SaveRequested(doc));
             }
             Err(err) => {
@@ -1202,13 +1240,63 @@ pub(crate) fn is_preview_stale_state(
     has_good_preview && (syntax_error_count > 0 || matches!(run_status, RunStatus::Failed { .. }))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeaderLayoutTier {
+    /// Wide panel (`>= 640 px`): full toolbar button labels + optional subtitle.
+    Wide,
+    /// Compact panel (`380..640 px`, e.g. 520 px in-game panel): icon-only Format/Wrap/Docs
+    /// and short `"Run"` label so the script title never collapses to `"pi…"`.
+    Compact,
+    /// Ultra-narrow panel (`< 380 px`): wraps header into two rows.
+    Stacked,
+}
+
+pub(crate) fn header_layout_tier(width: f32) -> HeaderLayoutTier {
+    if width <= 0.0 || width >= 640.0 {
+        HeaderLayoutTier::Wide
+    } else if width >= 380.0 {
+        HeaderLayoutTier::Compact
+    } else {
+        HeaderLayoutTier::Stacked
+    }
+}
+
+pub(crate) fn shortcut_hints_for_os(is_macos: bool) -> &'static str {
+    if is_macos {
+        "⌘S Save · ⌘↵ Run · ⌃Space Complete · F1 Docs"
+    } else {
+        "Ctrl+S Save · Ctrl+Enter Run · Ctrl+Space Complete · F1 Docs"
+    }
+}
+
+fn default_shortcut_hints() -> &'static str {
+    shortcut_hints_for_os(cfg!(target_os = "macos"))
+}
+
 impl Render for FlowCodeEditorView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = self
             .palette_override
             .unwrap_or_else(|| StudioPalette::from_gpui_theme(cx.theme()));
         let caps = self.host.capabilities();
         let preview_caps = self.preview.capabilities();
+
+        // Determine responsive header tier from last measured panel width (falling back to
+        // editor bounds or viewport width before the first header paint).
+        let measured_w = self.header_width.get();
+        let effective_w = if measured_w > 1.0 {
+            measured_w
+        } else {
+            let ed_w: f32 = self.editor.read(cx).input_bounds().size.width.into();
+            if ed_w > 1.0 {
+                ed_w
+            } else {
+                window.viewport_size().width.into()
+            }
+        };
+        let tier = header_layout_tier(effective_w);
+        let compact_toolbar = tier != HeaderLayoutTier::Wide;
+        let stacked_header = tier == HeaderLayoutTier::Stacked;
 
         with_palette(pal, || {
             with_icon_provider(&self.icons, || {
@@ -1249,167 +1337,202 @@ impl Render for FlowCodeEditorView {
                 let is_running = matches!(self.run_status, RunStatus::Running);
                 let run_label = if is_running {
                     "Running…"
-                } else if caps.in_world_preview || preview_caps.world_preview {
+                } else if !compact_toolbar && (caps.in_world_preview || preview_caps.world_preview) {
                     "Run in World"
                 } else {
                     "Run"
                 };
 
-                // Compact responsive header bar (works cleanly down to 1280×720 / narrow panels)
+                let width_cell = self.header_width.clone();
+                let weak_for_width = cx.entity().downgrade();
+                let width_probe = canvas(
+                    move |bounds, _window, cx| {
+                        let w: f32 = bounds.size.width.into();
+                        if w > 1.0 {
+                            let prev = width_cell.get();
+                            let prev_tier = header_layout_tier(prev);
+                            let next_tier = header_layout_tier(w);
+                            width_cell.set(w);
+                            if prev_tier != next_tier
+                                && let Some(v) = weak_for_width.upgrade()
+                            {
+                                v.update(cx, |_, cx| cx.notify());
+                            }
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .w_full()
+                .h(px(0.0));
+
+                // Compact responsive header bar (adapts cleanly for 520px panels and 1280×720 overlays)
                 let header = div()
-                    .h(px(36.0))
-                    .px(px(10.0))
+                    .w_full()
                     .flex_shrink_0()
                     .bg(rgba(bg_panel()))
                     .border_b_1()
                     .border_color(rgba(border_subtle()))
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
+                    .flex_col()
+                    .child(width_probe)
                     .child(
                         div()
+                            .min_h(px(36.0))
+                            .px(px(10.0))
+                            .py(px(if stacked_header { 5.0 } else { 0.0 }))
                             .flex()
+                            .when(stacked_header, |el| el.flex_wrap())
                             .items_center()
-                            .gap(px(6.0))
-                            .min_w_0()
-                            .flex_1()
-                            .child(icon(StudioIcon::Code, 13.0, text_secondary()))
+                            .justify_between()
+                            .gap(px(if compact_toolbar { 6.0 } else { 8.0 }))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgba(text_primary()))
-                                    .truncate()
-                                    .child(self.title.clone()),
-                            )
-                            .when(self.dirty, |el| {
-                                el.child(
-                                    div()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .flex_shrink_0()
-                                        .rounded_full()
-                                        .bg(rgba(semantic_modified())),
-                                )
-                            })
-                            .when_some(self.subtitle.as_ref(), |el, sub| {
-                                el.child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(rgba(text_muted()))
-                                        .truncate()
-                                        .child(sub.clone()),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id("flow-code-diag-pill")
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .flex_shrink_0()
-                                    .rounded(px(4.0))
-                                    .bg(rgba(bg_inset()))
-                                    .border_1()
-                                    .border_color(rgba(border_subtle()))
-                                    .when(has_diags, |el| {
-                                        el.cursor_pointer()
-                                            .hover(|s| s.bg(rgba(bg_surface_hover())))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.cycle_diagnostic(window, cx);
-                                            }))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(icon(StudioIcon::Code, 13.0, text_secondary()))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_size(px(12.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgba(text_primary()))
+                                            .truncate()
+                                            .child(self.title.clone()),
+                                    )
+                                    .when(self.dirty, |el| {
+                                        el.child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .bg(rgba(semantic_modified())),
+                                        )
                                     })
+                                    .when(!compact_toolbar, |el| {
+                                        el.when_some(self.subtitle.as_ref(), |el, sub| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgba(text_muted()))
+                                                    .truncate()
+                                                    .child(sub.clone()),
+                                            )
+                                        })
+                                    })
+                                    .child(
+                                        div()
+                                            .id("flow-code-diag-pill")
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(4.0))
+                                            .bg(rgba(bg_inset()))
+                                            .border_1()
+                                            .border_color(rgba(border_subtle()))
+                                            .when(has_diags, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(|s| s.bg(rgba(bg_surface_hover())))
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.cycle_diagnostic(window, cx);
+                                                    }))
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .text_size(px(10.5))
+                                            .font_family(FONT_MONO)
+                                            .text_color(rgba(diag_color))
+                                            .child(
+                                                div()
+                                                    .w(px(5.0))
+                                                    .h(px(5.0))
+                                                    .rounded_full()
+                                                    .bg(rgba(diag_color)),
+                                            )
+                                            .child(diag_label),
+                                    ),
+                            )
+                            .child(
+                                div()
                                     .flex()
                                     .items_center()
                                     .gap(px(4.0))
-                                    .text_size(px(10.5))
-                                    .font_family(FONT_MONO)
-                                    .text_color(rgba(diag_color))
-                                    .child(
-                                        div()
-                                            .w(px(5.0))
-                                            .h(px(5.0))
-                                            .rounded_full()
-                                            .bg(rgba(diag_color)),
-                                    )
-                                    .child(diag_label),
+                                    .flex_shrink_0()
+                                    .child(toolbar_btn(
+                                        "flow-code-btn-format",
+                                        StudioIcon::Wand,
+                                        (!compact_toolbar).then_some("Format"),
+                                        false,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.format_script(window, cx);
+                                        }),
+                                    ))
+                                    .child(toolbar_btn(
+                                        "flow-code-btn-wrap",
+                                        StudioIcon::WrapText,
+                                        (!compact_toolbar).then_some("Wrap"),
+                                        self.soft_wrap,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.soft_wrap = !this.soft_wrap;
+                                            let next = this.soft_wrap;
+                                            this.editor
+                                                .update(cx, |ed, cx| ed.set_soft_wrap(next, window, cx));
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(toolbar_btn(
+                                        "flow-code-btn-docs",
+                                        StudioIcon::Book,
+                                        (!compact_toolbar).then_some("Docs"),
+                                        self.reference_open,
+                                        cx.listener(|this, _, window, cx| {
+                                            if this.reference_open {
+                                                this.reference_open = false;
+                                                this.editor
+                                                    .update(cx, |ed, cx| ed.focus(window, cx));
+                                                cx.notify();
+                                            } else {
+                                                this.open_reference(None, window, cx);
+                                            }
+                                        }),
+                                    ))
+                                    .when(caps.can_save, |el| {
+                                        el.child(toolbar_btn(
+                                            "flow-code-btn-save",
+                                            StudioIcon::Save,
+                                            Some("Save"),
+                                            self.dirty,
+                                            cx.listener(|this, _, _, cx| this.trigger_save(cx)),
+                                        ))
+                                    })
+                                    .when(caps.can_run, |el| {
+                                        el.child(
+                                            div()
+                                                .id("flow-code-btn-run")
+                                                .h(px(24.0))
+                                                .px(px(if compact_toolbar { 7.0 } else { 9.0 }))
+                                                .rounded(px(5.0))
+                                                .cursor_pointer()
+                                                .bg(rgba(semantic_run_bg()))
+                                                .hover(|s| s.bg(rgba(semantic_run_hover())))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .text_size(px(11.0))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(rgba(semantic_run_text()))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.trigger_run(cx);
+                                                }))
+                                                .child(icon(StudioIcon::Play, 10.5, semantic_run_text()))
+                                                .child(run_label),
+                                        )
+                                    }),
                             ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .flex_shrink_0()
-                            .child(toolbar_btn(
-                                "flow-code-btn-format",
-                                StudioIcon::Wand,
-                                "Format",
-                                false,
-                                cx.listener(|this, _, window, cx| {
-                                    this.format_script(window, cx);
-                                }),
-                            ))
-                            .child(toolbar_btn(
-                                "flow-code-btn-wrap",
-                                StudioIcon::WrapText,
-                                "Wrap",
-                                self.soft_wrap,
-                                cx.listener(|this, _, window, cx| {
-                                    this.soft_wrap = !this.soft_wrap;
-                                    let next = this.soft_wrap;
-                                    this.editor
-                                        .update(cx, |ed, cx| ed.set_soft_wrap(next, window, cx));
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(toolbar_btn(
-                                "flow-code-btn-docs",
-                                StudioIcon::Book,
-                                "Docs",
-                                self.reference_open,
-                                cx.listener(|this, _, window, cx| {
-                                    if this.reference_open {
-                                        this.reference_open = false;
-                                        this.editor.update(cx, |ed, cx| ed.focus(window, cx));
-                                        cx.notify();
-                                    } else {
-                                        this.open_reference(None, window, cx);
-                                    }
-                                }),
-                            ))
-                            .when(caps.can_save, |el| {
-                                el.child(toolbar_btn(
-                                    "flow-code-btn-save",
-                                    StudioIcon::Save,
-                                    "Save",
-                                    self.dirty,
-                                    cx.listener(|this, _, _, cx| this.trigger_save(cx)),
-                                ))
-                            })
-                            .when(caps.can_run, |el| {
-                                el.child(
-                                    div()
-                                        .id("flow-code-btn-run")
-                                        .h(px(24.0))
-                                        .px(px(9.0))
-                                        .rounded(px(5.0))
-                                        .cursor_pointer()
-                                        .bg(rgba(semantic_run_bg()))
-                                        .hover(|s| s.bg(rgba(semantic_run_hover())))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .text_size(px(11.0))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(rgba(semantic_run_text()))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.trigger_run(cx);
-                                        }))
-                                        .child(icon(StudioIcon::Play, 10.5, semantic_run_text()))
-                                        .child(run_label),
-                                )
-                            }),
                     );
 
                 // Stale preview banner (visible whenever a previous good build is shown while code is broken)
@@ -1749,7 +1872,7 @@ impl Render for FlowCodeEditorView {
                             } else if let Some(note) = &self.status_note {
                                 note.clone()
                             } else {
-                                "⌘S Save · ⌘↵ Run · ⌃Space Complete · F1 Docs".to_owned()
+                                default_shortcut_hints().to_owned()
                             }),
                     )
                     .child(
@@ -1817,7 +1940,7 @@ impl Render for FlowCodeEditorView {
 fn toolbar_btn(
     id: &'static str,
     ic: StudioIcon,
-    label: &'static str,
+    label: Option<&'static str>,
     active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
@@ -1826,10 +1949,12 @@ fn toolbar_btn(
     } else {
         text_secondary()
     };
+    let icon_only = label.is_none();
     div()
         .id(SharedString::from(id))
         .h(px(24.0))
-        .px(px(7.0))
+        .when(icon_only, |el| el.w(px(24.0)).justify_center())
+        .when(!icon_only, |el| el.px(px(7.0)))
         .rounded(px(5.0))
         .cursor_pointer()
         .bg(rgba(if active {
@@ -1858,7 +1983,7 @@ fn toolbar_btn(
         .text_color(rgba(fg))
         .on_click(on_click)
         .child(icon(ic, 11.5, fg))
-        .child(label)
+        .when_some(label, |el, text| el.child(text))
 }
 
 #[cfg(test)]
@@ -1909,5 +2034,21 @@ mod tests {
         let inside = with_palette(flipped, || crate::theme::current_palette().mode);
         assert_eq!(inside, flipped.mode);
         assert_eq!(crate::theme::current_palette().mode, before);
+    }
+
+    #[test]
+    fn shortcut_hints_use_ctrl_on_windows_and_linux_and_cmd_on_macos() {
+        assert!(shortcut_hints_for_os(true).contains("⌘S Save"));
+        assert!(shortcut_hints_for_os(true).contains("⌘↵ Run"));
+        assert!(shortcut_hints_for_os(false).contains("Ctrl+S Save"));
+        assert!(shortcut_hints_for_os(false).contains("Ctrl+Enter Run"));
+        assert!(!shortcut_hints_for_os(false).contains('⌘'));
+    }
+
+    #[test]
+    fn header_layout_tier_switches_to_compact_in_520px_panel() {
+        assert_eq!(header_layout_tier(900.0), HeaderLayoutTier::Wide);
+        assert_eq!(header_layout_tier(520.0), HeaderLayoutTier::Compact);
+        assert_eq!(header_layout_tier(320.0), HeaderLayoutTier::Stacked);
     }
 }

@@ -27,6 +27,12 @@ pub struct HostCapabilities {
     pub can_open_url: bool,
     /// Label for the primary Run action (e.g. `"Run"` or `"Run in World"`).
     pub in_world_preview: bool,
+    /// When `true`, `FlowEditorHost::save_script` only queues an asynchronous save (e.g. across
+    /// FFI to Kotlin/disk). The editor shows `"Saving…"` and keeps the dirty indicator until the
+    /// host confirms completion via `mark_saved` / `mark_saved_source` or reports failure via
+    /// `mark_save_failed`.
+    #[serde(default)]
+    pub async_save: bool,
 }
 
 impl Default for HostCapabilities {
@@ -36,6 +42,7 @@ impl Default for HostCapabilities {
             can_run: true,
             can_open_url: false,
             in_world_preview: false,
+            async_save: false,
         }
     }
 }

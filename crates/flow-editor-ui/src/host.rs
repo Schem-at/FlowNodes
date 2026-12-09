@@ -145,6 +145,7 @@ mod tests {
             can_run: true,
             can_open_url: false,
             in_world_preview: true,
+            async_save: true,
         })
         .on_save(move |doc| {
             saved_c.lock().unwrap().push(doc.source.clone());
