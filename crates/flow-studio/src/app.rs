@@ -4452,7 +4452,9 @@ impl FlowStudioView {
     fn save_export(&mut self, as_bundle: bool, cx: &mut Context<Self>) {
         sync_graph_to_flow(&self.canvas.read(cx).graph, &self.projection, &mut self.flow);
         self.flush_code_editor_to_flow(cx);
-        self.sync_active_script_inputs(cx);
+        if self.workspace.has_pending_script_sync() {
+            self.sync_active_script_inputs(cx);
+        }
 
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -4540,12 +4542,22 @@ impl FlowStudioView {
         flow: &mut FlowDocument,
         active_code_node_id: Option<String>,
     ) -> flow_workspace::SavePayload {
+        let pending_before = workspace.has_pending_script_sync();
+        let incoming_code = active_code_node_id
+            .as_deref()
+            .and_then(|nid| flow.find_node(nid))
+            .and_then(|n| n.code())
+            .map(str::to_owned);
+        let code_changed = incoming_code.as_deref() != workspace.active_code_source();
         workspace.document = flow.clone();
         if active_code_node_id.is_some() {
             workspace.active_code_node_id = active_code_node_id;
         }
-        // Ensure any un-flushed valid script declarations are reconciled before serialization.
-        let _ = workspace.dispatch(flow_workspace::WorkspaceCommand::FlushScriptSync);
+        // Only run script-to-inputs sync when code actually changed or a sync is pending so
+        // saving an untouched document never rewrites author-authored labels or positions.
+        if pending_before || code_changed {
+            let _ = workspace.dispatch(flow_workspace::WorkspaceCommand::FlushScriptSync);
+        }
         let events = workspace.dispatch(flow_workspace::WorkspaceCommand::RequestSave);
         *flow = workspace.document().clone();
         events
@@ -4771,7 +4783,9 @@ impl FlowStudioView {
         }
         sync_graph_to_flow(&self.canvas.read(cx).graph, &self.projection, &mut self.flow);
         self.flush_code_editor_to_flow(cx);
-        self.sync_active_script_inputs(cx);
+        if self.workspace.has_pending_script_sync() {
+            self.sync_active_script_inputs(cx);
+        }
 
         let (scope, focus_node_id) = self.effective_run_scope();
         let exec_flow = match (&scope, &focus_node_id) {
