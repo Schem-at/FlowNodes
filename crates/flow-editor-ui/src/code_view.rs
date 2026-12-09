@@ -19,6 +19,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use flow_editor_core::host::ScriptDocument;
+use flow_editor_core::item_catalog::ItemCategory;
 use flow_editor_core::preview::BuildSummary;
 use flow_editor_core::run_types::{RunStatus, ScriptLineError};
 use flow_editor_core::snippets::{FLOW_SNIPPETS, SnippetSession, expand_snippet_template};
@@ -43,12 +44,20 @@ use crate::code_editor::{
 use crate::completion_popup::{
     StudioCompletionState, extract_completion_query, render_completion_popup,
 };
+use crate::container_composer::{
+    ContainerComposerAction, ContainerComposerState, ContainerKind, apply_container_mutation,
+    render_container_composer,
+};
 use crate::host::{FlowEditorHost, NoopEditorHost};
 use crate::icon_provider::{IconProvider, SwatchIconProvider, with_icon_provider};
 use crate::icons::{StudioIcon, icon};
 use crate::inline_values::{
     InlineLineError, InlineValueCache, InlineValueKind, InlineValueOccurrence,
     InlineValuePickerState, render_inline_value_overlay, render_inline_value_picker,
+};
+use crate::palette_composer::{
+    BlockCategory, PaletteComposerAction, PaletteComposerState, apply_palette_mutation,
+    render_palette_composer,
 };
 use crate::preview_provider::{NoopPreviewProvider, PreviewProvider};
 use crate::reference_view::{FlowReferenceEvent, FlowReferenceView};
@@ -118,6 +127,10 @@ pub struct FlowCodeEditorView {
     inline_values: InlineValueCache,
     inline_picker: Option<InlineValuePickerState>,
     inline_picker_input: Entity<InputState>,
+    palette_composer: Option<PaletteComposerState>,
+    palette_composer_input: Entity<InputState>,
+    container_composer: Option<ContainerComposerState>,
+    container_composer_input: Entity<InputState>,
     hovered_inline_range: Option<Range<usize>>,
 
     reference_open: bool,
@@ -177,6 +190,10 @@ impl FlowCodeEditorView {
         let inline_picker_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter blocks or hex color...")
         });
+        let palette_composer_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search Minecraft blocks..."));
+        let container_composer_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search items..."));
 
         let sub_ed = cx.subscribe_in(&editor, window, |this, ed, event, _window, cx| {
             if matches!(event, InputEvent::Change) && !this.suppress_sync {
@@ -221,6 +238,31 @@ impl FlowCodeEditorView {
             },
         );
 
+        let sub_palette = cx.subscribe_in(
+            &palette_composer_input,
+            window,
+            |this, inp, event, _window, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(comp) = this.palette_composer.as_mut()
+                {
+                    comp.search_query = inp.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        );
+        let sub_container = cx.subscribe_in(
+            &container_composer_input,
+            window,
+            |this, inp, event, _window, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(comp) = this.container_composer.as_mut()
+                {
+                    comp.search_query = inp.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        );
+
         let mut inline_values = InlineValueCache::default();
         inline_values.update(&doc.source);
 
@@ -244,6 +286,10 @@ impl FlowCodeEditorView {
             inline_values,
             inline_picker: None,
             inline_picker_input,
+            palette_composer: None,
+            palette_composer_input,
+            container_composer: None,
+            container_composer_input,
             hovered_inline_range: None,
             reference_open: false,
             reference_view: None,
@@ -257,7 +303,7 @@ impl FlowCodeEditorView {
             last_snapshot: doc.source,
             suppress_sync: false,
             focus_handle: cx.focus_handle(),
-            _subscriptions: vec![sub_ed, sub_picker],
+            _subscriptions: vec![sub_ed, sub_picker, sub_palette, sub_container],
         };
         view.refresh_diagnostics(cx);
         view
@@ -278,6 +324,8 @@ impl FlowCodeEditorView {
         self.dirty = false;
         self.completion_popup.close();
         self.inline_picker = None;
+        self.palette_composer = None;
+        self.container_composer = None;
         self.snippet_session = None;
         self.run_status = RunStatus::Idle;
         self.has_good_preview = false;
@@ -753,12 +801,84 @@ impl FlowCodeEditorView {
         cx: &mut Context<Self>,
     ) {
         self.completion_popup.close();
-        if !matches!(
-            occ.kind,
-            InlineValueKind::Block { .. } | InlineValueKind::Color { .. }
-        ) {
-            return;
+        let container_right = Some(self.editor.read(cx).input_bounds().right());
+        match occ.kind {
+            InlineValueKind::BlockArray {
+                blocks,
+                quote,
+                has_namespace,
+                multiline,
+                line_indent,
+            } => {
+                self.inline_picker = None;
+                self.container_composer = None;
+                self.palette_composer = Some(PaletteComposerState {
+                    target_range: occ.range,
+                    anchor,
+                    container_right,
+                    blocks,
+                    selected_idx: None,
+                    hovered_block: None,
+                    category: BlockCategory::All,
+                    search_query: String::new(),
+                    quote,
+                    has_namespace,
+                    multiline,
+                    line_indent,
+                    gradient_steps: 7,
+                });
+                self.palette_composer_input.update(cx, |inp, cx| {
+                    inp.set_value(String::new(), window, cx);
+                    inp.focus(window, cx);
+                });
+                cx.notify();
+                return;
+            }
+            InlineValueKind::ContainerCall {
+                receiver,
+                method,
+                container_block,
+                coords,
+                facing,
+                custom_name,
+                color,
+                items,
+                line_indent,
+                editable_in_composer,
+                ..
+            } => {
+                self.inline_picker = None;
+                self.palette_composer = None;
+                if editable_in_composer {
+                    let kind = ContainerKind::from_method_or_block(&method, &container_block);
+                    self.container_composer = Some(ContainerComposerState {
+                        replace_range: Some(occ.range),
+                        anchor,
+                        container_right,
+                        receiver,
+                        kind,
+                        coords,
+                        facing: facing.unwrap_or_else(|| kind.default_facing().to_owned()),
+                        custom_name,
+                        color,
+                        items,
+                        category: ItemCategory::All,
+                        search_query: String::new(),
+                        line_indent,
+                    });
+                    self.container_composer_input.update(cx, |inp, cx| {
+                        inp.set_value(String::new(), window, cx);
+                        inp.focus(window, cx);
+                    });
+                    cx.notify();
+                }
+                return;
+            }
+            InlineValueKind::Block { .. } | InlineValueKind::Color { .. } => {}
+            _ => return,
         }
+        self.palette_composer = None;
+        self.container_composer = None;
         let custom_color_text = match &occ.kind {
             InlineValueKind::Color { rgba: [r, g, b, _], .. } => {
                 format!("#{r:02x}{g:02x}{b:02x}")
@@ -777,6 +897,70 @@ impl FlowCodeEditorView {
             inp.focus(window, cx);
         });
         cx.notify();
+    }
+
+    fn handle_palette_composer_action(
+        &mut self,
+        action: PaletteComposerAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PaletteComposerAction::Close => {
+                self.palette_composer = None;
+                self.hovered_inline_range = None;
+                self.editor.update(cx, |ed, cx| ed.focus(window, cx));
+                cx.notify();
+            }
+            PaletteComposerAction::Apply => {
+                if let Some(comp) = self.palette_composer.take() {
+                    self.hovered_inline_range = None;
+                    let replacement = comp.format_replacement();
+                    self.apply_inline_replacement(comp.target_range, replacement, window, cx);
+                }
+            }
+            other => {
+                if let Some(comp) = self.palette_composer.as_mut()
+                    && apply_palette_mutation(comp, &other)
+                {
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn handle_container_composer_action(
+        &mut self,
+        action: ContainerComposerAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ContainerComposerAction::Dismiss => {
+                self.container_composer = None;
+                self.hovered_inline_range = None;
+                self.editor.update(cx, |ed, cx| ed.focus(window, cx));
+                cx.notify();
+            }
+            ContainerComposerAction::Apply => {
+                if let Some(comp) = self.container_composer.take() {
+                    self.hovered_inline_range = None;
+                    let js = comp.format_js();
+                    let range = comp.replace_range.unwrap_or_else(|| {
+                        let cur = self.editor.read(cx).cursor();
+                        cur..cur
+                    });
+                    self.apply_inline_replacement(range, js, window, cx);
+                }
+            }
+            other => {
+                if let Some(comp) = self.container_composer.as_mut()
+                    && apply_container_mutation(comp, &other)
+                {
+                    cx.notify();
+                }
+            }
+        }
     }
 
     fn apply_inline_replacement(
@@ -893,6 +1077,20 @@ impl FlowCodeEditorView {
             if self.completion_popup.open {
                 let cur = self.editor.read(cx).cursor();
                 self.completion_popup.dismiss(Some(cur));
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if self.palette_composer.is_some() {
+                self.palette_composer = None;
+                self.editor.update(cx, |ed, cx| ed.focus(window, cx));
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if self.container_composer.is_some() {
+                self.container_composer = None;
+                self.editor.update(cx, |ed, cx| ed.focus(window, cx));
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -1462,6 +1660,36 @@ impl Render for FlowCodeEditorView {
                     )
                 });
 
+                let weak_pal = cx.entity().downgrade();
+                let palette_composer_overlay = self.palette_composer.as_ref().map(|comp| {
+                    render_palette_composer(
+                        comp,
+                        &self.palette_composer_input,
+                        Rc::new(move |action, window, cx| {
+                            if let Some(v) = weak_pal.upgrade() {
+                                v.update(cx, |this, cx| {
+                                    this.handle_palette_composer_action(action, window, cx);
+                                });
+                            }
+                        }),
+                    )
+                });
+
+                let weak_cnt = cx.entity().downgrade();
+                let container_composer_overlay = self.container_composer.as_ref().map(|comp| {
+                    render_container_composer(
+                        comp,
+                        &self.container_composer_input,
+                        Rc::new(move |action, window, cx| {
+                            if let Some(v) = weak_cnt.upgrade() {
+                                v.update(cx, |this, cx| {
+                                    this.handle_container_composer_action(action, window, cx);
+                                });
+                            }
+                        }),
+                    )
+                });
+
                 // Optional toggleable searchable Reference drawer overlaid cleanly inside the panel
                 let ref_overlay = if self.reference_open {
                     self.reference_view.as_ref().map(|rv| {
@@ -1574,7 +1802,9 @@ impl Render for FlowCodeEditorView {
                             )
                             .children(inline_overlay)
                             .children(completion_overlay)
-                            .children(inline_picker_overlay),
+                            .children(inline_picker_overlay)
+                            .children(palette_composer_overlay)
+                            .children(container_composer_overlay),
                     )
                     .children(error_strip)
                     .child(footer)

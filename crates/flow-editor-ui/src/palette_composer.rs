@@ -437,6 +437,168 @@ pub enum PaletteComposerAction {
 
 pub type OnPaletteComposerAction = Rc<dyn Fn(PaletteComposerAction, &mut Window, &mut App)>;
 
+/// Compute clamped `(x, y, width, height)` for an anchored composer popover so it always fits
+/// cleanly inside both the viewport (including 1280×720 and HiDPI-scaled 853×480 screens) and an
+/// optional container right edge without clipping past any edge.
+#[allow(clippy::too_many_arguments)]
+pub fn clamp_popover_rect(
+    anchor_x: f32,
+    anchor_y: f32,
+    container_right: Option<f32>,
+    vp_w: f32,
+    vp_h: f32,
+    max_w: f32,
+    max_h: f32,
+    min_w: f32,
+    measured_h: f32,
+    pad: f32,
+) -> (f32, f32, f32, f32) {
+    let right_edge = container_right.map(|r| r.min(vp_w)).unwrap_or(vp_w);
+    let avail_w = (right_edge - pad * 2.0).max(160.0);
+    let w = max_w.min(avail_w).max(min_w.min(avail_w));
+    let avail_h = (vp_h - pad * 2.0).max(160.0);
+    let h_cap = max_h.min(avail_h);
+    let h = measured_h.min(h_cap).max(160.0_f32.min(h_cap));
+
+    let max_x = (right_edge - w - pad).max(pad);
+    let x = anchor_x.min(max_x).max(pad);
+    let below_y = anchor_y + 4.0;
+    let y = if below_y + h + pad <= vp_h {
+        below_y
+    } else {
+        (anchor_y - h - 24.0)
+            .max(pad)
+            .min((vp_h - h - pad).max(pad))
+    };
+    (x, y, w, h)
+}
+
+/// Apply a non-Apply/Close mutation to [`PaletteComposerState`], returning `true` if state changed.
+pub fn apply_palette_mutation(
+    comp: &mut PaletteComposerState,
+    action: &PaletteComposerAction,
+) -> bool {
+    match action {
+        PaletteComposerAction::AppendBlock(bid) => {
+            comp.blocks.push(bid.clone());
+            comp.selected_idx = Some(comp.blocks.len() - 1);
+            true
+        }
+        PaletteComposerAction::SelectTrayIndex(idx) => {
+            comp.selected_idx = if comp.selected_idx == Some(*idx) {
+                None
+            } else if *idx < comp.blocks.len() {
+                Some(*idx)
+            } else {
+                None
+            };
+            true
+        }
+        PaletteComposerAction::MoveSelected(delta) => {
+            if let Some(idx) = comp.selected_idx
+                && idx < comp.blocks.len()
+            {
+                let target = (idx as isize + *delta)
+                    .clamp(0, comp.blocks.len().saturating_sub(1) as isize)
+                    as usize;
+                if target != idx {
+                    comp.blocks.swap(idx, target);
+                    comp.selected_idx = Some(target);
+                    return true;
+                }
+            }
+            false
+        }
+        PaletteComposerAction::RemoveTrayIndex(idx) => {
+            if *idx < comp.blocks.len() {
+                comp.blocks.remove(*idx);
+                comp.selected_idx = comp.selected_idx.and_then(|s| {
+                    if comp.blocks.is_empty() {
+                        None
+                    } else if s >= comp.blocks.len() {
+                        Some(comp.blocks.len() - 1)
+                    } else {
+                        Some(s)
+                    }
+                });
+                true
+            } else {
+                false
+            }
+        }
+        PaletteComposerAction::SortLightness(desc) => {
+            sort_blocks_by_lightness(&mut comp.blocks, *desc);
+            comp.selected_idx = None;
+            true
+        }
+        PaletteComposerAction::SortHue => {
+            sort_blocks_by_hue(&mut comp.blocks);
+            comp.selected_idx = None;
+            true
+        }
+        PaletteComposerAction::Reverse => {
+            comp.blocks.reverse();
+            comp.selected_idx = None;
+            true
+        }
+        PaletteComposerAction::Dedupe => {
+            dedup_preserving_order(&mut comp.blocks);
+            comp.selected_idx = None;
+            true
+        }
+        PaletteComposerAction::FillGradient => {
+            if comp.blocks.len() >= 2 {
+                let first = comp.blocks.first().cloned().unwrap_or_default();
+                let last = comp.blocks.last().cloned().unwrap_or_default();
+                let grad = generate_oklab_block_gradient(&first, &last, comp.gradient_steps, comp.category);
+                if !grad.is_empty() {
+                    comp.blocks = grad;
+                    comp.selected_idx = None;
+                    return true;
+                }
+            }
+            false
+        }
+        PaletteComposerAction::SetGradientSteps(steps) => {
+            let clamped = (*steps).clamp(2, 24);
+            if comp.gradient_steps != clamped {
+                comp.gradient_steps = clamped;
+                true
+            } else {
+                false
+            }
+        }
+        PaletteComposerAction::ClearTray => {
+            comp.blocks.clear();
+            comp.selected_idx = None;
+            true
+        }
+        PaletteComposerAction::LoadPreset(name) => {
+            let preset = preset_block_list(name);
+            if !preset.is_empty() {
+                comp.blocks = preset;
+                comp.selected_idx = None;
+                true
+            } else {
+                false
+            }
+        }
+        PaletteComposerAction::SetCategory(cat) => {
+            comp.category = *cat;
+            true
+        }
+        PaletteComposerAction::HoverBlock(bid) => {
+            if comp.hovered_block != *bid {
+                comp.hovered_block = bid.clone();
+                true
+            } else {
+                false
+            }
+        }
+        PaletteComposerAction::Apply | PaletteComposerAction::Close => false,
+    }
+}
+
 struct AnchoredComposerElement {
     anchor: Point<Pixels>,
     container_right: Option<Pixels>,
@@ -480,36 +642,50 @@ impl Element for AnchoredComposerElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let vp = window.viewport_size();
-        let pad = px(12.0);
-        let right_edge = self
-            .container_right
-            .map(|r| r.min(vp.width))
-            .unwrap_or(vp.width);
-        let w = px(self.max_width).min((right_edge - pad * 2.0).max(px(280.0)));
-        let h_est = px(self.max_height).min((vp.height - pad * 2.0).max(px(260.0)));
+        let vp_w: f32 = vp.width.into();
+        let vp_h: f32 = vp.height.into();
+        let cr: Option<f32> = self.container_right.map(Into::into);
+        let pad = 12.0_f32;
+        let (_, _, pre_w, _) = clamp_popover_rect(
+            self.anchor.x.into(),
+            self.anchor.y.into(),
+            cr,
+            vp_w,
+            vp_h,
+            self.max_width,
+            self.max_height,
+            280.0,
+            self.max_height,
+            pad,
+        );
 
         let avail = Size {
-            width: gpui::AvailableSpace::Definite(w),
+            width: gpui::AvailableSpace::Definite(px(pre_w)),
             height: gpui::AvailableSpace::MinContent,
         };
         let measured = self.content.layout_as_root(avail, window, cx);
-        let real_h = measured.height.min(h_est).max(px(200.0));
+        let measured_h: f32 = measured.height.into();
+        let (x, y, w, h) = clamp_popover_rect(
+            self.anchor.x.into(),
+            self.anchor.y.into(),
+            cr,
+            vp_w,
+            vp_h,
+            self.max_width,
+            self.max_height,
+            280.0,
+            measured_h,
+            pad,
+        );
+        if measured_h > h + 0.5 {
+            let clamped_avail = Size {
+                width: gpui::AvailableSpace::Definite(px(w)),
+                height: gpui::AvailableSpace::Definite(px(h)),
+            };
+            self.content.layout_as_root(clamped_avail, window, cx);
+        }
 
-        let x = self
-            .anchor
-            .x
-            .min((right_edge - w - pad).max(pad))
-            .max(pad);
-        let below_y = self.anchor.y + px(4.0);
-        let y = if below_y + real_h + pad <= vp.height {
-            below_y
-        } else {
-            (self.anchor.y - real_h - px(24.0))
-                .max(pad)
-                .min((vp.height - real_h - pad).max(pad))
-        };
-
-        self.content.prepaint_at(point(x, y), window, cx);
+        self.content.prepaint_at(point(px(x), px(y)), window, cx);
     }
 
     fn paint(
@@ -1084,8 +1260,17 @@ pub fn render_palette_composer(
         .flex()
         .flex_col()
         .child(header)
-        .child(tray_section)
-        .child(browser_section)
+        .child(
+            div()
+                .id("palette-composer-body-scroll")
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .child(tray_section)
+                .child(browser_section),
+        )
         .child(hover_bar)
         .into_any_element();
 
@@ -1103,6 +1288,34 @@ pub fn render_palette_composer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popover_clamps_cleanly_at_1280x720_and_compact_hidpi_panels() {
+        // 1280x720 with anchor near bottom-right corner
+        let (x, y, w, h) =
+            clamp_popover_rect(1200.0, 690.0, None, 1280.0, 720.0, 472.0, 540.0, 300.0, 620.0, 12.0);
+        assert!(x >= 12.0 && x + w <= 1268.0, "x={x} w={w}");
+        assert!(y >= 12.0 && y + h <= 708.0, "y={y} h={h}");
+        assert!(h <= 540.0);
+
+        // 1280x720 at 1.5x scale (~853x480 logical) inside a 420px-wide editor panel
+        let (x2, y2, w2, h2) = clamp_popover_rect(
+            380.0,
+            450.0,
+            Some(420.0),
+            853.0,
+            480.0,
+            472.0,
+            540.0,
+            300.0,
+            600.0,
+            12.0,
+        );
+        assert!(x2 >= 12.0 && x2 + w2 <= 408.5, "x2={x2} w2={w2}");
+        assert!(y2 >= 12.0 && y2 + h2 <= 468.5, "y2={y2} h2={h2}");
+        assert!(w2 <= 396.0);
+        assert!(h2 <= 456.0);
+    }
 
     #[test]
     fn palette_composer_sorting_dedup_gradient_and_formatting() {

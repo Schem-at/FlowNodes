@@ -484,36 +484,50 @@ impl Element for AnchoredContainerElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let vp = window.viewport_size();
-        let pad = px(12.0);
-        let right_edge = self
-            .container_right
-            .map(|r| r.min(vp.width))
-            .unwrap_or(vp.width);
-        let w = px(self.max_width).min((right_edge - pad * 2.0).max(px(300.0)));
-        let h_est = px(self.max_height).min((vp.height - pad * 2.0).max(px(280.0)));
+        let vp_w: f32 = vp.width.into();
+        let vp_h: f32 = vp.height.into();
+        let cr: Option<f32> = self.container_right.map(Into::into);
+        let pad = 12.0_f32;
+        let (_, _, pre_w, _) = crate::palette_composer::clamp_popover_rect(
+            self.anchor.x.into(),
+            self.anchor.y.into(),
+            cr,
+            vp_w,
+            vp_h,
+            self.max_width,
+            self.max_height,
+            300.0,
+            self.max_height,
+            pad,
+        );
 
         let avail = Size {
-            width: gpui::AvailableSpace::Definite(w),
+            width: gpui::AvailableSpace::Definite(px(pre_w)),
             height: gpui::AvailableSpace::MinContent,
         };
         let measured = self.content.layout_as_root(avail, window, cx);
-        let real_h = measured.height.min(h_est).max(px(220.0));
+        let measured_h: f32 = measured.height.into();
+        let (x, y, w, h) = crate::palette_composer::clamp_popover_rect(
+            self.anchor.x.into(),
+            self.anchor.y.into(),
+            cr,
+            vp_w,
+            vp_h,
+            self.max_width,
+            self.max_height,
+            300.0,
+            measured_h,
+            pad,
+        );
+        if measured_h > h + 0.5 {
+            let clamped_avail = Size {
+                width: gpui::AvailableSpace::Definite(px(w)),
+                height: gpui::AvailableSpace::Definite(px(h)),
+            };
+            self.content.layout_as_root(clamped_avail, window, cx);
+        }
 
-        let x = self
-            .anchor
-            .x
-            .min((right_edge - w - pad).max(pad))
-            .max(pad);
-        let below_y = self.anchor.y + px(4.0);
-        let y = if below_y + real_h + pad <= vp.height {
-            below_y
-        } else {
-            (self.anchor.y - real_h - px(24.0))
-                .max(pad)
-                .min((vp.height - real_h - pad).max(pad))
-        };
-
-        self.content.prepaint_at(point(x, y), window, cx);
+        self.content.prepaint_at(point(px(x), px(y)), window, cx);
     }
 
     fn paint(
@@ -1181,60 +1195,69 @@ pub fn render_container_composer(
         .child(header)
         .child(
             div()
-                .px(px(12.0))
-                .py(px(6.0))
-                .border_b_1()
-                .border_color(rgba(border_subtle()))
+                .id("container-composer-body-scroll")
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .gap(px(5.0))
-                .child(div().flex().flex_wrap().gap(px(4.0)).children(kind_chips))
-                .when(!facing_chips.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .font_family(FONT_SANS)
-                                    .text_size(px(10.0))
-                                    .text_color(rgba(text_muted()))
-                                    .child("Facing:"),
-                            )
-                            .children(facing_chips),
-                    )
-                })
                 .child(
                     div()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .border_b_1()
+                        .border_color(rgba(border_subtle()))
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(5.0))
+                        .child(div().flex().flex_wrap().gap(px(4.0)).children(kind_chips))
+                        .when(!facing_chips.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .font_family(FONT_SANS)
+                                            .text_size(px(10.0))
+                                            .text_color(rgba(text_muted()))
+                                            .child("Facing:"),
+                                    )
+                                    .children(facing_chips),
+                            )
+                        })
                         .child(
                             div()
                                 .flex()
-                                .items_center()
+                                .flex_col()
                                 .gap(px(4.0))
                                 .child(
                                     div()
-                                        .font_family(FONT_SANS)
-                                        .text_size(px(10.0))
-                                        .text_color(rgba(text_muted()))
-                                        .child("Signal:"),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .font_family(FONT_SANS)
+                                                .text_size(px(10.0))
+                                                .text_color(rgba(text_muted()))
+                                                .child("Signal:"),
+                                        )
+                                        .children(sig_chips),
                                 )
-                                .children(sig_chips),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(2.0))
-                                .children(signal_bar_segments),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(2.0))
+                                        .children(signal_bar_segments),
+                                ),
                         ),
-                ),
+                )
+                .child(contents_section)
+                .child(browser_section),
         )
-        .child(contents_section)
-        .child(browser_section)
         .child(footer)
         .into_any_element();
 
