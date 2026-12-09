@@ -315,6 +315,11 @@ impl GraphCanvasView {
         Vec2::new(w * 0.5, h * 0.5)
     }
 
+    /// World-space coordinates at the center of the visible canvas viewport.
+    pub fn viewport_center_world(&self) -> Vec2 {
+        self.viewport.screen_to_world(self.canvas_center())
+    }
+
     pub fn zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
         self.viewport.zoom_at(self.canvas_center(), factor);
         self.view_moved_by_user();
@@ -566,6 +571,9 @@ impl GraphCanvasView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Consume every canvas press so embedded hosts (e.g. in-game overlays) never forward
+        // graph drag/pan/click gestures through to the world camera or outer dock.
+        cx.stop_propagation();
         window.focus(&self.focus_handle, cx);
         let local = self.window_to_local(event.position);
         let world = self.viewport.screen_to_world(local);
@@ -821,6 +829,9 @@ impl GraphCanvasView {
 
         let local = self.window_to_local(event.position);
         let world = self.viewport.screen_to_world(local);
+        if !matches!(self.interaction, Interaction::Idle) {
+            cx.stop_propagation();
+        }
 
         match &mut self.interaction {
             Interaction::Idle => {
@@ -1052,6 +1063,9 @@ impl GraphCanvasView {
         let local = self.window_to_local(event.position);
         let world = self.viewport.screen_to_world(local);
         let prev = std::mem::replace(&mut self.interaction, Interaction::Idle);
+        if !matches!(prev, Interaction::Idle) {
+            cx.stop_propagation();
+        }
         match prev {
             Interaction::Panning {
                 from_right_click: true,
@@ -2386,12 +2400,14 @@ impl Render for GraphCanvasView {
                     let view = gesture_view.clone();
                     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture {
+                            cx.stop_propagation();
                             view.update(cx, |this, cx| this.handle_mouse_move(event, window, cx));
                         }
                     });
                     let view = gesture_view.clone();
                     window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture {
+                            cx.stop_propagation();
                             view.update(cx, |this, cx| this.handle_mouse_up(event, window, cx));
                         }
                     });

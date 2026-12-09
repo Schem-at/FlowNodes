@@ -101,7 +101,15 @@ impl Default for FlowCodeEditorOptions {
 /// Events emitted by [`FlowCodeEditorView`] for GPUI-native host listeners.
 #[derive(Clone, Debug)]
 pub enum FlowCodeEditorEvent {
-    SourceChanged { doc_id: String, dirty: bool },
+    SourceChanged {
+        doc_id: String,
+        dirty: bool,
+    },
+    /// Emitted whenever live syntax (`oxc_parser`) or runtime diagnostics change.
+    DiagnosticsChanged {
+        doc_id: String,
+        summary: ScriptDiagnosticsSummary,
+    },
     SaveRequested(ScriptDocument),
     RunRequested(ScriptDocument),
 }
@@ -375,6 +383,11 @@ impl FlowCodeEditorView {
 
     pub fn is_reference_open(&self) -> bool {
         self.reference_open
+    }
+
+    /// Current live syntax (`oxc_parser`) + runtime diagnostics summary for the open script.
+    pub fn diagnostics(&self) -> &ScriptDiagnosticsSummary {
+        &self.diag_summary
     }
 
     /// Update the status bar note shown in the footer (pass `None` to restore shortcut hints).
@@ -665,6 +678,7 @@ impl FlowCodeEditorView {
             }
         }
 
+        let changed = self.diag_summary != summary;
         self.diag_summary = summary;
         self.editor.update(cx, |ed, cx| {
             let rope = ed.text().clone();
@@ -674,6 +688,12 @@ impl FlowCodeEditorView {
             }
             cx.notify();
         });
+        if changed {
+            cx.emit(FlowCodeEditorEvent::DiagnosticsChanged {
+                doc_id: self.doc_id.clone(),
+                summary: self.diag_summary.clone(),
+            });
+        }
     }
 
     fn schedule_diagnostics(&mut self, line_count: usize, cx: &mut Context<Self>) {

@@ -562,6 +562,7 @@ pub fn sync_graph_to_flow(
         }
     }
 
+    let prev_node_count = flow.nodes.len();
     let live_ids: HashSet<&str> = graph.nodes.keys().map(|id| id.as_str()).collect();
     flow.nodes.retain(|n| {
         if live_ids.contains(n.id.as_str()) {
@@ -572,6 +573,9 @@ pub fn sync_graph_to_flow(
         }
         false
     });
+    if flow.nodes.len() != prev_node_count && flow.interface.is_some() {
+        flow.interface = Some(flow.normalized_interface());
+    }
 
     let mut new_edges = Vec::with_capacity(graph.edges.len());
     for gedge in graph.edges.values() {
@@ -1305,5 +1309,80 @@ mod tests {
             checked += 1;
         }
         assert!(checked >= 8, "expected at least 8 sample flows, checked {checked}");
+    }
+
+    #[test]
+    fn sync_graph_to_flow_propagates_wire_and_node_deletions() {
+        use flow_editor_core::flow_doc::{FlowEdge, NodeTemplate, create_node_from_template};
+        use gpui_graph::CommandStack;
+
+        let mut flow = FlowDocument {
+            id: "test".into(),
+            name: "Delete Test".into(),
+            version: None,
+            format: 3,
+            metadata: None,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            interface: None,
+            extra: Default::default(),
+        };
+        let n_in = create_node_from_template(&flow, NodeTemplate::InputNumber, 0.0, 0.0);
+        let in_id = n_in.id.clone();
+        flow.nodes.push(n_in);
+        let n_code = create_node_from_template(&flow, NodeTemplate::Code, 280.0, 0.0);
+        let code_id = n_code.id.clone();
+        flow.nodes.push(n_code);
+        let n_out = create_node_from_template(&flow, NodeTemplate::Output, 560.0, 0.0);
+        let out_id = n_out.id.clone();
+        flow.nodes.push(n_out);
+        flow.edges.push(FlowEdge {
+            id: "e1".into(),
+            source: in_id.clone(),
+            target: code_id.clone(),
+            source_handle: Some("output".into()),
+            target_handle: Some("input".into()),
+            extra: Default::default(),
+        });
+        flow.edges.push(FlowEdge {
+            id: "e2".into(),
+            source: code_id.clone(),
+            target: out_id.clone(),
+            source_handle: Some("output".into()),
+            target_handle: Some("input".into()),
+            extra: Default::default(),
+        });
+        flow.interface = Some(flow.normalized_interface());
+
+        // 1. Delete a single wire via gpui-graph CommandStack and sync back to FlowDocument.
+        let (mut graph, map) = project_flow_to_graph(&flow);
+        assert_eq!(graph.edges.len(), 2);
+        let first_edge_id = graph.edges.keys().next().unwrap().clone();
+        graph.selection.select_only_edge(first_edge_id);
+        let cmd = CommandStack::build_delete_selection(&graph).expect("delete wire cmd");
+        let mut stack = CommandStack::default();
+        stack.execute(cmd, &mut graph);
+        sync_graph_to_flow(&graph, &map, &mut flow);
+        assert_eq!(flow.edges.len(), 1, "deleted wire must be removed from FlowDocument");
+        assert_eq!(flow.nodes.len(), 3, "nodes must remain intact when deleting a wire");
+
+        // 2. Delete a node via gpui-graph CommandStack and sync back (drops node, incident wire, and stale interface ref).
+        let (mut graph2, map2) = project_flow_to_graph(&flow);
+        graph2.selection.select_only_node(NodeId::new(&in_id));
+        let cmd2 = CommandStack::build_delete_selection(&graph2).expect("delete node cmd");
+        let mut stack2 = CommandStack::default();
+        stack2.execute(cmd2, &mut graph2);
+        sync_graph_to_flow(&graph2, &map2, &mut flow);
+        assert!(flow.find_node(&in_id).is_none(), "deleted node must be removed");
+        assert!(
+            flow.edges.iter().all(|e| e.source != in_id && e.target != in_id),
+            "incident edges must be removed when a node is deleted"
+        );
+        if let Some(iface) = &flow.interface {
+            assert!(
+                iface.inputs.is_empty(),
+                "deleted input node must be pruned from flow.interface"
+            );
+        }
     }
 }

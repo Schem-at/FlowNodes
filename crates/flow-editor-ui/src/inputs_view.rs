@@ -15,7 +15,7 @@ use flow_editor_core::flow_doc::{FlowDocument, FlowField, FlowType, is_field_vis
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px, rgba,
 };
 use gpui_component::ActiveTheme as _;
@@ -25,15 +25,15 @@ use serde_json::{Value, json};
 use crate::icon_provider::{
     IconProvider, SwatchIconProvider, render_block_thumbnail, with_icon_provider,
 };
-use crate::icons::{StudioIcon, icon};
+use crate::icons::{StudioIcon, has_studio_assets, icon};
 use crate::theme::{
     FONT_MONO, FONT_SANS, StudioPalette, accent_invert_bg, accent_invert_text, bg_inset, bg_panel,
-    bg_surface, bg_surface_hover, border_active, border_control, border_subtle, semantic_modified,
-    semantic_run_bg, semantic_run_hover, semantic_run_text, switch_knob, switch_off_track,
-    switch_on_track, text_muted, text_primary, text_secondary, with_palette,
+    bg_surface, bg_surface_hover, border_active, border_control, border_strong, border_subtle,
+    semantic_modified, semantic_run_bg, semantic_run_hover, semantic_run_text, switch_knob,
+    switch_off_track, switch_on_track, text_muted, text_primary, text_secondary, with_palette,
 };
 
-/// Events emitted by [`FlowInputsView`] when a parameter changes or the user triggers Run.
+/// Events emitted by [`FlowInputsView`] when a parameter changes or the user triggers Save/Run.
 #[derive(Clone, Debug)]
 pub enum FlowInputsEvent {
     ValueChanged {
@@ -42,6 +42,7 @@ pub enum FlowInputsEvent {
         value: Value,
     },
     ResetDefaults,
+    SaveRequested,
     RunRequested,
 }
 
@@ -49,6 +50,7 @@ pub enum FlowInputsEvent {
 pub struct FlowInputsOptions {
     pub icons: Arc<dyn IconProvider>,
     pub palette_override: Option<StudioPalette>,
+    pub show_save_button: bool,
     pub show_run_button: bool,
     pub in_world_preview: bool,
 }
@@ -58,6 +60,7 @@ impl Default for FlowInputsOptions {
         Self {
             icons: Arc::new(SwatchIconProvider),
             palette_override: None,
+            show_save_button: true,
             show_run_button: true,
             in_world_preview: false,
         }
@@ -124,8 +127,10 @@ pub struct FlowInputsView {
     flow: FlowDocument,
     icons: Arc<dyn IconProvider>,
     palette_override: Option<StudioPalette>,
+    show_save_button: bool,
     show_run_button: bool,
     in_world_preview: bool,
+    dirty: bool,
     active_block_picker: Option<String>,
     block_search_input: Entity<InputState>,
     block_search_query: String,
@@ -166,8 +171,10 @@ impl FlowInputsView {
             flow,
             icons: options.icons,
             palette_override: options.palette_override,
+            show_save_button: options.show_save_button,
             show_run_button: options.show_run_button,
             in_world_preview: options.in_world_preview,
+            dirty: false,
             active_block_picker: None,
             block_search_input,
             block_search_query: String::new(),
@@ -198,6 +205,18 @@ impl FlowInputsView {
     pub fn set_palette_override(&mut self, pal: Option<StudioPalette>, cx: &mut Context<Self>) {
         self.palette_override = pal;
         cx.notify();
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Synchronize shared workspace unsaved state onto this inputs view.
+    pub fn set_dirty(&mut self, dirty: bool, cx: &mut Context<Self>) {
+        if self.dirty != dirty {
+            self.dirty = dirty;
+            cx.notify();
+        }
     }
 
     fn sync_text_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -246,6 +265,7 @@ impl FlowInputsView {
     ) {
         if let Some(node) = self.flow.find_node_mut(node_id) {
             node.set_canvas_value(value.clone());
+            self.dirty = true;
             cx.emit(FlowInputsEvent::ValueChanged {
                 node_id: node_id.to_owned(),
                 field_name: field_name.to_owned(),
@@ -261,9 +281,30 @@ impl FlowInputsView {
                 node.reset_to_default();
             }
         }
+        self.dirty = true;
         self.sync_text_inputs(window, cx);
         cx.emit(FlowInputsEvent::ResetDefaults);
         cx.notify();
+    }
+
+    fn on_capture_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mods = event.keystroke.modifiers;
+        let cmd = mods.platform || mods.control;
+        let key = event.keystroke.key.as_str();
+        if cmd && !mods.alt && !mods.shift && key.eq_ignore_ascii_case("s") {
+            cx.stop_propagation();
+            cx.emit(FlowInputsEvent::SaveRequested);
+            return;
+        }
+        if cmd && !mods.alt && key == "enter" {
+            cx.stop_propagation();
+            cx.emit(FlowInputsEvent::RunRequested);
+        }
     }
 }
 
@@ -274,7 +315,8 @@ impl Render for FlowInputsView {
             .unwrap_or_else(|| StudioPalette::from_gpui_theme(cx.theme()));
         let rows = visible_input_rows(&self.flow);
         let overridden_count = rows.iter().filter(|r| r.is_overridden).count();
-        let run_label = if self.in_world_preview {
+        let has_icons = has_studio_assets(cx);
+        let run_label = if self.in_world_preview && !self.show_save_button {
             "Run in World"
         } else {
             "Run"
@@ -282,6 +324,11 @@ impl Render for FlowInputsView {
 
         with_palette(pal, || {
             with_icon_provider(&self.icons, || {
+                let save_fg = if self.dirty {
+                    text_primary()
+                } else {
+                    text_secondary()
+                };
                 let header = div()
                     .h(px(34.0))
                     .px(px(10.0))
@@ -292,32 +339,47 @@ impl Render for FlowInputsView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(icon(StudioIcon::Sliders, 12.5, text_secondary()))
+                            .gap(px(5.0))
+                            .min_w_0()
+                            .when(has_icons, |el| {
+                                el.child(icon(StudioIcon::Sliders, 12.5, text_secondary()))
+                            })
                             .child(
                                 div()
                                     .text_size(px(12.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgba(text_primary()))
+                                    .truncate()
                                     .child(format!("Inputs ({})", rows.len())),
-                            ),
+                            )
+                            .when(self.dirty, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(rgba(semantic_modified())),
+                                )
+                            }),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(4.0))
+                            .flex_shrink_0()
                             .when(overridden_count > 0, |el| {
                                 el.child(
                                     div()
                                         .id("flow-inputs-reset")
                                         .h(px(22.0))
-                                        .px(px(7.0))
+                                        .px(px(6.0))
                                         .rounded(px(4.0))
                                         .cursor_pointer()
                                         .bg(rgba(bg_surface()))
@@ -334,12 +396,60 @@ impl Render for FlowInputsView {
                                         .child("Reset"),
                                 )
                             })
+                            .when(self.show_save_button, |el| {
+                                el.child(
+                                    div()
+                                        .id("flow-inputs-save")
+                                        .h(px(24.0))
+                                        .px(px(6.0))
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .bg(rgba(bg_surface()))
+                                        .border_1()
+                                        .border_color(rgba(if self.dirty {
+                                            border_strong()
+                                        } else {
+                                            border_control()
+                                        }))
+                                        .hover(|s| {
+                                            s.bg(rgba(bg_surface_hover()))
+                                                .text_color(rgba(text_primary()))
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .text_size(px(10.5))
+                                        .font_weight(if self.dirty {
+                                            gpui::FontWeight::MEDIUM
+                                        } else {
+                                            gpui::FontWeight::NORMAL
+                                        })
+                                        .text_color(rgba(save_fg))
+                                        .on_click(cx.listener(|_this, _, _, cx| {
+                                            cx.emit(FlowInputsEvent::SaveRequested);
+                                        }))
+                                        .when(self.dirty, |el| {
+                                            el.child(
+                                                div()
+                                                    .w(px(5.0))
+                                                    .h(px(5.0))
+                                                    .flex_shrink_0()
+                                                    .rounded_full()
+                                                    .bg(rgba(semantic_modified())),
+                                            )
+                                        })
+                                        .when(has_icons, |el| {
+                                            el.child(icon(StudioIcon::Save, 10.5, save_fg))
+                                        })
+                                        .child("Save"),
+                                )
+                            })
                             .when(self.show_run_button, |el| {
                                 el.child(
                                     div()
                                         .id("flow-inputs-run")
                                         .h(px(24.0))
-                                        .px(px(8.0))
+                                        .px(px(7.0))
                                         .rounded(px(5.0))
                                         .cursor_pointer()
                                         .bg(rgba(semantic_run_bg()))
@@ -353,7 +463,13 @@ impl Render for FlowInputsView {
                                         .on_click(cx.listener(|_this, _, _, cx| {
                                             cx.emit(FlowInputsEvent::RunRequested);
                                         }))
-                                        .child(icon(StudioIcon::Play, 10.0, semantic_run_text()))
+                                        .when(has_icons, |el| {
+                                            el.child(icon(
+                                                StudioIcon::Play,
+                                                10.0,
+                                                semantic_run_text(),
+                                            ))
+                                        })
                                         .child(run_label),
                                 )
                             }),
@@ -396,6 +512,7 @@ impl Render for FlowInputsView {
                     .bg(rgba(bg_panel()))
                     .font_family(FONT_SANS)
                     .track_focus(&self.focus_handle)
+                    .capture_key_down(cx.listener(Self::on_capture_key_down))
                     .child(header)
                     .child(body)
             })

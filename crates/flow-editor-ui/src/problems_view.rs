@@ -15,7 +15,7 @@ use gpui::{
 use gpui_component::ActiveTheme as _;
 
 use crate::code_editor::{ScriptDiagnosticsSummary, extract_error_location, short_error_reason};
-use crate::icons::{StudioIcon, icon};
+use crate::icons::{StudioIcon, has_studio_assets, icon};
 use crate::theme::{
     FONT_MONO, FONT_SANS, StudioPalette, accent_invert_bg, accent_invert_text, bg_inset, bg_panel,
     bg_surface, bg_surface_hover, border_active, border_control, border_subtle, semantic_err,
@@ -183,6 +183,7 @@ impl Render for FlowProblemsView {
             .unwrap_or_else(|| StudioPalette::from_gpui_theme(cx.theme()));
         let (err_count, warn_count) = self.counts();
         let visible = filter_and_sort_problems(&self.items, self.filter);
+        let has_icons = has_studio_assets(cx);
 
         with_palette(pal, || {
             let header = div()
@@ -201,7 +202,9 @@ impl Render for FlowProblemsView {
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .child(icon(StudioIcon::Terminal, 12.5, text_secondary()))
+                        .when(has_icons, |el| {
+                            el.child(icon(StudioIcon::Terminal, 12.5, text_secondary()))
+                        })
                         .child(
                             div()
                                 .text_size(px(12.0))
