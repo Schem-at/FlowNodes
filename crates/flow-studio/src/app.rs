@@ -1392,7 +1392,7 @@ impl FlowStudioView {
                 let col_0 = col_1.saturating_sub(1);
                 let pos = gpui_component::input::Position::new(line_0 as u32, col_0 as u32);
                 let end_pos = gpui_component::input::Position::new(line_0 as u32, (col_0 + 1) as u32);
-                let short_msg = short_error_reason(err_msg);
+                let short_msg = crate::code_editor::short_error_reason(err_msg);
                 summary.errors += 1;
                 summary.positions.push(pos);
                 summary.line_errors.push(ScriptLineError {
@@ -13918,31 +13918,6 @@ fn infer_widget_from_input_call(
 
 /// Strip outer `"Node 'X' (id): runtime: "` and trailing `"(line N, col M)"` wrappers so
 /// inline error pills beside the offending code line show the crisp core message.
-fn short_error_reason(raw: &str) -> String {
-    let mut s = raw.trim();
-    if let Some(rest) = s.strip_prefix("Node ")
-        && let Some((_, after)) = rest.split_once("): ")
-    {
-        s = after.trim();
-    }
-    if let Some(rest) = s
-        .strip_prefix("TypeScript parse error ")
-        .or_else(|| s.strip_prefix("TypeScript transform error "))
-        && let Some((_, after)) = rest.split_once(": ")
-    {
-        s = after.trim();
-    }
-    if let Some((_, after)) = s.split_once(": runtime: ") {
-        s = after.trim();
-    }
-    if let Some(idx) = s.rfind(" (line ")
-        && s.ends_with(')')
-    {
-        s = s[..idx].trim();
-    }
-    s.to_owned()
-}
-
 fn render_stale_preview_chip() -> gpui::AnyElement {
     let warn = semantic_warn();
     let warn_bg = (warn & 0xffff_ff00) | 0x22;

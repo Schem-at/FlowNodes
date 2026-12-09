@@ -243,6 +243,22 @@ pub fn load_doc_image_native(path: &str) -> Option<(Arc<RenderImage>, u32, u32)>
     None
 }
 
+/// Render the Reference & Guides content filling its parent container (`size_full()`),
+/// suitable for embedding directly inside a `panel-lib` panel (`FlowReferenceView`) or drawer.
+#[allow(clippy::too_many_arguments)]
+pub fn render_reference_panel(
+    state: &ReferenceModalState,
+    search_input: &Entity<InputState>,
+    doc_images: &HashMap<String, DocImageEntry>,
+    left_w: f32,
+    show_close: bool,
+    on_action: Rc<dyn Fn(ReferenceModalAction, &mut gpui::Window, &mut gpui::App)>,
+) -> AnyElement {
+    render_reference_card(state, search_input, doc_images, left_w, show_close, on_action)
+        .size_full()
+        .into_any_element()
+}
+
 /// Render the centered Reference & Guides modal overlay.
 #[allow(clippy::too_many_arguments)]
 pub fn render_reference_modal(
@@ -256,8 +272,48 @@ pub fn render_reference_modal(
     let modal_w = (window_w - 64.0).clamp(680.0, 1080.0);
     let modal_h = (window_h - 64.0).clamp(480.0, 760.0);
     let left_w = if modal_w < 820.0 { 248.0 } else { 290.0 };
-
     let backdrop_close = on_action.clone();
+
+    let modal_card = render_reference_card(state, search_input, doc_images, left_w, true, on_action)
+        .w(px(modal_w))
+        .h(px(modal_h))
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(rgba(border_strong()))
+        .shadow_xl()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation());
+
+    deferred(
+        div()
+            .id("reference-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x0000007a))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                backdrop_close(ReferenceModalAction::Close, window, cx);
+            })
+            .child(modal_card),
+    )
+    .with_priority(60)
+    .into_any_element()
+}
+
+fn render_reference_card(
+    state: &ReferenceModalState,
+    search_input: &Entity<InputState>,
+    doc_images: &HashMap<String, DocImageEntry>,
+    left_w: f32,
+    show_close: bool,
+    on_action: Rc<dyn Fn(ReferenceModalAction, &mut gpui::Window, &mut gpui::App)>,
+) -> gpui::Stateful<gpui::Div> {
     let close_btn = on_action.clone();
 
     let api_count = API_SPECS.len();
@@ -353,25 +409,27 @@ pub fn render_reference_modal(
             }
             seg
         })
-        .child(
-            div()
-                .id("ref-modal-close")
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .bg(rgba(bg_surface()))
-                .border_1()
-                .border_color(rgba(border_control()))
-                .text_size(px(11.0))
-                .text_color(rgba(text_secondary()))
-                .hover(|s| s.bg(rgba(bg_surface_hover())).text_color(rgba(text_primary())))
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
-                    close_btn(ReferenceModalAction::Close, window, cx);
-                })
-                .child("Esc"),
-        );
+        .when(show_close, |el| {
+            el.child(
+                div()
+                    .id("ref-modal-close")
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .bg(rgba(bg_surface()))
+                    .border_1()
+                    .border_color(rgba(border_control()))
+                    .text_size(px(11.0))
+                    .text_color(rgba(text_secondary()))
+                    .hover(|s| s.bg(rgba(bg_surface_hover())).text_color(rgba(text_primary())))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        close_btn(ReferenceModalAction::Close, window, cx);
+                    })
+                    .child("Esc"),
+            )
+        });
 
     // Category filter bar (visible in All & API modes)
     let category_bar = (state.mode != ReferenceMode::Guides).then(|| {
@@ -503,23 +561,13 @@ pub fn render_reference_modal(
         )
         .child("↑↓ navigate · Enter insert · Esc close · Live-verified against flow-engine");
 
-    // Modal card
-    let modal_card = div()
+    div()
         .id("reference-modal-card")
-        .w(px(modal_w))
-        .h(px(modal_h))
         .flex()
         .flex_col()
         .overflow_hidden()
-        .rounded(px(12.0))
         .bg(rgba(bg_overlay()))
-        .border_1()
-        .border_color(rgba(border_strong()))
-        .shadow_xl()
         .font_family(FONT_SANS)
-        .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(header)
         .when_some(category_bar, |el, bar| el.child(bar))
         .child(
@@ -532,27 +580,7 @@ pub fn render_reference_modal(
                 .child(left_pane)
                 .child(right_pane),
         )
-        .child(footer);
-
-    deferred(
-        div()
-            .id("reference-modal-backdrop")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(0x0000007a))
-            .occlude()
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                cx.stop_propagation();
-                backdrop_close(ReferenceModalAction::Close, window, cx);
-            })
-            .child(modal_card),
-    )
-    .with_priority(60)
-    .into_any_element()
+        .child(footer)
 }
 
 fn render_results_list(

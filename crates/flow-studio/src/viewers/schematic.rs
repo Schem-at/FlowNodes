@@ -985,6 +985,38 @@ mod tests {
         }
         let model = SchematicModel::from_schematic(schem);
         assert_eq!(model.dims, [4, 4, 4]);
+
+        // Also verify the plug-in MesherPreviewProvider end-to-end (load -> render -> release).
+        let bytes = model.export_schem_bytes().expect("export schem");
+        let provider = MesherPreviewProvider::new();
+        assert!(flow_editor_ui::PreviewProvider::capabilities(&provider).panel_images);
+        let id = flow_editor_core::preview::BuildId(42);
+        let summary = flow_editor_ui::PreviewProvider::load_build(
+            &provider,
+            id,
+            flow_editor_core::preview::BuildSource::Bytes {
+                bytes: Arc::new(bytes),
+                format: "schem".into(),
+            },
+        )
+        .expect("load_build via MesherPreviewProvider");
+        assert_eq!(summary.dims, [4, 4, 4]);
+        assert_eq!(summary.voxel_count, 64);
+        let frame = flow_editor_ui::PreviewProvider::render_preview(
+            &provider,
+            flow_editor_core::preview::PreviewRequest::node_thumbnail(id, 1, 1.0),
+        )
+        .expect("render_preview via MesherPreviewProvider");
+        assert_eq!((frame.width, frame.height), (240, 150));
+        flow_editor_ui::PreviewProvider::release_build(&provider, id);
+        assert_eq!(
+            flow_editor_ui::PreviewProvider::render_preview(
+                &provider,
+                flow_editor_core::preview::PreviewRequest::node_thumbnail(id, 2, 1.0),
+            )
+            .err(),
+            Some(flow_editor_core::preview::PreviewError::NotFound(id))
+        );
         assert_eq!(model.voxel_count, 64);
         assert_eq!(model.unique_blocks, 2);
 

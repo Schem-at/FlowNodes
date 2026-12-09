@@ -8,6 +8,7 @@
 //!    3D mesher or `flow-engine`/QuickJS) via `panel_host::register_view`.
 
 pub mod code_editor;
+pub mod code_view;
 pub mod completion_popup;
 pub mod container_composer;
 pub mod host;
@@ -17,11 +18,13 @@ pub mod inline_values;
 pub mod palette_composer;
 pub mod preview_provider;
 pub mod reference_modal;
+pub mod reference_view;
 pub mod theme;
 
 pub use flow_api_spec;
 pub use flow_editor_core;
 
+pub use code_view::{FlowCodeEditorEvent, FlowCodeEditorOptions, FlowCodeEditorView};
 pub use host::{CallbackEditorHost, FlowEditorHost, NoopEditorHost};
 pub use icon_provider::{
     IconProvider, SwatchIconProvider, render_block_thumbnail, render_block_thumbnail_with,
@@ -32,4 +35,5 @@ pub use preview_provider::{
     NoopPreviewProvider, PreviewFrame, PreviewProvider, bgra_to_render_image,
     pixels_to_render_image, rgba_to_render_image,
 };
+pub use reference_view::{FlowReferenceEvent, FlowReferenceView};
 pub use theme::{StudioPalette, StudioThemeMode, with_palette};

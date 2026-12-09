@@ -3614,6 +3614,34 @@ pub fn insert_line_above_edit(src: &str, cursor: usize) -> (Range<usize>, String
 
 /// Extract a 1-based `(line, col)` location from a TypeScript parse or QuickJS runtime error string
 /// (e.g., `at line 4, col 49: ...`, `at script.js:17:5`, `at <eval>:42:7`, `line 18`), if present.
+/// Strip noisy wrapper prefixes/suffixes from a runtime or parse error so the inline error pill
+/// and editor diagnostic message stay crisp and readable.
+pub fn short_error_reason(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("Node ")
+        && let Some((_, after)) = rest.split_once("): ")
+    {
+        s = after.trim();
+    }
+    if let Some(rest) = s
+        .strip_prefix("TypeScript parse error ")
+        .or_else(|| s.strip_prefix("TypeScript transform error "))
+        && let Some((_, after)) = rest.split_once(": ")
+    {
+        s = after.trim();
+    }
+    if let Some((_, after)) = s.split_once(": runtime: ") {
+        s = after.trim();
+    }
+    if let Some(idx) = s.rfind(" (line ")
+        && s.ends_with(')')
+    {
+        s = s[..idx].trim();
+    }
+    s.to_owned()
+}
+
+/// Compute `extract_error_location` from a compiler or QuickJS runtime error string.
 pub fn extract_error_location(error_msg: &str) -> Option<(usize, usize)> {
     let bytes = error_msg.as_bytes();
     let lower = error_msg.to_ascii_lowercase();

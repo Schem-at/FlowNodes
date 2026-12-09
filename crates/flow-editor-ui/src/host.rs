@@ -42,14 +42,18 @@ pub struct NoopEditorHost;
 
 impl FlowEditorHost for NoopEditorHost {}
 
+type ScriptActionCb = Arc<dyn Fn(&ScriptDocument) -> Result<(), String> + Send + Sync>;
+type SourceChangeCb = Arc<dyn Fn(&str, &str) + Send + Sync>;
+type OpenUrlCb = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Closure-backed [`FlowEditorHost`] so thin hosts like `panel_host::register_view("flow.code", ...)`
 /// can wire save/run/change callbacks in a few lines without defining a boilerplate struct.
 pub struct CallbackEditorHost {
     caps: HostCapabilities,
-    on_save: Option<Arc<dyn Fn(&ScriptDocument) -> Result<(), String> + Send + Sync>>,
-    on_run: Option<Arc<dyn Fn(&ScriptDocument) -> Result<(), String> + Send + Sync>>,
-    on_change: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>,
-    on_open_url: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    on_save: Option<ScriptActionCb>,
+    on_run: Option<ScriptActionCb>,
+    on_change: Option<SourceChangeCb>,
+    on_open_url: Option<OpenUrlCb>,
 }
 
 impl CallbackEditorHost {
