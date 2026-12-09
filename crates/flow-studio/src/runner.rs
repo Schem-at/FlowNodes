@@ -59,6 +59,22 @@ pub struct FlowRunResult {
     pub out_dir: Option<PathBuf>,
 }
 
+impl FlowRunResult {
+    /// Convert this run result into the host-agnostic [`flow_editor_ui::projection::GraphRunOverlay`]
+    /// consumed by `project_flow_to_graph_with_run` and `FlowGraphView`.
+    pub fn to_graph_overlay(&self) -> flow_editor_ui::projection::GraphRunOverlay {
+        let node_previews = self
+            .node_viewers
+            .iter()
+            .map(|(id, viewer)| (id.clone(), (viewer.thumbnail(), viewer.short_summary())))
+            .collect();
+        flow_editor_ui::projection::GraphRunOverlay {
+            trace: self.trace.clone(),
+            node_previews,
+        }
+    }
+}
+
 /// Map decoded output viewers onto matching output / preview / export canvas node IDs,
 /// and populate traced JSON values for non-output nodes.
 pub fn map_viewers_to_nodes(flow: &FlowDocument, res: &mut FlowRunResult) {

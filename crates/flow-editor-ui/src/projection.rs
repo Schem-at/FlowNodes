@@ -11,14 +11,24 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::catalog::{PaletteChoice, catalog};
-use crate::flow_doc::{
+use flow_editor_core::catalog::{PaletteChoice, catalog};
+use flow_editor_core::flow_doc::{
     FlowDocument, FlowEdge, FlowField, FlowNode, FlowType, InterfaceItem, SECTION_HANDLE,
     extract_node_ports, is_field_visible, is_type_compatible, normalize_interface,
     section_object_type,
 };
-use crate::runner::FlowRunResult;
+use flow_editor_core::run_types::NodeTraceEntry;
 use crate::theme::*;
+
+/// Lightweight run-time overlay fed into [`project_flow_to_graph_with_run`] so any host
+/// (website mesher, desktop studio, or in-game Minecraft offscreen preview provider) can
+/// supply per-node execution trace timings/statuses and rendered output thumbnails without
+/// coupling `projection` to any specific runner or mesher.
+#[derive(Clone, Default)]
+pub struct GraphRunOverlay {
+    pub trace: HashMap<String, NodeTraceEntry>,
+    pub node_previews: HashMap<String, (Option<Arc<RenderImage>>, String)>,
+}
 
 /// User interaction triggered directly from an inline widget embedded inside a canvas node or section row.
 #[derive(Clone, Debug)]
@@ -119,7 +129,6 @@ fn format_value_short(val: &Value) -> String {
 }
 
 /// Project a Flow format-3 document into a `gpui-graph` `GraphState` plus its bidirectional projection map.
-#[cfg(test)]
 pub fn project_flow_to_graph(flow: &FlowDocument) -> (GraphState, FlowProjectionMap) {
     project_flow_to_graph_with_run(flow, None)
 }
@@ -128,7 +137,7 @@ pub fn project_flow_to_graph(flow: &FlowDocument) -> (GraphState, FlowProjection
 /// inline input controls, conditional `when` dimming, block swatches, and output/preview thumbnails.
 pub fn project_flow_to_graph_with_run(
     flow: &FlowDocument,
-    last_run: Option<&FlowRunResult>,
+    last_run: Option<&GraphRunOverlay>,
 ) -> (GraphState, FlowProjectionMap) {
     let mut graph = GraphState::new();
     let mut map = FlowProjectionMap::default();
@@ -404,11 +413,12 @@ pub fn project_flow_to_graph_with_run(
                 (286.0, 44.0, true, None)
             }
             "output" | "preview" | "export" => {
-                if let Some(viewer) = last_run.and_then(|r| r.node_viewers.get(&node.id)) {
-                    let thumb = viewer.thumbnail();
-                    let summary = viewer.short_summary();
+                if let Some((thumb, summary)) =
+                    last_run.and_then(|r| r.node_previews.get(&node.id))
+                {
                     let h = if thumb.is_some() { 164.0 } else { 32.0 };
-                    map.viewer_previews.insert(node.id.clone(), (thumb, summary));
+                    map.viewer_previews
+                        .insert(node.id.clone(), (thumb.clone(), summary.clone()));
                     (264.0, h, false, None)
                 } else if node.node_type == "export" {
                     let fmt = node
@@ -1252,7 +1262,7 @@ pub fn build_flow_section_row_renderer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bundle::load_flow_bytes;
+    use flow_editor_core::bundle::load_flow_bytes;
 
     #[test]
     fn projects_all_reference_format_3_flows_with_valid_edge_endpoints() {

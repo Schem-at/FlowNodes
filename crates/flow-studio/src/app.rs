@@ -1337,7 +1337,8 @@ impl FlowStudioView {
     }
 
     fn reproject_canvas(&mut self, fit_view: bool, cx: &mut Context<Self>) {
-        let (graph, map) = project_flow_to_graph_with_run(&self.flow, self.last_run.as_ref());
+        let overlay = self.last_run.as_ref().map(|r| r.to_graph_overlay());
+        let (graph, map) = project_flow_to_graph_with_run(&self.flow, overlay.as_ref());
         let projection = Arc::new(map);
         let hooks = GraphHooks {
             can_connect: Some(build_flow_can_connect_hook(projection.clone())),

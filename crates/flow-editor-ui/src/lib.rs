@@ -11,12 +11,16 @@ pub mod code_editor;
 pub mod code_view;
 pub mod completion_popup;
 pub mod container_composer;
+#[cfg(feature = "graph")]
+pub mod graph_view;
 pub mod host;
 pub mod icon_provider;
 pub mod icons;
 pub mod inline_values;
 pub mod palette_composer;
 pub mod preview_provider;
+#[cfg(feature = "graph")]
+pub mod projection;
 pub mod reference_modal;
 pub mod reference_view;
 pub mod theme;
@@ -25,6 +29,8 @@ pub use flow_api_spec;
 pub use flow_editor_core;
 
 pub use code_view::{FlowCodeEditorEvent, FlowCodeEditorOptions, FlowCodeEditorView};
+#[cfg(feature = "graph")]
+pub use graph_view::{FlowGraphEvent, FlowGraphOptions, FlowGraphView};
 pub use host::{CallbackEditorHost, FlowEditorHost, NoopEditorHost};
 pub use icon_provider::{
     IconProvider, SwatchIconProvider, render_block_thumbnail, render_block_thumbnail_with,

@@ -13,7 +13,7 @@ pub use flow_editor_ui::inline_values;
 pub mod item_icons;
 pub use flow_editor_core::node_focus;
 pub use flow_editor_ui::palette_composer;
-pub mod projection;
+pub use flow_editor_ui::projection;
 pub use flow_editor_ui::reference_modal;
 pub mod runner;
 pub use flow_editor_core::snippets;
