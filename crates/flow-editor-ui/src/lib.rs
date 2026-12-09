@@ -17,8 +17,10 @@ pub mod host;
 pub mod icon_provider;
 pub mod icons;
 pub mod inline_values;
+pub mod inputs_view;
 pub mod palette_composer;
 pub mod preview_provider;
+pub mod problems_view;
 #[cfg(feature = "graph")]
 pub mod projection;
 pub mod reference_modal;
@@ -37,9 +39,14 @@ pub use icon_provider::{
     render_item_thumbnail, render_item_thumbnail_with, set_default_icon_provider,
     with_icon_provider,
 };
+pub use inputs_view::{FlowInputsEvent, FlowInputsOptions, FlowInputsView, InputFieldRow};
 pub use preview_provider::{
     NoopPreviewProvider, PreviewFrame, PreviewProvider, bgra_to_render_image,
     pixels_to_render_image, rgba_to_render_image,
+};
+pub use problems_view::{
+    FlowProblemsEvent, FlowProblemsView, ProblemFilter, ProblemItem, ProblemSeverity,
+    filter_and_sort_problems, problem_from_run_status, problems_from_diagnostics,
 };
 pub use reference_view::{FlowReferenceEvent, FlowReferenceView};
 pub use theme::{StudioPalette, StudioThemeMode, with_palette};
