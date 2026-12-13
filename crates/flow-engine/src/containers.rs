@@ -99,83 +99,19 @@ pub fn container_spec_for_block(block_state: &str) -> ContainerKindSpec {
     }
 }
 
-/// Vanilla Minecraft max stack size for an item ID (`1`, `16`, or `64`).
+/// Vanilla Minecraft max stack size for an item ID (`1`, `16`, or `64`),
+/// sourced from Nucleation's `blockpedia` item registry (defaults to `64` for unknown/modded items).
 pub fn max_stack_size(item_id: &str) -> u32 {
-    let short = item_id
-        .trim()
-        .strip_prefix("minecraft:")
-        .unwrap_or(item_id.trim());
-
-    // Stack-to-16 items
-    if matches!(
-        short,
-        "ender_pearl"
-            | "snowball"
-            | "egg"
-            | "bucket"
-            | "armor_stand"
-            | "honey_bottle"
-            | "written_book"
-            | "wind_charge"
-    ) || short.ends_with("_sign")
-        || short.ends_with("_banner")
-    {
-        return 16;
+    let trimmed = item_id.trim();
+    if trimmed.is_empty() {
+        return 64;
     }
-
-    // Non-stackable (max stack 1) items
-    if short.starts_with("music_disc_")
-        || short.ends_with("_sword")
-        || short.ends_with("_pickaxe")
-        || short.ends_with("_axe")
-        || short.ends_with("_shovel")
-        || short.ends_with("_hoe")
-        || short.ends_with("_helmet")
-        || short.ends_with("_chestplate")
-        || short.ends_with("_leggings")
-        || short.ends_with("_boots")
-        || short.ends_with("_horse_armor")
-        || short.ends_with("_shulker_box")
-        || short == "shulker_box"
-        || short.ends_with("_bed")
-        || short.ends_with("_boat")
-        || short.ends_with("_raft")
-        || short.ends_with("_bucket")
-        || short.ends_with("_minecart")
-        || short.ends_with("_stew")
-        || short.ends_with("_soup")
-        || matches!(
-            short,
-            "bow"
-                | "crossbow"
-                | "trident"
-                | "mace"
-                | "shield"
-                | "elytra"
-                | "fishing_rod"
-                | "flint_and_steel"
-                | "shears"
-                | "spyglass"
-                | "brush"
-                | "goat_horn"
-                | "saddle"
-                | "minecart"
-                | "potion"
-                | "splash_potion"
-                | "lingering_potion"
-                | "enchanted_book"
-                | "writable_book"
-                | "totem_of_undying"
-                | "cake"
-                | "carrot_on_a_stick"
-                | "warped_fungus_on_a_stick"
-                | "bundle"
-        )
-    {
-        return 1;
+    if trimmed.contains(':') {
+        nucleation::blockpedia::item_max_stack_size(trimmed).unwrap_or(64)
+    } else {
+        let canon = format!("minecraft:{trimmed}");
+        nucleation::blockpedia::item_max_stack_size(&canon).unwrap_or(64)
     }
-
-    64
 }
 
 /// One occupied slot inside a container.

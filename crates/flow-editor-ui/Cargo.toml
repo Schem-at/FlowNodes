@@ -21,7 +21,7 @@ gpui.workspace = true
 gpui-component.workspace = true
 gpui-graph = { path = "../gpui-graph", optional = true }
 # Zero-mesher, zero-wgpu blockpedia/Oklab helpers only (already linked by flow-editor-core).
-nucleation = { git = "https://github.com/Schem-at/Nucleation.git", rev = "06f02b814dc3962ffbfbdca2379167ba147e27e6", default-features = false }
+nucleation = { git = "https://github.com/Schem-at/Nucleation.git", tag = "v0.17.0", default-features = false }
 # Only Frame/RgbaImage for GPUI RenderImage construction (already pulled by gpui-pre; zero codecs).
 image = { version = "0.25", default-features = false }
 serde.workspace = true

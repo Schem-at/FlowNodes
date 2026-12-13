@@ -481,7 +481,8 @@ pub(crate) fn render_block_picture_rgba(
                 });
 
             apply_block_tints(short, pack, overlay_name.as_deref(), &mut top, &mut front, &mut side);
-            let height_frac = block_height_fraction(short);
+            let full_id = format!("minecraft:{short}");
+            let height_frac = block_height_fraction(short, nucleation::blockpedia::get_block(&full_id));
             return Some(rasterize_isometric_cube(
                 &top,
                 &front,
@@ -492,23 +493,32 @@ pub(crate) fn render_block_picture_rgba(
         }
     }
 
-    // 3. Direct texture & derived-name fallback (fluids, entity-rendered blocks, waxed copper,
+    // 3. Direct texture & blockpedia base_block fallback (fluids, entity-rendered blocks,
     //    stairs/slabs/fences/beds/shulkers whose model may be missing or custom).
     if let Some(mut frame) = fallback_texture_frame(pack, short) {
         if let Some(tint) = default_biome_tint(short) {
             frame.apply_tint(tint);
         }
-        let height_frac = block_height_fraction(short);
-        if is_full_cube
-            || short.ends_with("_slab")
-            || short.ends_with("_stairs")
-            || short.ends_with("_wool")
-            || short.ends_with("_concrete")
-            || short.ends_with("_shulker_box")
-            || short.ends_with("_bed")
-            || short.ends_with("chest")
-            || matches!(short, "water" | "lava" | "bubble_column")
-        {
+        let full_id = format!("minecraft:{short}");
+        let facts = nucleation::blockpedia::get_block(&full_id);
+        let height_frac = block_height_fraction(short, facts);
+        let render_as_cube = is_full_cube
+            || facts.is_some_and(|f| {
+                f.full_cube
+                    || matches!(
+                        f.kind,
+                        "minecraft:slab"
+                            | "minecraft:stair"
+                            | "minecraft:shulker_box"
+                            | "minecraft:bed"
+                            | "minecraft:chest"
+                            | "minecraft:trapped_chest"
+                            | "minecraft:ender_chest"
+                            | "minecraft:liquid"
+                            | "minecraft:bubble_column"
+                    )
+            });
+        if render_as_cube {
             return Some(rasterize_isometric_cube(
                 &frame,
                 &frame,
@@ -551,21 +561,23 @@ fn apply_block_tints(
     }
 }
 
-fn block_height_fraction(short: &str) -> f32 {
-    if short.ends_with("_slab") {
-        0.5
-    } else if short.ends_with("_carpet")
-        || short.ends_with("_pressure_plate")
-        || short == "snow"
-        || short == "moss_carpet"
-        || short == "pale_moss_carpet"
-    {
-        0.2
-    } else if short.ends_with("_trapdoor") || short.ends_with("_button") {
-        0.25
-    } else {
-        1.0
+fn block_height_fraction(short: &str, facts: Option<&nucleation::blockpedia::BlockFacts>) -> f32 {
+    if let Some(f) = facts {
+        return match f.kind {
+            "minecraft:slab" | "minecraft:weathering_copper_slab" => 0.5,
+            "minecraft:carpet"
+            | "minecraft:wool_carpet"
+            | "minecraft:mossy_carpet"
+            | "minecraft:pressure_plate"
+            | "minecraft:weighted_pressure_plate"
+            | "minecraft:snow_layer" => 0.2,
+            "minecraft:trapdoor"
+            | "minecraft:weathering_copper_trapdoor"
+            | "minecraft:button" => 0.25,
+            _ => 1.0,
+        };
     }
+    if short == "snow" { 0.2 } else { 1.0 }
 }
 
 fn fallback_texture_frame(pack: &ResourcePackSource, short: &str) -> Option<TextureFrame> {
@@ -601,38 +613,14 @@ fn fallback_texture_frame(pack: &ResourcePackSource, short: &str) -> Option<Text
         }
     }
 
-    // Derived material names (waxed copper, stairs/slabs/walls/fences/beds/banners/shulkers).
-    let stripped = short.strip_prefix("waxed_").unwrap_or(short);
-    if stripped != short
-        && let Some(frame) = fallback_texture_frame(pack, stripped)
-    {
-        return Some(frame);
-    }
-    for (suffix, replacements) in [
-        ("_stairs", &["", "s", "_planks", "_block"][..]),
-        ("_slab", &["", "s", "_planks", "_block"][..]),
-        ("_wall", &["", "s", "_block"][..]),
-        ("_fence_gate", &["_planks", ""][..]),
-        ("_fence", &["_planks", ""][..]),
-        ("_pressure_plate", &["_planks", "", "_block"][..]),
-        ("_button", &["_planks", ""][..]),
-        ("_hanging_sign", &["_planks", "_log"][..]),
-        ("_wall_sign", &["_planks"][..]),
-        ("_sign", &["_planks"][..]),
-        ("_bed", &["_wool"][..]),
-        ("_wall_banner", &["_wool"][..]),
-        ("_banner", &["_wool"][..]),
-        ("_shulker_box", &["_concrete", "_terracotta"][..]),
-        ("_wood", &["_log"][..]),
-        ("_hyphae", &["_stem"][..]),
-    ] {
-        if let Some(base) = stripped.strip_suffix(suffix) {
-            for rep in replacements {
-                let candidate = format!("minecraft:block/{base}{rep}");
-                if let Some(frame) = load_texture_frame(pack, &candidate) {
-                    return Some(frame);
-                }
-            }
+    // Prefer official blockpedia `base_block` linkage (stairs/slabs/walls/fences/buttons/signs/waxed copper).
+    let full_id = format!("minecraft:{short}");
+    if let Some(base) = nucleation::blockpedia::get_block(&full_id).and_then(|f| f.base_block) {
+        let base_short = base.strip_prefix("minecraft:").unwrap_or(base);
+        if base_short != short
+            && let Some(frame) = fallback_texture_frame(pack, base_short)
+        {
+            return Some(frame);
         }
     }
 

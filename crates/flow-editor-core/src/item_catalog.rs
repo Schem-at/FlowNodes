@@ -343,82 +343,30 @@ pub fn canonical_item_id(raw: &str) -> String {
     }
 }
 
-/// Vanilla stack size limit for an item (`1`, `16`, or `64`), matching `flow_engine::containers`.
+/// Vanilla stack size limit for an item (`1`, `16`, or `64`), backed by
+/// Nucleation's `blockpedia` item registry when the `catalog` feature is enabled.
 pub fn max_stack_size(item_id: &str) -> u8 {
     let canon = canonical_item_id(item_id);
-    let short = canon.strip_prefix("minecraft:").unwrap_or(&canon);
-
-    if matches!(
-        short,
-        "ender_pearl"
-            | "egg"
-            | "snowball"
-            | "bucket"
-            | "honey_bottle"
-            | "armor_stand"
-            | "wind_charge"
-    ) || short.ends_with("_sign")
-        || short.ends_with("_hanging_sign")
-        || short.ends_with("_banner")
+    #[cfg(feature = "catalog")]
     {
-        return 16;
+        return nucleation::blockpedia::item_max_stack_size(&canon)
+            .unwrap_or(64)
+            .clamp(1, 99) as u8;
     }
-
-    if short.ends_with("_sword")
-        || short.ends_with("_pickaxe")
-        || short.ends_with("_axe")
-        || short.ends_with("_shovel")
-        || short.ends_with("_hoe")
-        || short.ends_with("_helmet")
-        || short.ends_with("_chestplate")
-        || short.ends_with("_leggings")
-        || short.ends_with("_boots")
-        || short.ends_with("_horse_armor")
-        || short.ends_with("_boat")
-        || short.ends_with("_raft")
-        || short.ends_with("_minecart")
-        || short.ends_with("_bucket")
-        || short.ends_with("_bed")
-        || short.ends_with("_shulker_box")
-        || short.ends_with("_stew")
-        || short.ends_with("_soup")
-        || short.starts_with("music_disc_")
-        || matches!(
+    #[cfg(not(feature = "catalog"))]
+    {
+        let short = canon.strip_prefix("minecraft:").unwrap_or(&canon);
+        if matches!(
             short,
-            "shulker_box"
-                | "bow"
-                | "crossbow"
-                | "trident"
-                | "mace"
-                | "shield"
-                | "elytra"
-                | "fishing_rod"
-                | "carrot_on_a_stick"
-                | "warped_fungus_on_a_stick"
-                | "flint_and_steel"
-                | "shears"
-                | "spyglass"
-                | "brush"
-                | "goat_horn"
-                | "totem_of_undying"
-                | "saddle"
-                | "minecart"
-                | "potion"
-                | "splash_potion"
-                | "lingering_potion"
-                | "enchanted_book"
-                | "writable_book"
-                | "written_book"
-                | "knowledge_book"
-                | "cake"
-                | "wolf_armor"
-                | "bundle"
-        )
-    {
-        return 1;
+            "ender_pearl" | "egg" | "snowball" | "bucket" | "honey_bottle" | "armor_stand"
+        ) || short.ends_with("_sign")
+            || short.ends_with("_hanging_sign")
+            || short.ends_with("_banner")
+        {
+            return 16;
+        }
+        64
     }
-
-    64
 }
 
 /// Vanilla Minecraft redstone comparator signal (`0..=15`) for a container with `slots` slots.

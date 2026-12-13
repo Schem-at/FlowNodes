@@ -22,8 +22,8 @@ ffi = []
 parallel = ["dep:rayon"]
 
 [dependencies]
-nucleation = { git = "https://github.com/Schem-at/Nucleation.git", rev = "06f02b814dc3962ffbfbdca2379167ba147e27e6", default-features = false, features = ["voxelize", "mc-tick", "legacy-upgrade"] }
-mc-tick = { git = "https://github.com/Schem-at/Nucleation.git", rev = "06f02b814dc3962ffbfbdca2379167ba147e27e6" }
+nucleation = { git = "https://github.com/Schem-at/Nucleation.git", tag = "v0.17.0", default-features = false, features = ["voxelize", "mc-tick", "legacy-upgrade", "meshing"] }
+mc-tick = { git = "https://github.com/Schem-at/Nucleation.git", tag = "v0.17.0" }
 quartz_nbt = { version = "0.2.9", features = ["preserve_order"] }
 
 # Pure-Rust TypeScript parser + type-stripper + codegen (matches flow-studio version)
@@ -45,6 +45,8 @@ indexmap.workspace = true
 base64.workspace = true
 thiserror = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+ab_glyph = "0.2"
+flate2 = "1"
 rayon = { version = "1.10", optional = true }
 
 [dev-dependencies]

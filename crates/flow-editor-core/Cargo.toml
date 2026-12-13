@@ -11,7 +11,7 @@ catalog = ["dep:nucleation"]
 
 [dependencies]
 flow-api-spec = { path = "../flow-api-spec" }
-nucleation = { git = "https://github.com/Schem-at/Nucleation.git", rev = "06f02b814dc3962ffbfbdca2379167ba147e27e6", default-features = false, optional = true }
+nucleation = { git = "https://github.com/Schem-at/Nucleation.git", tag = "v0.17.0", default-features = false, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
