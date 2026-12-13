@@ -124,12 +124,12 @@ const ES_BUILTINS = new Set([
 
 const CLASS_NAMES = [
   "Build", "Grid", "Field", "Material", "Palette",
-  "Sim", "BuildAnimation", "Image", "McfunctionBuilder"
+  "Sim", "SimWatcher", "BuildAnimation", "Image", "McfunctionBuilder", "EffectsBuilder"
 ];
 
 const MODULE_NAMES = [
   "Blocks", "Calculator", "Random", "Easing", "Table",
-  "Bytes", "Progress", "Logger", "Schemati", "Mcfunction", "world"
+  "Bytes", "Progress", "Logger", "Schemati", "Mcfunction", "Effects", "Measure", "world"
 ];
 
 // 1. Top-level globals defined by prelude.js (lexical const/class/function + globalThis)
@@ -138,7 +138,7 @@ for (const k of Object.getOwnPropertyNames(globalThis)) {
   if (ES_BUILTINS.has(k) || k.startsWith("__")) continue;
   globalCandidates.add(k);
 }
-for (const name of [...CLASS_NAMES, ...MODULE_NAMES, "console", "preview", "ask", "progress", "input"]) {
+for (const name of [...CLASS_NAMES, ...MODULE_NAMES, "console", "preview", "ask", "progress", "input", "effects"]) {
   try {
     if (eval("typeof " + name) !== "undefined") globalCandidates.add(name);
   } catch (_) {}

@@ -208,8 +208,10 @@ impl ApiSpec {
             "Image#" => format!("img.{}", self.name),
             "Palette#" => format!("pal.{}", self.name),
             "Sim#" => format!("sim.{}", self.name),
+            "SimWatcher#" => format!("watcher.{}", self.name),
             "BuildAnimation#" => format!("anim.{}", self.name),
             "McfunctionBuilder#" => format!("mc.{}", self.name),
+            "EffectsBuilder#" => format!("effects.{}", self.name),
             other => format!("{other}.{}", self.name),
         }
     }
