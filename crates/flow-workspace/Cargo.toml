@@ -1,6 +1,6 @@
 [package]
 name = "flow-workspace"
-version = "0.3.1"
+version = "0.4.0"
 edition.workspace = true
 license.workspace = true
 description = "Headless shared editor workspace (document, parse-gated script/port sync, dirty, undo/redo, run & problems state, host traits, and in-memory fakes)"
