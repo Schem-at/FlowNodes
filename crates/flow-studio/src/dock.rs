@@ -303,6 +303,48 @@ pub fn build_preset_layout(
     inspect: &Entity<StudioContentPanel>,
     run: &Entity<StudioContentPanel>,
 ) -> DockLayout {
+    build_preset_layout_for_width(preset, false, graph, code, inspect, run)
+}
+
+/// Build a `DockLayout` for one of the studio workspace presets, stacking panes vertically
+/// on narrow/mobile viewports (`is_narrow == true`, e.g. `< 680 px`) so the code editor and
+/// Run & Outputs panels each receive full viewport width instead of being crushed side-by-side.
+pub fn build_preset_layout_for_width(
+    preset: WorkspacePreset,
+    is_narrow: bool,
+    graph: &Entity<GraphDockPanel>,
+    code: &Entity<StudioContentPanel>,
+    inspect: &Entity<StudioContentPanel>,
+    run: &Entity<StudioContentPanel>,
+) -> DockLayout {
+    if is_narrow {
+        return match preset {
+            WorkspacePreset::Code => DockLayout::v_split()
+                .child(DockLayout::tabs().panel(code.clone()), None)
+                .child(DockLayout::tabs().panel(run.clone()), None),
+            WorkspacePreset::Studio => DockLayout::v_split()
+                .child(
+                    DockLayout::tabs()
+                        .panel(graph.clone())
+                        .panel(code.clone())
+                        .panel(inspect.clone())
+                        .active_index(0),
+                    None,
+                )
+                .child(DockLayout::tabs().panel(run.clone()), None),
+            WorkspacePreset::Default | WorkspacePreset::Split => DockLayout::v_split()
+                .child(DockLayout::tabs().panel(graph.clone()), None)
+                .child(
+                    DockLayout::tabs()
+                        .panel(run.clone())
+                        .panel(code.clone())
+                        .panel(inspect.clone())
+                        .active_index(0),
+                    None,
+                ),
+        };
+    }
+
     match preset {
         WorkspacePreset::Code => DockLayout::h_split()
             .child(DockLayout::tabs().panel(code.clone()), None)

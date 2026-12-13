@@ -39,7 +39,7 @@ use crate::completion_popup::{
 };
 use crate::dock::{
     GraphDockPanel, PanelVisibility, StudioContentPanel, StudioPanelKind, WorkspacePreset,
-    build_preset_layout, create_studio_dock_area, is_panel_in_dock,
+    build_preset_layout_for_width, create_studio_dock_area, is_panel_in_dock,
 };
 use crate::flow_doc::{
     FlowDocument, FlowField, FlowType, InterfaceItem, NodeCategory, NodeTemplate,
@@ -196,6 +196,12 @@ pub struct FlowStudioView {
     node_port_overrides: HashMap<(String, String), Value>,
     run_inputs_collapsed: bool,
     code_inputs_drawer_open: bool,
+    /// Set when the user explicitly triggers Run while required inputs are unset; cleared once
+    /// all required inputs are filled or a run begins. Auto-run keeps this false.
+    missing_inputs_prompted: bool,
+    /// True when the viewport is narrower than 680 px (e.g. phone screens): switches toolbar
+    /// to a compact non-overlapping layout and stacks dock splits vertically.
+    is_narrow_viewport: bool,
     fp_immersive_mode: bool,
     fp_inputs_open: bool,
     selected_output_key: Option<String>,
@@ -942,9 +948,12 @@ impl FlowStudioView {
             )
         });
         let initial_preset = Self::preferred_preset_for_doc(&flow);
+        let initial_vp_width: f32 = window.viewport_size().width.into();
+        let initial_narrow = initial_vp_width > 0.0 && initial_vp_width < 680.0;
         let dock_area = create_studio_dock_area(window, cx);
-        let initial_layout = build_preset_layout(
+        let initial_layout = build_preset_layout_for_width(
             initial_preset,
+            initial_narrow,
             &graph_panel,
             &code_panel,
             &inspect_panel,
@@ -1167,6 +1176,8 @@ impl FlowStudioView {
             node_port_overrides: HashMap::new(),
             run_inputs_collapsed: false,
             code_inputs_drawer_open: false,
+            missing_inputs_prompted: false,
+            is_narrow_viewport: initial_narrow,
             fp_immersive_mode: false,
             fp_inputs_open: true,
             selected_output_key: None,
@@ -1494,10 +1505,34 @@ impl FlowStudioView {
     }
 
     /// Keep the shared `FlowInputsView` and `FlowProblemsView` synchronized with `self.workspace`.
+    fn format_missing_inputs_summary(
+        missing: &[flow_workspace::MissingRequiredInput],
+    ) -> String {
+        let names: Vec<String> = missing
+            .iter()
+            .map(|m| {
+                let label = m.label.trim();
+                if label.is_empty() {
+                    m.name.clone()
+                } else {
+                    label.to_owned()
+                }
+            })
+            .collect();
+        match names.len() {
+            0 => String::new(),
+            1 => format!("Missing required input: {}", names[0]),
+            _ => format!("Missing required inputs: {}", names.join(", ")),
+        }
+    }
+
     fn sync_shared_views(&mut self, cx: &mut Context<Self>) {
         self.workspace.document = self.flow.clone();
         if let Some(active_id) = self.active_code_node_id() {
             self.workspace.active_code_node_id = Some(active_id);
+        }
+        if self.workspace.missing_required_inputs().is_empty() {
+            self.missing_inputs_prompted = false;
         }
         self.inputs_view.update(cx, |iv, cx| {
             iv.sync_from_workspace_deferred(&self.workspace, cx);
@@ -1605,8 +1640,9 @@ impl FlowStudioView {
         } else if preset != WorkspacePreset::Code {
             self.return_from_code_preset = None;
         }
-        let layout = build_preset_layout(
+        let layout = build_preset_layout_for_width(
             preset,
+            self.is_narrow_viewport,
             &self.graph_panel,
             &self.code_panel,
             &self.inspect_panel,
@@ -3846,8 +3882,9 @@ impl FlowStudioView {
             self.selected_output_key = None;
         }
         if self.active_preset != Some(WorkspacePreset::Code) {
-            let layout = build_preset_layout(
+            let layout = build_preset_layout_for_width(
                 WorkspacePreset::Code,
+                self.is_narrow_viewport,
                 &self.graph_panel,
                 &self.code_panel,
                 &self.inspect_panel,
@@ -4718,7 +4755,7 @@ impl FlowStudioView {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |studio, cx| {
                 if studio.auto_run && studio.run_generation == run_gen {
-                    studio.run_current_flow_with_gen(run_gen, cx);
+                    studio.run_current_flow_with_gen(run_gen, false, cx);
                 }
             });
         })
@@ -4773,7 +4810,7 @@ impl FlowStudioView {
         if !self.fp_immersive_mode {
             self.focus_panel(StudioPanelKind::Run, window, cx);
         }
-        self.run_current_flow_with_gen(run_gen, cx);
+        self.run_current_flow_with_gen(run_gen, true, cx);
     }
 
     /// Drop the previous run's decoded schematics and GPU buffers before
@@ -4801,7 +4838,7 @@ impl FlowStudioView {
             cx.spawn(async move |this, cx| {
                 let _ = this.update(cx, |studio, cx| {
                     if studio.run_generation == run_gen {
-                        studio.run_current_flow_with_gen(run_gen, cx);
+                        studio.run_current_flow_with_gen(run_gen, false, cx);
                     }
                 });
             })
@@ -4920,7 +4957,7 @@ impl FlowStudioView {
         self.selected_output_key = None;
         self.run_generation = self.run_generation.wrapping_add(1);
         let run_gen = self.run_generation;
-        self.run_current_flow_with_gen(run_gen, cx);
+        self.run_current_flow_with_gen(run_gen, false, cx);
         cx.notify();
     }
 
@@ -4939,6 +4976,7 @@ impl FlowStudioView {
     fn run_current_flow_with_gen(
         &mut self,
         run_gen: u64,
+        explicit: bool,
         cx: &mut Context<Self>,
     ) {
         // A slow run must not pile up behind live edits: wait for it, then run once.
@@ -4955,12 +4993,18 @@ impl FlowStudioView {
         let (scope, focus_node_id) = self.effective_run_scope();
 
         // Workspace-level rule: when a required input simply has no value yet (e.g. an unset
-        // `input.schematic("value")`), wait quietly without firing a run or showing red errors.
+        // `input.schematic("value")`), auto-run waits quietly, while an explicit Run click names
+        // the missing input(s) and opens the Inputs panel so the user knows what to supply.
         self.workspace.document = self.flow.clone();
         if let Some(active_id) = self.active_code_node_id() {
             self.workspace.active_code_node_id = Some(active_id);
         }
-        if scope == RunScope::Flow
+        let missing = if scope == RunScope::Flow {
+            self.workspace.missing_required_inputs()
+        } else {
+            Vec::new()
+        };
+        if !missing.is_empty()
             && let Some(prompt) = self.workspace.waiting_prompt()
         {
             let _ = self
@@ -4969,12 +5013,20 @@ impl FlowStudioView {
             if self.last_run.as_ref().is_some_and(|r| !r.success) {
                 self.last_run = None;
             }
-            self.status = prompt;
+            if explicit {
+                self.missing_inputs_prompted = true;
+                self.code_inputs_drawer_open = true;
+                self.run_inputs_collapsed = false;
+                self.status = Self::format_missing_inputs_summary(&missing);
+            } else {
+                self.status = prompt;
+            }
             self.refresh_code_diagnostics(cx);
             self.sync_shared_views(cx);
             cx.notify();
             return;
         }
+        self.missing_inputs_prompted = false;
 
         let exec_flow = match (&scope, &focus_node_id) {
             (RunScope::Node, Some(fid)) => {
@@ -6048,31 +6100,37 @@ impl FlowStudioView {
                 .bg(rgba(border_subtle()))
         };
 
+        let is_narrow = self.is_narrow_viewport;
+
         div()
             .h(px(46.0))
             .w_full()
-            .px(px(16.0))
+            .px(px(if is_narrow { 10.0 } else { 16.0 }))
             .bg(rgba(bg_app()))
             .border_b_1()
             .border_color(rgba(border_subtle()))
             .flex()
             .items_center()
             .justify_between()
-            .gap_2()
+            .gap(px(if is_narrow { 6.0 } else { 8.0 }))
             .child(
-                // Left: script identity (red unsaved dot + 13.5px semibold title) + Examples menu
+                // Left: script identity (red unsaved dot + 13.5px semibold title) + Examples/Docs
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(if is_narrow { 6.0 } else { 10.0 }))
                     .min_w_0()
                     .flex_shrink(1.0)
+                    .when(is_narrow, |el| el.flex_1())
+                    .overflow_hidden()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(7.0))
-                            .max_w(px(210.0))
+                            .min_w_0()
+                            .flex_shrink(1.0)
+                            .when(!is_narrow, |el| el.max_w(px(210.0)))
                             .children((self.dirty && web_mode).then(|| {
                                 div()
                                     .w(px(6.0))
@@ -6083,6 +6141,7 @@ impl FlowStudioView {
                             }))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_size(px(13.5))
                                     .text_color(rgba(text_primary()))
@@ -6094,8 +6153,8 @@ impl FlowStudioView {
                                     }),
                             ),
                     )
-                    .children(has_samples.then(divider))
-                    .children(has_samples.then(|| {
+                    .children((!is_narrow && has_samples).then(divider))
+                    .children((!is_narrow && has_samples).then(|| {
                         div()
                             .id("btn-examples-menu")
                             .h(px(32.0))
@@ -6155,7 +6214,7 @@ impl FlowStudioView {
                                 },
                             ))
                     }))
-                    .child({
+                    .children((!is_narrow).then(|| {
                         let docs_open = self.reference_modal.is_some();
                         div()
                             .id("btn-top-docs")
@@ -6211,7 +6270,7 @@ impl FlowStudioView {
                                 },
                             ))
                             .child("Docs")
-                    }),
+                    })),
             )
             .child(
                 // Center + Right: OpenSchematic 32px controls, Segmented layout switcher, and ONE red Run CTA
@@ -6219,10 +6278,10 @@ impl FlowStudioView {
                     .flex()
                     .items_center()
                     .justify_end()
-                    .gap_2()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
+                    .gap(px(if is_narrow { 6.0 } else { 8.0 }))
+                    .when(!is_narrow, |el| el.flex_1().min_w_0())
+                    .when(is_narrow, |el| el.flex_shrink_0())
+                    .children((!is_narrow).then(|| {
                         div()
                             .flex()
                             .items_center()
@@ -6509,22 +6568,74 @@ impl FlowStudioView {
                                         crate::host::open_docs();
                                     }),
                                 )
-                            })),
-                    )
+                            }))
+                    }))
                     .child(
-                        // Pinned flush-right execution cluster: optional First-Person CTA + Auto switch + hero Run Flow CTA
+                        // Pinned flush-right execution cluster: compact Examples on phone + Auto switch + hero Run CTA
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(if is_narrow { 6.0 } else { 8.0 }))
                             .flex_shrink_0()
-                            .child(divider())
+                            .children((!is_narrow).then(divider))
+                            .children((is_narrow && has_samples).then(|| {
+                                div()
+                                    .id("btn-examples-menu")
+                                    .h(px(32.0))
+                                    .px(px(8.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .bg(if examples_open {
+                                        rgba(accent_invert_bg())
+                                    } else {
+                                        rgba(bg_panel())
+                                    })
+                                    .border_color(if examples_open {
+                                        rgba(accent_invert_bg())
+                                    } else {
+                                        rgba(border_subtle())
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if examples_open {
+                                        rgba(accent_invert_text())
+                                    } else {
+                                        rgba(text_primary())
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.examples_menu_open = !this.examples_menu_open;
+                                        if this.examples_menu_open {
+                                            this.add_menu = None;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Examples")
+                                    .child(icon(
+                                        if examples_open {
+                                            StudioIcon::ChevronUp
+                                        } else {
+                                            StudioIcon::ChevronDown
+                                        },
+                                        11.0,
+                                        if examples_open {
+                                            accent_invert_text()
+                                        } else {
+                                            text_muted()
+                                        },
+                                    ))
+                            }))
                             .when(
-                                self.last_run.as_ref().is_some_and(|r| {
-                                    r.output_viewers
-                                        .values()
-                                        .any(|v| matches!(v, ViewerData::Schematic(_)))
-                                }),
+                                !is_narrow
+                                    && self.last_run.as_ref().is_some_and(|r| {
+                                        r.output_viewers
+                                            .values()
+                                            .any(|v| matches!(v, ViewerData::Schematic(_)))
+                                    }),
                                 |el| {
                                     el.child(toolbar_btn_with_icon(
                                         "btn-toolbar-fp",
@@ -6543,7 +6654,7 @@ impl FlowStudioView {
                                 div()
                                     .id("btn-autorun")
                                     .h(px(32.0))
-                                    .px(px(11.0))
+                                    .px(px(if is_narrow { 8.0 } else { 11.0 }))
                                     .rounded(px(6.0))
                                     .flex_shrink_0()
                                     .cursor_pointer()
@@ -6562,8 +6673,8 @@ impl FlowStudioView {
                                     .active(|s| s.opacity(0.85))
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
-                                    .text_size(px(12.0))
+                                    .gap(px(if is_narrow { 4.5 } else { 6.0 }))
+                                    .text_size(px(if is_narrow { 11.5 } else { 12.0 }))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(if self.auto_run {
                                         rgba(accent_invert_text())
@@ -6604,7 +6715,7 @@ impl FlowStudioView {
                                     .h(px(32.0))
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .px(px(14.0))
+                                    .px(px(if is_narrow { 10.0 } else { 14.0 }))
                                     .rounded(px(6.0))
                                     .cursor_pointer()
                                     .bg(if self.is_running {
@@ -11118,6 +11229,74 @@ impl FlowStudioView {
             FlowType::File { .. } => Some((m.node_id.clone(), "Choose File…")),
             _ => None,
         });
+        let prompted = self.missing_inputs_prompted;
+        let display_text = if prompted {
+            Self::format_missing_inputs_summary(missing)
+        } else {
+            prompt
+        };
+
+        let action_btn = if let Some((node_id, btn_label)) = primary_file {
+            div()
+                .id("workspace-waiting-pick-file")
+                .h(px(26.0))
+                .px(px(10.0))
+                .flex_shrink_0()
+                .rounded(px(5.0))
+                .cursor_pointer()
+                .bg(rgba(bg_surface()))
+                .border_1()
+                .border_color(rgba(if prompted {
+                    semantic_warn()
+                } else {
+                    border_control()
+                }))
+                .hover(|s| {
+                    s.bg(rgba(bg_surface_hover()))
+                        .border_color(rgba(border_strong()))
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(rgba(text_primary()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.prompt_input_file(node_id.clone(), cx);
+                }))
+                .child(btn_label)
+        } else {
+            div()
+                .id("workspace-waiting-open-inputs")
+                .h(px(26.0))
+                .px(px(10.0))
+                .flex_shrink_0()
+                .rounded(px(5.0))
+                .cursor_pointer()
+                .bg(rgba(bg_surface()))
+                .border_1()
+                .border_color(rgba(if prompted {
+                    semantic_warn()
+                } else {
+                    border_control()
+                }))
+                .hover(|s| {
+                    s.bg(rgba(bg_surface_hover()))
+                        .border_color(rgba(border_strong()))
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(rgba(text_primary()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.code_inputs_drawer_open = true;
+                    this.run_inputs_collapsed = false;
+                    cx.notify();
+                }))
+                .child("Open Inputs")
+        };
 
         div()
             .id("workspace-waiting-inputs-card")
@@ -11126,17 +11305,24 @@ impl FlowStudioView {
             .rounded(px(6.0))
             .bg(rgba(bg_inset()))
             .border_1()
-            .border_color(rgba(border_subtle()))
+            .border_color(rgba(if prompted {
+                semantic_warn()
+            } else {
+                border_subtle()
+            }))
             .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
+            .when(self.is_narrow_viewport, |el| {
+                el.flex_col().items_stretch().gap(px(8.0))
+            })
+            .when(!self.is_narrow_viewport, |el| {
+                el.flex_wrap().items_center().justify_between().gap(px(8.0))
+            })
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(7.0))
-                    .min_w_0()
+                    .min_w(px(140.0))
                     .flex_1()
                     .child(
                         div()
@@ -11144,67 +11330,32 @@ impl FlowStudioView {
                             .h(px(6.0))
                             .flex_shrink_0()
                             .rounded_full()
-                            .bg(rgba(text_muted())),
+                            .bg(rgba(if prompted {
+                                semantic_warn()
+                            } else {
+                                text_muted()
+                            })),
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_size(px(11.5))
                             .font_family(FONT_SANS)
-                            .text_color(rgba(text_secondary()))
-                            .child(prompt),
+                            .font_weight(if prompted {
+                                gpui::FontWeight::MEDIUM
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(rgba(if prompted {
+                                text_primary()
+                            } else {
+                                text_secondary()
+                            }))
+                            .child(display_text),
                     ),
             )
-            .child(if let Some((node_id, btn_label)) = primary_file {
-                div()
-                    .id("workspace-waiting-pick-file")
-                    .h(px(24.0))
-                    .px(px(8.0))
-                    .flex_shrink_0()
-                    .rounded(px(5.0))
-                    .cursor_pointer()
-                    .bg(rgba(bg_surface()))
-                    .border_1()
-                    .border_color(rgba(border_control()))
-                    .hover(|s| {
-                        s.bg(rgba(bg_surface_hover()))
-                            .border_color(rgba(border_strong()))
-                    })
-                    .flex()
-                    .items_center()
-                    .text_size(px(11.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgba(text_primary()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.prompt_input_file(node_id.clone(), cx);
-                    }))
-                    .child(btn_label)
-            } else {
-                div()
-                    .id("workspace-waiting-open-inputs")
-                    .h(px(24.0))
-                    .px(px(8.0))
-                    .flex_shrink_0()
-                    .rounded(px(5.0))
-                    .cursor_pointer()
-                    .bg(rgba(bg_surface()))
-                    .border_1()
-                    .border_color(rgba(border_control()))
-                    .hover(|s| {
-                        s.bg(rgba(bg_surface_hover()))
-                            .border_color(rgba(border_strong()))
-                    })
-                    .flex()
-                    .items_center()
-                    .text_size(px(11.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgba(text_primary()))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.code_inputs_drawer_open = true;
-                        this.run_inputs_collapsed = false;
-                        cx.notify();
-                    }))
-                    .child("Open Inputs")
-            })
+            .child(action_btn)
             .into_any_element()
     }
 
@@ -12822,7 +12973,11 @@ impl FlowStudioView {
         } else if has_problems {
             semantic_err()
         } else if waiting_prompt.is_some() {
-            text_muted()
+            if self.missing_inputs_prompted {
+                semantic_warn()
+            } else {
+                text_muted()
+            }
         } else if let Some(res) = &self.last_run {
             if res.success {
                 semantic_ok()
@@ -12837,7 +12992,11 @@ impl FlowStudioView {
         } else if has_problems {
             "Error".to_owned()
         } else if waiting_prompt.is_some() {
-            "Waiting".to_owned()
+            if self.missing_inputs_prompted {
+                Self::format_missing_inputs_summary(&waiting_missing)
+            } else {
+                "Waiting".to_owned()
+            }
         } else if let Some(res) = &self.last_run {
             if let Some(stats) = &res.stats {
                 format!("{:.1}ms", stats.run_ms)
@@ -12856,6 +13015,7 @@ impl FlowStudioView {
             .gap(px(6.0))
             .min_w_0()
             .flex_1()
+            .overflow_hidden()
             .child(
                 div()
                     .w(px(6.0))
@@ -12866,9 +13026,19 @@ impl FlowStudioView {
             )
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .text_size(px(11.0))
-                    .font_family(FONT_MONO)
-                    .text_color(rgba(text_secondary()))
+                    .font_family(if self.missing_inputs_prompted && waiting_prompt.is_some() {
+                        FONT_SANS
+                    } else {
+                        FONT_MONO
+                    })
+                    .text_color(rgba(if self.missing_inputs_prompted && waiting_prompt.is_some() {
+                        text_primary()
+                    } else {
+                        text_secondary()
+                    }))
                     .child(timing_lbl),
             );
 
@@ -13103,10 +13273,11 @@ impl FlowStudioView {
             && self.viewer_panel.read(cx).has_data();
 
         // Always-visible full-height live output area
+        let viewer_min_h = if self.is_narrow_viewport { 64.0 } else { 220.0 };
         let viewer_area = if self.last_run.is_some() {
             div()
                 .flex_1()
-                .min_h(px(220.0))
+                .min_h(px(viewer_min_h))
                 .w_full()
                 .p(px(8.0))
                 .flex()
@@ -13131,9 +13302,9 @@ impl FlowStudioView {
         } else {
             div()
                 .flex_1()
-                .min_h(px(220.0))
+                .min_h(px(viewer_min_h))
                 .w_full()
-                .p(px(16.0))
+                .p(px(if self.is_narrow_viewport { 10.0 } else { 16.0 }))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -13142,13 +13313,22 @@ impl FlowStudioView {
                 .child(
                     div()
                         .text_size(px(12.0))
-                        .text_color(rgba(text_muted()))
-                        .child(if self.is_running {
-                            "Executing script…"
-                        } else if waiting_prompt.is_some() {
-                            "Preview updates automatically once required inputs are set."
+                        .text_color(rgba(if self.missing_inputs_prompted && waiting_prompt.is_some() {
+                            text_primary()
                         } else {
-                            "Live 3D output appears here as you code."
+                            text_muted()
+                        }))
+                        .child(if self.is_running {
+                            "Executing script…".to_owned()
+                        } else if waiting_prompt.is_some() {
+                            if self.missing_inputs_prompted {
+                                Self::format_missing_inputs_summary(&waiting_missing)
+                            } else {
+                                "Preview updates automatically once required inputs are set."
+                                    .to_owned()
+                            }
+                        } else {
+                            "Live 3D output appears here as you code.".to_owned()
                         }),
                 )
                 .when(waiting_prompt.is_none(), |el| {
@@ -13644,6 +13824,33 @@ impl DivCondExt for gpui::Stateful<gpui::Div> {}
 
 impl Render for FlowStudioView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let vp_width: f32 = window.viewport_size().width.into();
+        let is_narrow = vp_width > 0.0 && vp_width < 680.0;
+        if is_narrow != self.is_narrow_viewport {
+            self.is_narrow_viewport = is_narrow;
+            if let Some(preset) = self.active_preset {
+                let layout = build_preset_layout_for_width(
+                    preset,
+                    is_narrow,
+                    &self.graph_panel,
+                    &self.code_panel,
+                    &self.inspect_panel,
+                    &self.run_panel,
+                );
+                self.suppress_preset_clear = true;
+                self.dock_area.update(cx, |area, cx| {
+                    area.set_zoomed_out(window, cx);
+                    area.set_center(layout, window, cx);
+                });
+                let entity = cx.entity();
+                cx.defer(move |cx| {
+                    entity.update(cx, |this, _| {
+                        this.suppress_preset_clear = false;
+                    });
+                });
+            }
+        }
+
         if self.fp_immersive_mode {
             #[cfg(target_arch = "wasm32")]
             {
@@ -13746,7 +13953,11 @@ impl Render for FlowStudioView {
                 let status_dot = if !self.problems_view.read(cx).is_empty() {
                     Some(semantic_err())
                 } else if self.workspace.waiting_prompt().is_some() {
-                    None
+                    if self.missing_inputs_prompted {
+                        Some(semantic_warn())
+                    } else {
+                        None
+                    }
                 } else {
                     match &self.last_run {
                         Some(r) if r.success => Some(semantic_ok()),
@@ -13782,21 +13993,28 @@ impl Render for FlowStudioView {
                 };
                 div()
                     .h(px(30.0))
-                    .px(px(16.0))
+                    .px(px(if self.is_narrow_viewport { 10.0 } else { 16.0 }))
                     .bg(rgba(bg_app()))
                     .border_t_1()
                     .border_color(rgba(border_subtle()))
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.0))
                     .text_size(px(11.5))
-                    .text_color(rgba(text_muted()))
+                    .text_color(rgba(if self.missing_inputs_prompted && self.workspace.waiting_prompt().is_some() {
+                        text_primary()
+                    } else {
+                        text_muted()
+                    }))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(7.0))
                             .min_w_0()
+                            .flex_1()
+                            .overflow_hidden()
                             .children(status_dot.map(|c| {
                                 div()
                                     .w(px(6.0))
@@ -13807,11 +14025,12 @@ impl Render for FlowStudioView {
                             }))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .truncate()
                                     .child(SharedString::from(self.status.clone())),
                             ),
                     )
-                    .child({
+                    .children((!self.is_narrow_viewport).then(|| {
                         let in_code = self.active_preset == Some(WorkspacePreset::Code);
                         let mut hints = div()
                             .flex()
@@ -13832,7 +14051,7 @@ impl Render for FlowStudioView {
                                 .child(kbd_hint("⌘↵", "Run"));
                         }
                         hints
-                    })
+                    }))
             })
             .children(add_palette)
             .children(examples_menu)
@@ -14428,5 +14647,40 @@ mod tests {
                 .any(|e| matches!(e, flow_workspace::WorkspaceEvent::RunWaitingForInputs(_)))
         );
         assert!(workspace.all_problems().is_empty());
+    }
+
+    #[test]
+    fn missing_inputs_summary_names_every_unset_required_input() {
+        use flow_workspace::MissingRequiredInput;
+        let single = vec![MissingRequiredInput {
+            node_id: "n1".into(),
+            name: "file".into(),
+            label: "Schematic".into(),
+            field_type: FlowType::File {
+                accept: None,
+                max_bytes: None,
+                default: None,
+            },
+            prompt: "Choose a file for file".into(),
+        }];
+        assert_eq!(
+            FlowStudioView::format_missing_inputs_summary(&single),
+            "Missing required input: Schematic"
+        );
+
+        let multiple = vec![
+            single[0].clone(),
+            MissingRequiredInput {
+                node_id: "n2".into(),
+                name: "mask".into(),
+                label: "   ".into(),
+                field_type: FlowType::Image { default: None },
+                prompt: "Choose an image for mask".into(),
+            },
+        ];
+        assert_eq!(
+            FlowStudioView::format_missing_inputs_summary(&multiple),
+            "Missing required inputs: Schematic, mask"
+        );
     }
 }
