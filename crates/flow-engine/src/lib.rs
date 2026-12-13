@@ -10,6 +10,7 @@
 //! - **Whole-run deadline, cooperative cancellation, and Rust-side allocation caps** (`RunGuard`,
 //!   `FlowError`, `ErrorCode`).
 
+pub mod automation;
 pub mod containers;
 pub mod doc;
 pub mod engine;
@@ -17,6 +18,7 @@ pub mod error;
 pub mod export;
 #[cfg(feature = "ffi")]
 pub mod ffi;
+pub mod graphics;
 pub(crate) mod guarded;
 pub mod js;
 pub mod presets;
@@ -26,6 +28,12 @@ pub mod ts;
 pub mod validate;
 pub mod value;
 
+pub use automation::{
+    build_event_inputs, engine_version_string, run_event_document, run_event_script,
+    wrap_script_document, AutomationRunReport, EXAMPLE_MEASURE_PISTON_DOOR,
+    EXAMPLE_PALETTE_DENSITY, EXAMPLE_PALETTE_TAGGER, EXAMPLE_SIZE_LIMIT_CHECKER,
+    EXAMPLE_VERIFICATION_GATE,
+};
 pub use doc::{
     BlockContract, BoundaryPort, FlowDocument, FlowEdge, FlowField, FlowInterface, FlowNode,
     FlowType,

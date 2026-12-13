@@ -373,6 +373,97 @@ pub unsafe extern "C" fn flow_engine_run_with_options_json(
     into_c_string(result)
 }
 
+/// Run a Format 3 flow JSON document (or raw JS/TS script when `flow_json` does not start
+/// with `{`) against a community event JSON payload and optional base64 item file, returning
+/// the fail-closed [`crate::AutomationRunReport`] as JSON (used by the site's dry-run & live
+/// automation runner).
+///
+/// # Safety
+/// `flow_json` and `event_json` must be valid NUL-terminated UTF-8 strings.
+/// `file_name`, `file_base64`, and `options_json` may be NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flow_engine_run_event_json(
+    flow_json: *const c_char,
+    event_json: *const c_char,
+    file_name: *const c_char,
+    file_base64: *const c_char,
+    options_json: *const c_char,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(|| -> Result<String, FlowError> {
+        if flow_json.is_null() {
+            return Err(FlowError::invalid_graph("flow_json pointer is null"));
+        }
+        let flow_str = unsafe { CStr::from_ptr(flow_json) }
+            .to_str()
+            .map_err(|e| FlowError::invalid_graph(format!("invalid UTF-8 in flow_json: {e}")))?;
+        let event_str = if event_json.is_null() {
+            "{}"
+        } else {
+            unsafe { CStr::from_ptr(event_json) }
+                .to_str()
+                .map_err(|e| FlowError::invalid_graph(format!("invalid UTF-8 in event_json: {e}")))?
+        };
+        let ffi_opts: FfiOptions = if options_json.is_null() {
+            FfiOptions::default()
+        } else {
+            let opt_str = unsafe { CStr::from_ptr(options_json) }
+                .to_str()
+                .map_err(|e| {
+                    FlowError::invalid_graph(format!("invalid UTF-8 in options_json: {e}"))
+                })?;
+            if opt_str.trim().is_empty() {
+                FfiOptions::default()
+            } else {
+                serde_json::from_str(opt_str).map_err(|e| {
+                    FlowError::invalid_graph(format!("invalid options_json: {e}"))
+                })?
+            }
+        };
+
+        let doc = if flow_str.trim_start().starts_with('{') {
+            FlowDocument::from_json_str(flow_str)
+                .map_err(|e| FlowError::invalid_graph(format!("invalid Flow document JSON: {e}")))?
+        } else {
+            crate::automation::wrap_script_document("Automation", flow_str)
+        };
+        let event_val: Value = serde_json::from_str(event_str)
+            .map_err(|e| FlowError::invalid_graph(format!("invalid event_json: {e}")))?;
+
+        let decoded_file = if !file_base64.is_null() {
+            let b64 = unsafe { CStr::from_ptr(file_base64) }
+                .to_str()
+                .map_err(|e| FlowError::invalid_graph(format!("invalid UTF-8 in file_base64: {e}")))?;
+            if b64.trim().is_empty() {
+                None
+            } else {
+                let clean: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(clean)
+                    .map_err(|e| FlowError::invalid_graph(format!("invalid file_base64: {e}")))?;
+                let name = if file_name.is_null() {
+                    "item.bin".to_owned()
+                } else {
+                    unsafe { CStr::from_ptr(file_name) }
+                        .to_str()
+                        .unwrap_or("item.bin")
+                        .to_owned()
+                };
+                Some((name, bytes))
+            }
+        } else {
+            None
+        };
+
+        let engine_opts = ffi_opts.to_engine_options()?;
+        let mut engine = FlowEngine::with_options(engine_opts)?;
+        let file_ref = decoded_file.as_ref().map(|(n, b)| (n.as_str(), b.as_slice()));
+        let report = engine.run_event(&doc, &event_val, file_ref);
+        serde_json::to_string(&report).map_err(|e| FlowError::export(e.to_string()))
+    });
+
+    into_c_string(result)
+}
+
 /// Inspect a Format 3 flow JSON document and return its normalized input interface & metadata
 /// without executing any nodes.
 ///

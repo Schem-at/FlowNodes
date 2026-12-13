@@ -278,6 +278,27 @@ impl FlowEngine {
         self.memo.clear();
     }
 
+    /// Run a Format 3 flow document against a community event JSON and optional item file
+    /// using the fail-closed automation harness.
+    pub fn run_event(
+        &mut self,
+        doc: &FlowDocument,
+        event: &Value,
+        item_file: Option<(&str, &[u8])>,
+    ) -> crate::automation::AutomationRunReport {
+        crate::automation::run_event_document(self, doc, event, item_file)
+    }
+
+    /// Run raw JS/TS automation script code against a community event JSON and optional item file.
+    pub fn run_event_script(
+        &mut self,
+        code: &str,
+        event: &Value,
+        item_file: Option<(&str, &[u8])>,
+    ) -> crate::automation::AutomationRunReport {
+        crate::automation::run_event_script(self, code, event, item_file)
+    }
+
     fn make_run_guard(&self) -> Arc<RunGuard> {
         Arc::new(
             RunGuard::new(
@@ -744,7 +765,29 @@ impl FlowEngine {
                         Ok(m)
                     }
                     "code" | "script" => {
-                        let in_map = gather_node_inputs(node, &incoming, &node_map, &node_outputs);
+                        let mut in_map = gather_node_inputs(node, &incoming, &node_map, &node_outputs);
+                        // Supply unwired external inputs (e.g. `event`, `file`, or contracted inputs)
+                        // when no explicit edge overrides them, so single-node measurement and
+                        // automation scripts need zero boilerplate input nodes.
+                        let wired_ports: HashSet<&str> = incoming
+                            .get(node.id.as_str())
+                            .map(|edges| {
+                                edges
+                                    .iter()
+                                    .map(|e| {
+                                        e.target_handle
+                                            .as_deref()
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or("input")
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        for (k, v) in external_inputs {
+                            if !wired_ports.contains(k.as_str()) {
+                                in_map.insert(k.clone(), v.clone());
+                            }
+                        }
                         let code = node
                             .data_str("code")
                             .or_else(|| node.data_str("script"))
@@ -1085,7 +1128,12 @@ fn eval_asset_node(
             let limits = guard.decode_limits();
             let schem = lock
                 .read_bounded(&bytes, &limits)
-                .map_err(|e| FlowError::asset(format!("bounded schematic decode failed: {e}")))?;
+                .map_err(|e| {
+                    FlowError::asset(format!(
+                        "bounded schematic decode failed: {}",
+                        crate::error::format_schematic_decode_error(&e, &bytes, &limits)
+                    ))
+                })?;
             guard.check_and_charge_schematic(&schem)?;
             FlowValue::Schematic(Arc::new(schem))
         }

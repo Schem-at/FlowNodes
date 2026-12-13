@@ -661,6 +661,171 @@ impl RunGuard {
     }
 }
 
+/// Format a positive integer with ASCII comma grouping (e.g. `13296675` -> `"13,296,675"`).
+fn format_commas(n: u64) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PeekedSchematicSize {
+    dims: (u64, u64, u64),
+    total_volume: u64,
+    region_count: usize,
+}
+
+fn nbt_as_u64_abs(v: &nucleation::nbt::NbtValue) -> Option<u64> {
+    use nucleation::nbt::NbtValue;
+    match v {
+        NbtValue::Byte(n) => Some(i64::from(*n).unsigned_abs()),
+        NbtValue::Short(n) => Some(i64::from(*n).unsigned_abs()),
+        NbtValue::Int(n) => Some(i64::from(*n).unsigned_abs()),
+        NbtValue::Long(n) => Some(n.unsigned_abs()),
+        _ => None,
+    }
+}
+
+/// Inspect an NBT schematic header in O(1) memory (skipping all block arrays and lists)
+/// so volume/dimension limit errors can report the schematic's actual dimensions and volume.
+fn peek_schematic_header_size(bytes: &[u8], limits: &DecodeLimits) -> Option<PeekedSchematicSize> {
+    use flate2::read::GzDecoder;
+    use nucleation::nbt::{io::read_nbt_header_with_limits, Endian, NbtValue};
+    use std::io::{BufReader, Cursor, Read};
+
+    let is_gzip = bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
+    let max_read = limits.max_decompressed_bytes as u64;
+    let root = if is_gzip {
+        let mut reader = BufReader::with_capacity(16 * 1024, GzDecoder::new(bytes).take(max_read));
+        read_nbt_header_with_limits(&mut reader, Endian::Big, limits.nbt(), 4).ok()?
+    } else {
+        let mut reader = Cursor::new(bytes).take(max_read);
+        read_nbt_header_with_limits(&mut reader, Endian::Big, limits.nbt(), 4).ok()?
+    };
+
+    let NbtValue::Compound(root_map) = root else {
+        return None;
+    };
+
+    // 1. Litematica (.litematic): Regions/<name>/Size/{x,y,z} + Metadata/EnclosingSize/{x,y,z}
+    if let Some(NbtValue::Compound(regions)) = root_map.get("Regions") {
+        let mut total_volume = 0u64;
+        let mut region_count = 0usize;
+        let mut first_dims: Option<(u64, u64, u64)> = None;
+        for (_, region_val) in regions.iter() {
+            let NbtValue::Compound(region) = region_val else {
+                continue;
+            };
+            let Some(NbtValue::Compound(size)) = region.get("Size") else {
+                continue;
+            };
+            let (Some(x), Some(y), Some(z)) = (
+                size.get("x").and_then(nbt_as_u64_abs),
+                size.get("y").and_then(nbt_as_u64_abs),
+                size.get("z").and_then(nbt_as_u64_abs),
+            ) else {
+                continue;
+            };
+            region_count += 1;
+            if first_dims.is_none() {
+                first_dims = Some((x, y, z));
+            }
+            total_volume = total_volume.saturating_add(x.saturating_mul(y).saturating_mul(z));
+        }
+        let enclosing = root_map
+            .get("Metadata")
+            .and_then(|m| match m {
+                NbtValue::Compound(meta) => meta.get("EnclosingSize"),
+                _ => None,
+            })
+            .and_then(|es| match es {
+                NbtValue::Compound(size) => Some((
+                    size.get("x").and_then(nbt_as_u64_abs)?,
+                    size.get("y").and_then(nbt_as_u64_abs)?,
+                    size.get("z").and_then(nbt_as_u64_abs)?,
+                )),
+                _ => None,
+            });
+        let dims = if region_count == 1 {
+            first_dims.or(enclosing)?
+        } else {
+            enclosing.or(first_dims)?
+        };
+        if total_volume == 0 {
+            total_volume = dims.0.saturating_mul(dims.1).saturating_mul(dims.2);
+        }
+        return Some(PeekedSchematicSize {
+            dims,
+            total_volume,
+            region_count: region_count.max(1),
+        });
+    }
+
+    // 2. Sponge v3 (.schem under "Schematic") or Sponge v2 / MCEdit (.schem / .schematic at root)
+    let target = match root_map.get("Schematic") {
+        Some(NbtValue::Compound(inner)) => inner,
+        _ => &root_map,
+    };
+    let (Some(w), Some(h), Some(l)) = (
+        target.get("Width").and_then(nbt_as_u64_abs),
+        target.get("Height").and_then(nbt_as_u64_abs),
+        target.get("Length").and_then(nbt_as_u64_abs),
+    ) else {
+        return None;
+    };
+    Some(PeekedSchematicSize {
+        dims: (w, h, l),
+        total_volume: w.saturating_mul(h).saturating_mul(l),
+        region_count: 1,
+    })
+}
+
+/// Enrich Nucleation's bounded schematic decode errors with the schematic's actual
+/// dimensions/volume and the active limit whenever a volume or dimension cap trips.
+pub fn format_schematic_decode_error(
+    err: &impl std::fmt::Display,
+    bytes: &[u8],
+    limits: &DecodeLimits,
+) -> String {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("volume limit exceeded") {
+        let limit_str = format_commas(limits.max_volume as u64);
+        if let Some(info) = peek_schematic_header_size(bytes, limits) {
+            let (x, y, z) = info.dims;
+            let vol_str = format_commas(info.total_volume);
+            if info.region_count > 1 {
+                return format!(
+                    "{raw}: schematic is {x}×{y}×{z} across {} regions ({vol_str} blocks total), limit is {limit_str} blocks",
+                    info.region_count
+                );
+            }
+            return format!(
+                "{raw}: schematic is {x}×{y}×{z} ({vol_str} blocks), limit is {limit_str} blocks"
+            );
+        }
+        return format!("{raw} (limit is {limit_str} blocks)");
+    }
+    if lower.contains("dimension limit exceeded") {
+        let limit_str = format_commas(limits.max_dimension as u64);
+        if let Some(info) = peek_schematic_header_size(bytes, limits) {
+            let (x, y, z) = info.dims;
+            return format!(
+                "{raw}: schematic is {x}×{y}×{z}, max dimension is {limit_str} blocks"
+            );
+        }
+        return format!("{raw} (max dimension is {limit_str} blocks)");
+    }
+    raw
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

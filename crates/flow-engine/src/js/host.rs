@@ -11,7 +11,7 @@ use crate::guarded::{
     voxelize_field_guarded, voxelize_model_guarded,
 };
 use crate::providers::HostProviders;
-use crate::sim::{SimSettleMode, TickSim};
+use crate::sim::{SimLoadOptions, SimSettleMode, TickSim};
 use crate::value::{normalize_block_id, RgbaImage};
 use base64::Engine as _;
 use nucleation::animation::{presets as anim_presets, BuildAnimation};
@@ -145,6 +145,7 @@ pub(crate) struct HostStore {
     pub palettes: HashMap<String, Arc<BlockPalette>>,
     pub sims: HashMap<String, Arc<Mutex<TickSim>>>,
     pub animations: HashMap<String, Arc<Mutex<BuildAnimation>>>,
+    pub custom_packs: HashMap<u64, Arc<nucleation::meshing::ResourcePackSource>>,
     pub providers: Arc<dyn HostProviders>,
     pub guard: Arc<RunGuard>,
 }
@@ -161,6 +162,7 @@ impl HostStore {
             palettes: HashMap::new(),
             sims: HashMap::new(),
             animations: HashMap::new(),
+            custom_packs: HashMap::new(),
             providers,
             guard,
         }
@@ -175,7 +177,32 @@ impl HostStore {
         self.palettes.clear();
         self.sims.clear();
         self.animations.clear();
+        self.custom_packs.clear();
         self.next_id = 1;
+    }
+
+    pub fn get_or_load_pack(
+        &mut self,
+        zip_bytes: &[u8],
+    ) -> Result<Arc<nucleation::meshing::ResourcePackSource>, FlowError> {
+        self.guard.check()?;
+        // FNV-1a 64-bit fingerprint combined with byte length.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (zip_bytes.len() as u64);
+        for &b in zip_bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        if let Some(pack) = self.custom_packs.get(&h) {
+            return Ok(Arc::clone(pack));
+        }
+        self.guard.reserve_host_bytes(zip_bytes.len().saturating_mul(2))?;
+        let pack = nucleation::meshing::ResourcePackSource::from_bytes_with_builtin_fallback(
+            zip_bytes,
+        )
+        .map_err(|e| FlowError::script(format!("loading resource pack failed: {e}")))?;
+        let arc = Arc::new(pack);
+        self.custom_packs.insert(h, Arc::clone(&arc));
+        Ok(arc)
     }
 
     fn alloc_id(&mut self, prefix: &str) -> String {
@@ -1017,31 +1044,47 @@ fn install_build_bindings<'js>(
             "buildCounts",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, id: String, include_air: bool| -> JsResult<String> {
+                move |ctx: Ctx<'js>, id: String, include_air: bool, with_facts: bool| -> JsResult<String> {
                     let guard = st.borrow();
                     let schem = guard.get_schem(&id).map_err(|e| js_err(&ctx, e))?;
                     let mut counts: HashMap<String, usize> = HashMap::new();
                     for (state, n) in schem.count_block_types() {
                         let name = state.get_name();
-                        if !include_air
-                            && matches!(
-                                name,
-                                "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                            )
-                        {
+                        let is_air = nucleation::blockpedia::get_block(name)
+                            .is_some_and(|f| f.kind == "minecraft:air");
+                        if !include_air && is_air {
                             continue;
                         }
                         *counts.entry(name.to_owned()).or_insert(0) += n;
                     }
                     let mut items: Vec<JsonValue> = counts
                         .into_iter()
-                        .map(|(block, count)| serde_json::json!({ "block": block, "count": count }))
+                        .map(|(block, count)| {
+                            if with_facts {
+                                let facts: JsonValue = nucleation::blockpedia::facts_json::block_facts_json(&block)
+                                    .and_then(|s| serde_json::from_str(&s).ok())
+                                    .unwrap_or(JsonValue::Null);
+                                serde_json::json!({
+                                    "block": block,
+                                    "count": count,
+                                    "facts": facts,
+                                })
+                            } else {
+                                serde_json::json!({ "block": block, "count": count })
+                            }
+                        })
                         .collect();
                     items.sort_by(|a, b| {
                         b["count"]
                             .as_u64()
                             .unwrap_or(0)
                             .cmp(&a["count"].as_u64().unwrap_or(0))
+                            .then_with(|| {
+                                a["block"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .cmp(b["block"].as_str().unwrap_or(""))
+                            })
                     });
                     serde_json::to_string(&items).map_err(|e| js_err(&ctx, e))
                 },
@@ -1740,13 +1783,28 @@ fn install_build_bindings<'js>(
                     let limits = run_guard.decode_limits();
                     let schem = match format.to_lowercase().as_str() {
                         "schem" | "sponge" => schematic::from_schematic_bounded(&bytes, &limits)
-                            .map_err(|e| js_err(&ctx, e))?,
+                            .map_err(|e| {
+                                js_err(
+                                    &ctx,
+                                    crate::error::format_schematic_decode_error(&e, &bytes, &limits),
+                                )
+                            })?,
                         "litematic" => litematic::from_litematic_bounded(&bytes, &limits)
-                            .map_err(|e| js_err(&ctx, e))?,
+                            .map_err(|e| {
+                                js_err(
+                                    &ctx,
+                                    crate::error::format_schematic_decode_error(&e, &bytes, &limits),
+                                )
+                            })?,
                         _ => {
                             let mgr = manager::get_manager();
                             let guard = mgr.lock().map_err(|e| js_err(&ctx, e))?;
-                            guard.read_bounded(&bytes, &limits).map_err(|e| js_err(&ctx, e))?
+                            guard.read_bounded(&bytes, &limits).map_err(|e| {
+                                js_err(
+                                    &ctx,
+                                    crate::error::format_schematic_decode_error(&e, &bytes, &limits),
+                                )
+                            })?
                         }
                     };
                     run_guard
@@ -2814,7 +2872,7 @@ fn install_palette_sim_anim_bindings<'js>(
             "simCreate",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, bid: String, settle: String| -> JsResult<String> {
+                move |ctx: Ctx<'js>, bid: String, opts_json: String| -> JsResult<String> {
                     let (schem, run_guard) = {
                         let st_ref = st.borrow();
                         (
@@ -2822,12 +2880,23 @@ fn install_palette_sim_anim_bindings<'js>(
                             Arc::clone(&st_ref.guard),
                         )
                     };
-                    let sim =
-                        TickSim::from_schematic(&schem, SimSettleMode::parse(&settle), &run_guard)
-                            .map_err(|e| flow_err(&ctx, &run_guard, e))?;
+                    let opts = parse_sim_load_options(&opts_json).map_err(|e| js_err(&ctx, e))?;
+                    let sim = TickSim::from_schematic_with_options(&schem, opts, &run_guard)
+                        .map_err(|e| flow_err(&ctx, &run_guard, e))?;
                     Ok(st.borrow_mut().insert_sim(Arc::new(Mutex::new(sim))))
                 },
             )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simBlockEntityAudit",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, bid: String| -> JsResult<String> {
+                let schem = Arc::clone(st.borrow().get_schem(&bid).map_err(|e| js_err(&ctx, e))?);
+                Ok(TickSim::block_entity_audit_json(&schem))
+            })?,
         )?;
     }
 
@@ -2877,11 +2946,15 @@ fn install_palette_sim_anim_bindings<'js>(
                         )
                     };
                     let mut g = sim.lock().map_err(|e| js_err(&ctx, e))?;
-                    let r = g.step(ticks.max(0) as u64, &run_guard).map_err(|e| js_err(&ctx, e))?;
-                    Ok(format!(
-                        "{{\"tick\":{},\"changes\":{},\"quiescent\":{}}}",
-                        r.tick, r.changes, r.quiescent
-                    ))
+                    let r = g.step(ticks.max(0) as u64, &run_guard).map_err(|e| flow_err(&ctx, &run_guard, e))?;
+                    serde_json::to_string(&serde_json::json!({
+                        "tick": r.tick,
+                        "changes": r.changes,
+                        "quiescent": r.quiescent,
+                        "stopped": r.stopped,
+                        "refusal": r.refusal,
+                    }))
+                    .map_err(|e| js_err(&ctx, e))
                 },
             )?,
         )?;
@@ -2902,11 +2975,15 @@ fn install_palette_sim_anim_bindings<'js>(
                         )
                     };
                     let mut g = sim.lock().map_err(|e| js_err(&ctx, e))?;
-                    let r = g.settle(budget.max(0) as u64, &run_guard).map_err(|e| js_err(&ctx, e))?;
-                    Ok(format!(
-                        "{{\"tick\":{},\"changes\":{},\"quiescent\":{}}}",
-                        r.tick, r.changes, r.quiescent
-                    ))
+                    let r = g.settle(budget.max(0) as u64, &run_guard).map_err(|e| flow_err(&ctx, &run_guard, e))?;
+                    serde_json::to_string(&serde_json::json!({
+                        "tick": r.tick,
+                        "changes": r.changes,
+                        "quiescent": r.quiescent,
+                        "stopped": r.stopped,
+                        "refusal": r.refusal,
+                    }))
+                    .map_err(|e| js_err(&ctx, e))
                 },
             )?,
         )?;
@@ -3059,6 +3136,859 @@ fn install_palette_sim_anim_bindings<'js>(
                         .bake_to(entry.schem_mut(), &run_guard)
                         .map_err(|e| flow_err(&ctx, &run_guard, e))?;
                     Ok(changed)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simOrigin",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<String> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                let (x, y, z) = sim.lock().map_err(|e| js_err(&ctx, e))?.origin();
+                Ok(format!("[{x},{y},{z}]"))
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simSettleMode",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<String> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                Ok(sim.lock().map_err(|e| js_err(&ctx, e))?.settle_mode().as_str().to_owned())
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simMotionSemantics",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<String> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                Ok(sim.lock().map_err(|e| js_err(&ctx, e))?.motion_semantics().to_owned())
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simBounds",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<String> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                let (mn, mx) = sim.lock().map_err(|e| js_err(&ctx, e))?.bounds();
+                Ok(format!(
+                    "{{\"min\":[{},{},{}],\"max\":[{},{},{}]}}",
+                    mn.0, mn.1, mn.2, mx.0, mx.1, mx.2
+                ))
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simSeed",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String, seed: f64| -> JsResult<bool> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                sim.lock().map_err(|e| js_err(&ctx, e))?.set_rng_seed(seed as i64);
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simQuiescent",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<bool> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                let q = sim.lock().map_err(|e| js_err(&ctx, e))?.is_quiescent();
+                Ok(q)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simCheckpoint",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<u32> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                let cid = sim.lock().map_err(|e| js_err(&ctx, e))?.checkpoint();
+                Ok(cid)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simRestore",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String, cid: u32| -> JsResult<bool> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                sim.lock()
+                    .map_err(|e| js_err(&ctx, e))?
+                    .restore(cid)
+                    .map_err(|e| js_err(&ctx, e))?;
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simChangesJson",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String, from_idx: i32| -> JsResult<String> {
+                let (sim, run_guard) = {
+                    let st_ref = st.borrow();
+                    (
+                        st_ref.get_sim(&id).map_err(|e| js_err(&ctx, e))?,
+                        Arc::clone(&st_ref.guard),
+                    )
+                };
+                run_guard.check().map_err(|e| js_err(&ctx, e))?;
+                let json = sim
+                    .lock()
+                    .map_err(|e| js_err(&ctx, e))?
+                    .changes_json_from(from_idx.max(0) as usize);
+                run_guard.reserve_host_bytes(json.len()).map_err(|e| js_err(&ctx, e))?;
+                Ok(json)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simChangesCount",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<u32> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                let n = sim.lock().map_err(|e| js_err(&ctx, e))?.changes_count() as u32;
+                Ok(n)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simClearChanges",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<bool> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                let ok = sim.lock().map_err(|e| js_err(&ctx, e))?.clear_changes();
+                Ok(ok)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simEventsJson",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<String> {
+                let (sim, run_guard) = {
+                    let st_ref = st.borrow();
+                    (
+                        st_ref.get_sim(&id).map_err(|e| js_err(&ctx, e))?,
+                        Arc::clone(&st_ref.guard),
+                    )
+                };
+                let json = sim.lock().map_err(|e| js_err(&ctx, e))?.events_summary_json();
+                run_guard.reserve_host_bytes(json.len()).map_err(|e| js_err(&ctx, e))?;
+                Ok(json)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simRecordUpdates",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String, on: bool| -> JsResult<bool> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                sim.lock().map_err(|e| js_err(&ctx, e))?.record_updates(on);
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simClearUpdates",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<bool> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                sim.lock().map_err(|e| js_err(&ctx, e))?.clear_updates();
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simUpdatesCount",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<u32> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                let n = sim.lock().map_err(|e| js_err(&ctx, e))?.updates_count() as u32;
+                Ok(n)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simUpdatesJson",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, from_t: f64, to_t: f64| -> JsResult<String> {
+                    let (sim, run_guard) = {
+                        let st_ref = st.borrow();
+                        (
+                            st_ref.get_sim(&id).map_err(|e| js_err(&ctx, e))?,
+                            Arc::clone(&st_ref.guard),
+                        )
+                    };
+                    let from = if from_t.is_finite() && from_t >= 0.0 { from_t as u64 } else { 0 };
+                    let to = if to_t.is_finite() && to_t >= 0.0 { to_t as u64 } else { u64::MAX };
+                    let json = sim.lock().map_err(|e| js_err(&ctx, e))?.updates_json_range(from, to);
+                    run_guard.reserve_host_bytes(json.len()).map_err(|e| js_err(&ctx, e))?;
+                    Ok(json)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simMovingBlocksJson",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<String> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                let json = sim.lock().map_err(|e| js_err(&ctx, e))?.moving_blocks_json();
+                Ok(json)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simSnapshotJson",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<String> {
+                let (sim, run_guard) = {
+                    let st_ref = st.borrow();
+                    (
+                        st_ref.get_sim(&id).map_err(|e| js_err(&ctx, e))?,
+                        Arc::clone(&st_ref.guard),
+                    )
+                };
+                let json = sim.lock().map_err(|e| js_err(&ctx, e))?.snapshot_json();
+                run_guard.reserve_host_bytes(json.len()).map_err(|e| js_err(&ctx, e))?;
+                Ok(json)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simProbesJson",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String, pos_json: String| -> JsResult<String> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                let positions: Vec<[i32; 3]> = serde_json::from_str(&pos_json)
+                    .map_err(|e| js_err(&ctx, format!("probes expects [[x,y,z], ...]: {e}")))?;
+                let json = sim.lock().map_err(|e| js_err(&ctx, e))?.read_probes_json(&positions);
+                Ok(json)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simEntitiesJson",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<String> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                let json = sim.lock().map_err(|e| js_err(&ctx, e))?.entities_json();
+                Ok(json)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simRegionJson",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String, box_json: String| -> JsResult<String> {
+                let (a, b) = parse_box_json(&box_json).map_err(|e| js_err(&ctx, e))?;
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                let json = sim.lock().map_err(|e| js_err(&ctx, e))?.region_summary_json(a, b);
+                Ok(json)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simWatchAdd",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String, box_json: String| -> JsResult<u32> {
+                let (a, b) = parse_box_json(&box_json).map_err(|e| js_err(&ctx, e))?;
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                let wid = sim
+                    .lock()
+                    .map_err(|e| js_err(&ctx, e))?
+                    .add_watch(a, b)
+                    .map_err(|e| js_err(&ctx, e))?;
+                Ok(wid)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simWatchSamples",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String, wid: u32| -> JsResult<String> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                let json = sim
+                    .lock()
+                    .map_err(|e| js_err(&ctx, e))?
+                    .watch_samples_json(wid)
+                    .map_err(|e| js_err(&ctx, e))?;
+                Ok(json)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simWatchCurrent",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String, wid: u32| -> JsResult<String> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                let json = sim
+                    .lock()
+                    .map_err(|e| js_err(&ctx, e))?
+                    .watch_current_json(wid)
+                    .map_err(|e| js_err(&ctx, e))?;
+                Ok(json)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simWatchBounds",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String, wid: u32| -> JsResult<String> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                let json = sim
+                    .lock()
+                    .map_err(|e| js_err(&ctx, e))?
+                    .watch_bounds_json(wid)
+                    .map_err(|e| js_err(&ctx, e))?;
+                Ok(json)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simWatchReset",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String, wid: u32| -> JsResult<bool> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                sim.lock()
+                    .map_err(|e| js_err(&ctx, e))?
+                    .watch_reset(wid)
+                    .map_err(|e| js_err(&ctx, e))?;
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simWatchStop",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String, wid: u32| -> JsResult<bool> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                sim.lock()
+                    .map_err(|e| js_err(&ctx, e))?
+                    .watch_stop(wid)
+                    .map_err(|e| js_err(&ctx, e))?;
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "buildSimulationOrigin",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, bid: String| -> JsResult<String> {
+                let guard = st.borrow();
+                let schem = guard.get_schem(&bid).map_err(|e| js_err(&ctx, e))?;
+                match schem.simulation_origin() {
+                    Some((x, y, z)) => Ok(format!("[{x},{y},{z}]")),
+                    None => Ok("null".to_owned()),
+                }
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "buildBounds",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, bid: String| -> JsResult<String> {
+                let guard = st.borrow();
+                let schem = guard.get_schem(&bid).map_err(|e| js_err(&ctx, e))?;
+                match crate::value::schematic_tight_bounds(&schem) {
+                    Some(bb) => {
+                        let (dx, dy, dz) = bb.get_dimensions();
+                        Ok(format!(
+                            "{{\"min\":[{},{},{}],\"max\":[{},{},{}],\"size\":[{},{},{}],\"empty\":false}}",
+                            bb.min.0, bb.min.1, bb.min.2, bb.max.0, bb.max.1, bb.max.2, dx, dy, dz
+                        ))
+                    }
+                    None => Ok(
+                        "{\"min\":[0,0,0],\"max\":[0,0,0],\"size\":[0,0,0],\"empty\":true}"
+                            .to_owned(),
+                    ),
+                }
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "buildNormalize",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, bid: String| -> JsResult<bool> {
+                let mut guard = st.borrow_mut();
+                let run_guard = Arc::clone(&guard.guard);
+                let entry = guard.get_schem_entry_mut(&bid).map_err(|e| js_err(&ctx, e))?;
+                let Some(bb) = crate::value::schematic_tight_bounds(&entry.schem) else {
+                    return Ok(false);
+                };
+                if bb.min == (0, 0, 0) {
+                    return Ok(true);
+                }
+                entry
+                    .prepare_cow_clone(&run_guard)
+                    .map_err(|e| js_err(&ctx, e))?;
+                entry
+                    .schem_mut()
+                    .translate_schematic(-bb.min.0, -bb.min.1, -bb.min.2)
+                    .map_err(|e| js_err(&ctx, e))?;
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        flow.set(
+            "imageMeasureText",
+            Function::new(
+                ctx.clone(),
+                move |_ctx: Ctx<'js>, text: String, opts_json: String| -> JsResult<String> {
+                    let val: JsonValue =
+                        serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
+                    let opts = crate::graphics::TextOptions::from_json(&val);
+                    let (w, h) = crate::graphics::measure_text(&text, opts);
+                    Ok(format!(
+                        "{{\"width\":{},\"height\":{}}}",
+                        (w * 100.0).round() / 100.0,
+                        (h * 100.0).round() / 100.0
+                    ))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "imageDrawText",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      dst: TypedArray<'js, u8>,
+                      text: String,
+                      spec_json: String|
+                      -> JsResult<bool> {
+                    st.borrow().guard.check().map_err(|e| js_err(&ctx, e))?;
+                    let val: JsonValue =
+                        serde_json::from_str(&spec_json).unwrap_or(JsonValue::Null);
+                    let w = val.get("width").and_then(JsonValue::as_i64).unwrap_or(0).max(0) as u32;
+                    let h = val.get("height").and_then(JsonValue::as_i64).unwrap_or(0).max(0) as u32;
+                    let x = val.get("x").and_then(JsonValue::as_f64).unwrap_or(0.0) as f32;
+                    let y = val.get("y").and_then(JsonValue::as_f64).unwrap_or(0.0) as f32;
+                    let opts = crate::graphics::TextOptions::from_json(
+                        val.get("opts").unwrap_or(&JsonValue::Null),
+                    );
+                    let mut raw = dst
+                        .as_raw()
+                        .ok_or_else(|| js_err(&ctx, "detached Uint8Array"))?;
+                    let slice: &mut [u8] = unsafe { raw.as_mut() };
+                    crate::graphics::draw_text_rgba(slice, w, h, x, y, &text, opts);
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "imageBlit",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      dst: TypedArray<'js, u8>,
+                      src: TypedArray<'js, u8>,
+                      rect_json: String|
+                      -> JsResult<bool> {
+                    st.borrow().guard.check().map_err(|e| js_err(&ctx, e))?;
+                    let r: [i32; 8] = serde_json::from_str(&rect_json)
+                        .map_err(|e| js_err(&ctx, format!("invalid blit rect: {e}")))?;
+                    let [dw, dh, sw, sh, dx, dy, out_w, out_h] = r;
+                    let mut dst_raw = dst
+                        .as_raw()
+                        .ok_or_else(|| js_err(&ctx, "detached destination Uint8Array"))?;
+                    let src_raw = src
+                        .as_raw()
+                        .ok_or_else(|| js_err(&ctx, "detached source Uint8Array"))?;
+                    let ow = (out_w > 0).then_some(out_w as u32);
+                    let oh = (out_h > 0).then_some(out_h as u32);
+                    if dst_raw.as_ptr() as *const u8 == src_raw.as_ptr() as *const u8 {
+                        let copy = unsafe { src_raw.as_ref().to_vec() };
+                        let dst_slice = unsafe { dst_raw.as_mut() };
+                        crate::graphics::blit_rgba(
+                            dst_slice,
+                            dw.max(0) as u32,
+                            dh.max(0) as u32,
+                            &copy,
+                            sw.max(0) as u32,
+                            sh.max(0) as u32,
+                            dx,
+                            dy,
+                            ow,
+                            oh,
+                        );
+                    } else {
+                        let dst_slice = unsafe { dst_raw.as_mut() };
+                        let src_slice = unsafe { src_raw.as_ref() };
+                        crate::graphics::blit_rgba(
+                            dst_slice,
+                            dw.max(0) as u32,
+                            dh.max(0) as u32,
+                            src_slice,
+                            sw.max(0) as u32,
+                            sh.max(0) as u32,
+                            dx,
+                            dy,
+                            ow,
+                            oh,
+                        );
+                    }
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "blocksIcon",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      block_id: String,
+                      size: i32,
+                      pack_raw: JsValue<'js>|
+                      -> JsResult<TypedArray<'js, u8>> {
+                    let s = size.clamp(4, 256) as u32;
+                    let rgba = if let Some(ta) = pack_raw
+                        .as_object()
+                        .and_then(|o| TypedArray::<u8>::from_object(o.clone()).ok())
+                    {
+                        let bytes = unsafe { ta.as_bytes() }
+                            .ok_or_else(|| js_err(&ctx, "detached resource pack Uint8Array"))?;
+                        let pack = {
+                            let mut guard = st.borrow_mut();
+                            let rg = Arc::clone(&guard.guard);
+                            guard
+                                .get_or_load_pack(bytes)
+                                .map_err(|e| flow_err(&ctx, &rg, e))?
+                        };
+                        crate::graphics::render_block_icon_rgba(&pack, &block_id, s)
+                    } else {
+                        st.borrow().guard.check().map_err(|e| js_err(&ctx, e))?;
+                        let pack = crate::graphics::builtin_procedural_pack();
+                        crate::graphics::render_block_icon_rgba(pack, &block_id, s)
+                    };
+                    TypedArray::new(ctx.clone(), rgba)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simHasKnownOrigin",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<bool> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                Ok(sim.lock().map_err(|e| js_err(&ctx, e))?.has_known_origin())
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simDiscardRecording",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<bool> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                sim.lock().map_err(|e| js_err(&ctx, e))?.discard_recording();
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simRefusal",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> JsResult<String> {
+                let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                let guard = sim.lock().map_err(|e| js_err(&ctx, e))?;
+                serde_json::to_string(&guard.refusal()).map_err(|e| js_err(&ctx, e))
+            })?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simRunChecked",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, ticks: f64| -> JsResult<String> {
+                    let (sim, run_guard) = {
+                        let st_ref = st.borrow();
+                        (
+                            st_ref.get_sim(&id).map_err(|e| js_err(&ctx, e))?,
+                            Arc::clone(&st_ref.guard),
+                        )
+                    };
+                    let t = if ticks.is_finite() && ticks > 0.0 { ticks as u64 } else { 0 };
+                    let mut g = sim.lock().map_err(|e| js_err(&ctx, e))?;
+                    let r = g
+                        .run_checked(t, &run_guard)
+                        .map_err(|e| flow_err(&ctx, &run_guard, e))?;
+                    serde_json::to_string(&serde_json::json!({
+                        "tick": r.tick,
+                        "changes": r.changes,
+                        "quiescent": r.quiescent,
+                        "stopped": r.stopped,
+                        "refusal": r.refusal,
+                    }))
+                    .map_err(|e| js_err(&ctx, e))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simHasBlockCollision",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: String, box_json: String| -> JsResult<bool> {
+                    let (a, b) = parse_box_json(&box_json).map_err(|e| js_err(&ctx, e))?;
+                    let sim = st.borrow().get_sim(&id).map_err(|e| js_err(&ctx, e))?;
+                    let hit = sim
+                        .lock()
+                        .map_err(|e| js_err(&ctx, e))?
+                        .has_block_collision(a, b)
+                        .map_err(|e| js_err(&ctx, e))?;
+                    Ok(hit)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simMeasureAperture",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id: String,
+                      box_json: String,
+                      ticks: f64,
+                      required_ticks: f64|
+                      -> JsResult<String> {
+                    let (a, b) = parse_box_json(&box_json).map_err(|e| js_err(&ctx, e))?;
+                    let (sim, run_guard) = {
+                        let st_ref = st.borrow();
+                        (
+                            st_ref.get_sim(&id).map_err(|e| js_err(&ctx, e))?,
+                            Arc::clone(&st_ref.guard),
+                        )
+                    };
+                    let t = if ticks.is_finite() && ticks > 0.0 { ticks as u64 } else { 0 };
+                    let req = if required_ticks.is_finite() && required_ticks > 0.0 {
+                        required_ticks as u64
+                    } else {
+                        1
+                    };
+                    let reading = sim
+                        .lock()
+                        .map_err(|e| js_err(&ctx, e))?
+                        .measure_aperture(a, b, t, req, &run_guard)
+                        .map_err(|e| flow_err(&ctx, &run_guard, e))?;
+                    serde_json::to_string(&reading).map_err(|e| js_err(&ctx, e))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simWaitForClear",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id: String,
+                      box_json: String,
+                      max_ticks: f64,
+                      required_ticks: f64,
+                      stop_on_stable: bool,
+                      require_transition: bool|
+                      -> JsResult<String> {
+                    let (a, b) = parse_box_json(&box_json).map_err(|e| js_err(&ctx, e))?;
+                    let (sim, run_guard) = {
+                        let st_ref = st.borrow();
+                        (
+                            st_ref.get_sim(&id).map_err(|e| js_err(&ctx, e))?,
+                            Arc::clone(&st_ref.guard),
+                        )
+                    };
+                    let max_t = if max_ticks.is_finite() && max_ticks > 0.0 {
+                        max_ticks as u64
+                    } else {
+                        0
+                    };
+                    let req = if required_ticks.is_finite() && required_ticks > 0.0 {
+                        required_ticks as u64
+                    } else {
+                        1
+                    };
+                    let report = sim
+                        .lock()
+                        .map_err(|e| js_err(&ctx, e))?
+                        .wait_for_clear(a, b, max_t, req, stop_on_stable, require_transition, &run_guard)
+                        .map_err(|e| flow_err(&ctx, &run_guard, e))?;
+                    serde_json::to_string(&report).map_err(|e| js_err(&ctx, e))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simWaitForSolid",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id: String,
+                      box_json: String,
+                      max_ticks: f64,
+                      required_ticks: f64,
+                      stop_on_stable: bool|
+                      -> JsResult<String> {
+                    let (a, b) = parse_box_json(&box_json).map_err(|e| js_err(&ctx, e))?;
+                    let (sim, run_guard) = {
+                        let st_ref = st.borrow();
+                        (
+                            st_ref.get_sim(&id).map_err(|e| js_err(&ctx, e))?,
+                            Arc::clone(&st_ref.guard),
+                        )
+                    };
+                    let max_t = if max_ticks.is_finite() && max_ticks > 0.0 {
+                        max_ticks as u64
+                    } else {
+                        0
+                    };
+                    let req = if required_ticks.is_finite() && required_ticks > 0.0 {
+                        required_ticks as u64
+                    } else {
+                        1
+                    };
+                    let report = sim
+                        .lock()
+                        .map_err(|e| js_err(&ctx, e))?
+                        .wait_for_solid(a, b, max_t, req, stop_on_stable, &run_guard)
+                        .map_err(|e| flow_err(&ctx, &run_guard, e))?;
+                    serde_json::to_string(&report).map_err(|e| js_err(&ctx, e))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "simWaitForBlockQuiet",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id: String,
+                      max_ticks: f64,
+                      quiet_window: f64|
+                      -> JsResult<String> {
+                    let (sim, run_guard) = {
+                        let st_ref = st.borrow();
+                        (
+                            st_ref.get_sim(&id).map_err(|e| js_err(&ctx, e))?,
+                            Arc::clone(&st_ref.guard),
+                        )
+                    };
+                    let max_t = if max_ticks.is_finite() && max_ticks > 0.0 {
+                        max_ticks as u64
+                    } else {
+                        0
+                    };
+                    let q = if quiet_window.is_finite() && quiet_window > 0.0 {
+                        quiet_window as u64
+                    } else {
+                        1
+                    };
+                    let report = sim
+                        .lock()
+                        .map_err(|e| js_err(&ctx, e))?
+                        .wait_for_block_quiet(max_t, q, &run_guard)
+                        .map_err(|e| flow_err(&ctx, &run_guard, e))?;
+                    serde_json::to_string(&report).map_err(|e| js_err(&ctx, e))
                 },
             )?,
         )?;
@@ -3525,14 +4455,13 @@ fn install_blocks_bytes_schemati_bindings<'js>(
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, bid: String| -> JsResult<String> {
                 let guard = st.borrow();
                 let schem = guard.get_schem(&bid).map_err(|e| js_err(&ctx, e))?;
-                let (dx, dy, dz) = schem.get_tight_dimensions();
+                let (dx, dy, dz) = crate::value::schematic_tight_dimensions(&schem);
                 let mut blocks_used: HashMap<String, usize> = HashMap::new();
                 for (state, n) in schem.count_block_types() {
                     let name = state.get_name();
-                    if matches!(
-                        name,
-                        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                    ) {
+                    if nucleation::blockpedia::get_block(name)
+                        .is_some_and(|f| f.kind == "minecraft:air")
+                    {
                         continue;
                     }
                     *blocks_used.entry(name.to_owned()).or_insert(0) += n;
@@ -3548,6 +4477,46 @@ fn install_blocks_bytes_schemati_bindings<'js>(
                 }))
                 .map_err(|e| js_err(&ctx, e))
             })?,
+        )?;
+    }
+
+    {
+        flow.set(
+            "blocksInfo",
+            Function::new(
+                ctx.clone(),
+                move |_ctx: Ctx<'js>, block: String| -> JsResult<String> {
+                    let trimmed = block.trim();
+                    let base = trimmed
+                        .split('[')
+                        .next()
+                        .unwrap_or(trimmed)
+                        .split('{')
+                        .next()
+                        .unwrap_or(trimmed)
+                        .trim();
+                    if base.is_empty() {
+                        return Ok("null".to_owned());
+                    }
+                    Ok(nucleation::blockpedia::facts_json::block_facts_json(base)
+                        .unwrap_or_else(|| "null".to_owned()))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let st = Rc::clone(&store);
+        flow.set(
+            "blocksMaterials",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, bid: String| -> JsResult<String> {
+                    let guard = st.borrow();
+                    let schem = guard.get_schem(&bid).map_err(|e| js_err(&ctx, e))?;
+                    Ok(nucleation::blockpedia::materials_json(&schem))
+                },
+            )?,
         )?;
     }
 
@@ -3789,4 +4758,111 @@ fn install_blocks_bytes_schemati_bindings<'js>(
     }
 
     Ok(())
+}
+
+fn parse_sim_load_options(raw: &str) -> Result<SimLoadOptions, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(SimLoadOptions::default());
+    }
+    if !trimmed.starts_with('{') {
+        let settle = SimSettleMode::parse(trimmed)?;
+        return Ok(SimLoadOptions {
+            settle,
+            ..SimLoadOptions::default()
+        });
+    }
+    let val: JsonValue =
+        serde_json::from_str(trimmed).map_err(|e| format!("invalid Sim.from options JSON: {e}"))?;
+    let mut opts = SimLoadOptions::default();
+    if let Some(s) = val.get("settle").and_then(JsonValue::as_str) {
+        opts.settle = SimSettleMode::parse(s)?;
+    }
+    if let Some(arr) = val.get("origin").and_then(JsonValue::as_array) {
+        if arr.len() != 3 {
+            return Err("Sim.from opts.origin must be [x, y, z]".to_owned());
+        }
+        let x = arr[0]
+            .as_f64()
+            .ok_or_else(|| "Sim.from opts.origin[0] must be a number".to_owned())?
+            as i32;
+        let y = arr[1]
+            .as_f64()
+            .ok_or_else(|| "Sim.from opts.origin[1] must be a number".to_owned())?
+            as i32;
+        let z = arr[2]
+            .as_f64()
+            .ok_or_else(|| "Sim.from opts.origin[2] must be a number".to_owned())?
+            as i32;
+        opts.origin = Some((x, y, z));
+    }
+    if let Some(arr) = val
+        .get("extraStates")
+        .or_else(|| val.get("extra_states"))
+        .and_then(JsonValue::as_array)
+    {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                let t = s.trim();
+                if !t.is_empty() {
+                    opts.extra_states.push(t.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(seed) = val.get("seed").and_then(JsonValue::as_f64) {
+        opts.seed = Some(seed as i64);
+    }
+    if let Some(record) = val.get("record").and_then(JsonValue::as_bool) {
+        opts.record = record;
+    }
+    Ok(opts)
+}
+
+fn parse_box_json(raw: &str) -> Result<((i32, i32, i32), (i32, i32, i32)), String> {
+    let val: JsonValue =
+        serde_json::from_str(raw).map_err(|e| format!("invalid box JSON: {e}"))?;
+    if let Some(arr) = val.as_array() {
+        if arr.len() == 6 {
+            let n = |i: usize| {
+                arr[i]
+                    .as_f64()
+                    .map(|v| v as i32)
+                    .ok_or_else(|| format!("box[{i}] must be a number"))
+            };
+            return Ok(((n(0)?, n(1)?, n(2)?), (n(3)?, n(4)?, n(5)?)));
+        }
+        if arr.len() == 2
+            && let (Some(a), Some(b)) = (arr[0].as_array(), arr[1].as_array())
+            && a.len() == 3
+            && b.len() == 3
+        {
+            let p = |v: &[JsonValue]| -> Result<(i32, i32, i32), String> {
+                Ok((
+                    v[0].as_f64().ok_or("box coord must be a number")? as i32,
+                    v[1].as_f64().ok_or("box coord must be a number")? as i32,
+                    v[2].as_f64().ok_or("box coord must be a number")? as i32,
+                ))
+            };
+            return Ok((p(a)?, p(b)?));
+        }
+    }
+    if let Some(obj) = val.as_object()
+        && let (Some(mn), Some(mx)) = (
+            obj.get("min").and_then(JsonValue::as_array),
+            obj.get("max").and_then(JsonValue::as_array),
+        )
+        && mn.len() == 3
+        && mx.len() == 3
+    {
+        let p = |v: &[JsonValue]| -> Result<(i32, i32, i32), String> {
+            Ok((
+                v[0].as_f64().ok_or("box coord must be a number")? as i32,
+                v[1].as_f64().ok_or("box coord must be a number")? as i32,
+                v[2].as_f64().ok_or("box coord must be a number")? as i32,
+            ))
+        };
+        return Ok((p(mn)?, p(mx)?));
+    }
+    Err("box must be [x1, y1, z1, x2, y2, z2], [[x1,y1,z1],[x2,y2,z2]], or { min: [x,y,z], max: [x,y,z] }".to_owned())
 }

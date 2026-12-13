@@ -6,11 +6,37 @@ use nucleation::animation::BuildAnimation;
 use nucleation::building::BlockPalette;
 use nucleation::grid::Grid2D;
 use nucleation::sdf::{Field, Material};
-use nucleation::UniversalSchematic;
+use nucleation::{BoundingBox, UniversalSchematic};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fmt;
 use std::sync::{Arc, Mutex};
+
+/// Tight non-air block bounding box across all regions of a schematic.
+///
+/// Unlike `UniversalSchematic::get_tight_bounds()`, which only inspects
+/// `default_region`, this unions every region's tight block bounds so
+/// multi-region `.litematic` schematics report their full dimensions.
+pub fn schematic_tight_bounds(schem: &UniversalSchematic) -> Option<BoundingBox> {
+    let mut bounds: Option<BoundingBox> = None;
+    for region in schem.get_all_regions().values() {
+        if let Some(rb) = region.get_tight_bounds() {
+            bounds = Some(match bounds {
+                Some(acc) => acc.union(&rb),
+                None => rb,
+            });
+        }
+    }
+    bounds
+}
+
+/// Tight non-air block dimensions `(width, height, length)` across all regions
+/// of a schematic. Returns `(0, 0, 0)` when no non-air blocks exist.
+pub fn schematic_tight_dimensions(schem: &UniversalSchematic) -> (i32, i32, i32) {
+    schematic_tight_bounds(schem)
+        .map(|b| b.get_dimensions())
+        .unwrap_or((0, 0, 0))
+}
 
 /// Raw RGBA pixel image stored in contiguous row-major `width * height * 4` bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,7 +162,7 @@ impl FlowValue {
                 "length": b.len(),
             }),
             FlowValue::Schematic(s) => {
-                let (dx, dy, dz) = s.get_tight_dimensions();
+                let (dx, dy, dz) = schematic_tight_dimensions(s);
                 serde_json::json!({
                     "__type": "schematic",
                     "blocks": s.total_blocks(),

@@ -2,7 +2,9 @@
 //! and Minecraft `BlockPalette` resolution.
 
 use crate::error::{FlowError, RunGuard};
-use crate::value::{encode_ngrd, normalize_block_id, Artifact, FlowValue, RgbaImage};
+use crate::value::{
+    encode_ngrd, normalize_block_id, schematic_tight_dimensions, Artifact, FlowValue, RgbaImage,
+};
 use base64::Engine as _;
 use image::ImageEncoder;
 use nucleation::building::BlockPalette;
@@ -399,7 +401,7 @@ pub fn export_value_for_data_version(
                 let prepared = prepare_schematic_for_version(s, target_data_version)?;
                 let bytes = schematic::to_schematic(&prepared)
                     .map_err(|e| format!("encoding .schem failed: {e}"))?;
-                let (dx, dy, dz) = prepared.get_tight_dimensions();
+                let (dx, dy, dz) = schematic_tight_dimensions(&prepared);
                 let mut meta = serde_json::json!({
                     "blocks": prepared.total_blocks(),
                     "dimensions": [dx, dy, dz]
@@ -420,7 +422,7 @@ pub fn export_value_for_data_version(
                 let prepared = prepare_schematic_for_version(s, target_data_version)?;
                 let bytes = litematic::to_litematic(&prepared)
                     .map_err(|e| format!("encoding .litematic failed: {e}"))?;
-                let (dx, dy, dz) = prepared.get_tight_dimensions();
+                let (dx, dy, dz) = schematic_tight_dimensions(&prepared);
                 let mut meta = serde_json::json!({
                     "blocks": prepared.total_blocks(),
                     "dimensions": [dx, dy, dz]
@@ -440,7 +442,7 @@ pub fn export_value_for_data_version(
             FlowValue::Schematic(s) => {
                 let bytes = mcstructure::to_mcstructure(s)
                     .map_err(|e| format!("encoding .mcstructure failed: {e}"))?;
-                let (dx, dy, dz) = s.get_tight_dimensions();
+                let (dx, dy, dz) = schematic_tight_dimensions(s);
                 (
                     bytes,
                     serde_json::json!({

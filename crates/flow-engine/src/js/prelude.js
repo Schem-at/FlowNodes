@@ -144,7 +144,17 @@ class Build {
     return JSON.parse(__flow.buildItemCounts(this.id));
   }
   replace(mapping) { return __nuc.buildReplace(this.id, JSON.stringify(mapping || {})); }
-  counts(includeAir = false) { return JSON.parse(__nuc.buildCounts(this.id, Boolean(includeAir))); }
+  counts(includeAirOrOpts = false) {
+    let includeAir = false;
+    let facts = false;
+    if (includeAirOrOpts && typeof includeAirOrOpts === "object") {
+      includeAir = Boolean(includeAirOrOpts.includeAir ?? includeAirOrOpts.include_air ?? false);
+      facts = Boolean(includeAirOrOpts.facts ?? false);
+    } else {
+      includeAir = Boolean(includeAirOrOpts);
+    }
+    return JSON.parse(__nuc.buildCounts(this.id, includeAir, facts));
+  }
   blockCount() { return __nuc.buildBlockCount(this.id); }
   rotateX(deg = 90) { __flow.buildRotate(this.id, "x", Number(deg) | 0); return this; }
   rotateY(deg = 90) { __flow.buildRotate(this.id, "y", Number(deg) | 0); return this; }
@@ -152,6 +162,9 @@ class Build {
   flipX() { __nuc.buildFlipX(this.id); return this; }
   flipZ() { __nuc.buildFlipZ(this.id); return this; }
   translate(dx, dy, dz) { __nuc.buildTranslate(this.id, dx | 0, dy | 0, dz | 0); return this; }
+  bounds() { return JSON.parse(__flow.buildBounds(this.id)); }
+  normalize() { __flow.buildNormalize(this.id); return this; }
+  simulationOrigin() { return JSON.parse(__flow.buildSimulationOrigin(this.id)); }
   preview(label = "Build") { return { schemId: this.id, label: String(label), blocks: this.blockCount() }; }
 }
 
@@ -311,17 +324,76 @@ class Palette {
   }
 }
 
+class SimWatcher {
+  constructor(simId, watchId) {
+    this._simId = simId;
+    this._watchId = watchId;
+  }
+  samples() { return JSON.parse(__flow.simWatchSamples(this._simId, this._watchId)); }
+  current() { return JSON.parse(__flow.simWatchCurrent(this._simId, this._watchId)); }
+  bounds() { return JSON.parse(__flow.simWatchBounds(this._simId, this._watchId)); }
+  reset() { __flow.simWatchReset(this._simId, this._watchId); return this; }
+  stop() { __flow.simWatchStop(this._simId, this._watchId); return this; }
+}
+
 class Sim {
   constructor(id) { this.__handleId = id; this.__handleKind = "sim"; this.id = id; }
-  static from(build, settle = "in-world") {
+  static from(build, optsOrSettle) {
     const bid = build instanceof Build ? build.id : String(build);
-    return new Sim(__nuc.simCreate(bid, String(settle || "in-world")));
+    let spec = "placement";
+    if (typeof optsOrSettle === "string") {
+      spec = optsOrSettle;
+    } else if (optsOrSettle && typeof optsOrSettle === "object") {
+      spec = JSON.stringify(optsOrSettle);
+    }
+    return new Sim(__nuc.simCreate(bid, spec));
   }
+  static blockEntityAudit(build) {
+    const bid = build instanceof Build ? build.id : String(build);
+    return JSON.parse(__flow.simBlockEntityAudit(bid));
+  }
+  origin() { return JSON.parse(__flow.simOrigin(this.id)); }
+  hasKnownOrigin() { return Boolean(__flow.simHasKnownOrigin(this.id)); }
+  settleMode() { return __flow.simSettleMode(this.id); }
+  motionSemantics() { return __flow.simMotionSemantics(this.id); }
+  bounds() { return JSON.parse(__flow.simBounds(this.id)); }
+  seed(seed) { __flow.simSeed(this.id, Number(seed)); return this; }
+  discardRecording() { __flow.simDiscardRecording(this.id); return this; }
+  refusal() { return JSON.parse(__flow.simRefusal(this.id)); }
+  quiescent() { return Boolean(__flow.simQuiescent(this.id)); }
   use(x, y, z) { __nuc.simUse(this.id, x | 0, y | 0, z | 0); return this; }
   place(x, y, z, state) { return __nuc.simPlace(this.id, x | 0, y | 0, z | 0, String(state)); }
   step(ticks = 1) { return JSON.parse(__nuc.simStep(this.id, Number(ticks) | 0)); }
+  runChecked(ticks = 1) { return JSON.parse(__flow.simRunChecked(this.id, Number(ticks))); }
   settle(budget = 120) { return JSON.parse(__nuc.simSettle(this.id, Number(budget) | 0)); }
+  hasBlockCollision(box) { return Boolean(__flow.simHasBlockCollision(this.id, JSON.stringify(box))); }
+  measureAperture(box, ticks, requiredTicks = 1) {
+    return JSON.parse(__flow.simMeasureAperture(this.id, JSON.stringify(box), Number(ticks), Number(requiredTicks)));
+  }
   get(x, y, z) { return __nuc.simGet(this.id, x | 0, y | 0, z | 0); }
+  probes(positions) { return JSON.parse(__flow.simProbesJson(this.id, JSON.stringify(positions || []))); }
+  snapshot() { return JSON.parse(__flow.simSnapshotJson(this.id)); }
+  checkpoint() { return __flow.simCheckpoint(this.id); }
+  restore(id) { __flow.simRestore(this.id, Number(id) >>> 0); return this; }
+  changes(fromIndex = 0) { return JSON.parse(__flow.simChangesJson(this.id, Number(fromIndex) | 0)); }
+  changesCount() { return __flow.simChangesCount(this.id); }
+  clearChanges() { return Boolean(__flow.simClearChanges(this.id)); }
+  events() { return JSON.parse(__flow.simEventsJson(this.id)); }
+  recordUpdates(on = true) { __flow.simRecordUpdates(this.id, Boolean(on)); return this; }
+  clearUpdates() { __flow.simClearUpdates(this.id); return this; }
+  updatesCount() { return __flow.simUpdatesCount(this.id); }
+  updates(fromTick = 0, toTick = -1) {
+    const lo = Number(fromTick);
+    const hi = toTick === undefined || toTick === null || Number(toTick) < 0 ? -1 : Number(toTick);
+    return JSON.parse(__flow.simUpdatesJson(this.id, lo, hi));
+  }
+  movingBlocks() { return JSON.parse(__flow.simMovingBlocksJson(this.id)); }
+  entities() { return JSON.parse(__flow.simEntitiesJson(this.id)); }
+  region(box) { return JSON.parse(__flow.simRegionJson(this.id, JSON.stringify(box))); }
+  watch(box) {
+    const wid = __flow.simWatchAdd(this.id, JSON.stringify(box));
+    return new SimWatcher(this.id, wid);
+  }
   bake(name = "sim_snapshot") { return new Build(__nuc.simBake(this.id, String(name))); }
   recordTimeline() { __flow.simRecordTimeline(this.id); return this; }
   stopTimeline() { __flow.simStopTimeline(this.id); return this; }
@@ -334,6 +406,406 @@ class Sim {
     return build;
   }
 }
+
+function __snapshotMap(sim) {
+  const m = new Map();
+  for (const row of sim.snapshot()) {
+    m.set(row.pos[0] + "," + row.pos[1] + "," + row.pos[2], row.state);
+  }
+  return m;
+}
+
+function __snapshotDiffCount(a, b) {
+  let diffs = 0;
+  for (const [k, v] of a.entries()) {
+    if (b.get(k) !== v) diffs++;
+  }
+  for (const k of b.keys()) {
+    if (!a.has(k)) diffs++;
+  }
+  return diffs;
+}
+
+function __largestRectOnGrid(cells) {
+  if (cells.length === 0) return null;
+  let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+  const set = new Set();
+  for (const [u, v] of cells) {
+    if (u < minU) minU = u;
+    if (u > maxU) maxU = u;
+    if (v < minV) minV = v;
+    if (v > maxV) maxV = v;
+    set.add(u + "," + v);
+  }
+  const cols = maxU - minU + 1;
+  const rows = maxV - minV + 1;
+  const heights = new Int32Array(cols);
+  let best = null;
+  for (let r = 0; r < rows; r++) {
+    const v = minV + r;
+    for (let c = 0; c < cols; c++) {
+      heights[c] = set.has((minU + c) + "," + v) ? heights[c] + 1 : 0;
+    }
+    const stack = [];
+    for (let c = 0; c <= cols; c++) {
+      const h = c === cols ? 0 : heights[c];
+      while (stack.length > 0 && heights[stack[stack.length - 1]] > h) {
+        const top = stack.pop();
+        const rh = heights[top];
+        const left = stack.length === 0 ? 0 : stack[stack.length - 1] + 1;
+        const rw = c - left;
+        const area = rw * rh;
+        const score = area * 1000 - Math.abs(rw - rh);
+        if (!best || score > best.score) {
+          best = {
+            score,
+            area,
+            w: rw,
+            h: rh,
+            u0: minU + left,
+            u1: minU + c - 1,
+            v0: v - rh + 1,
+            v1: v,
+          };
+        }
+      }
+      stack.push(c);
+    }
+  }
+  return best;
+}
+
+const Measure = {
+  findInputs(sim) {
+    const out = [];
+    for (const row of sim.snapshot()) {
+      const base = row.state.split("[")[0];
+      const info = Blocks.info(base);
+      let kind = null;
+      if (info && info.kind === "minecraft:lever") kind = "lever";
+      else if (info && info.kind === "minecraft:button") kind = "button";
+      if (kind) {
+        out.push({
+          pos: row.pos,
+          kind,
+          block: base,
+          state: row.state,
+          powered: row.state.includes("powered=true"),
+        });
+      }
+    }
+    return out;
+  },
+
+  ticksUntilClear(sim, box, opts = {}) {
+    const mode = opts.mode === "air" ? "air" : "passable";
+    const maxTicks = Math.max(1, Number(opts.maxTicks ?? 200) | 0);
+    const stableTicks = Math.max(1, Number(opts.stableTicks ?? 1) | 0);
+    const requireBlockedFirst = Boolean(opts.requireBlockedFirst);
+    const stopOnStable = opts.stopOnStable !== false;
+
+    if (mode !== "air") {
+      const startTick = sim.tickCount();
+      const rep = JSON.parse(__flow.simWaitForClear(
+        sim.id,
+        JSON.stringify(box),
+        maxTicks,
+        stableTicks,
+        stopOnStable,
+        requireBlockedFirst
+      ));
+      return {
+        reached: Boolean(rep.reached),
+        ticks: rep.ticks,
+        firstTick: rep.firstClearTick,
+        stableClearTick: rep.stableClearTick,
+        elapsed: sim.tickCount() - startTick,
+        quiescent: sim.quiescent(),
+        refusal: rep.refusal || null,
+        final: sim.region(box),
+      };
+    }
+
+    const check = (s) => s.allAir;
+    const startTick = sim.tickCount();
+    let cur = sim.region(box);
+    let sawBlocked = !check(cur);
+    if (!requireBlockedFirst && check(cur) && stableTicks === 1) {
+      return { reached: true, ticks: 0, firstTick: 0, stableClearTick: 0, elapsed: 0, quiescent: sim.quiescent(), refusal: null, final: cur };
+    }
+    let streak = (!requireBlockedFirst && check(cur)) ? 1 : 0;
+    let firstTick = streak > 0 ? 0 : null;
+    for (let t = 1; t <= maxTicks; t++) {
+      const stepRes = sim.step(1);
+      if (stepRes.refusal) {
+        return { reached: false, ticks: null, firstTick, stableClearTick: null, elapsed: sim.tickCount() - startTick, quiescent: sim.quiescent(), refusal: stepRes.refusal, final: sim.region(box) };
+      }
+      cur = sim.region(box);
+      if (check(cur)) {
+        if (!requireBlockedFirst || sawBlocked) {
+          if (firstTick === null) firstTick = t;
+          streak++;
+          if (streak >= stableTicks) {
+            return {
+              reached: true,
+              ticks: t - stableTicks + 1,
+              firstTick,
+              stableClearTick: t - stableTicks + 1,
+              elapsed: sim.tickCount() - startTick,
+              quiescent: sim.quiescent(),
+              refusal: null,
+              final: cur,
+            };
+          }
+        }
+      } else {
+        sawBlocked = true;
+        streak = 0;
+      }
+    }
+    return {
+      reached: false,
+      ticks: null,
+      firstTick,
+      stableClearTick: null,
+      elapsed: sim.tickCount() - startTick,
+      quiescent: sim.quiescent(),
+      refusal: sim.refusal(),
+      final: cur,
+    };
+  },
+
+  ticksUntilSolid(sim, box, opts = {}) {
+    const maxTicks = Math.max(1, Number(opts.maxTicks ?? 200) | 0);
+    const stableTicks = Math.max(1, Number(opts.stableTicks ?? 1) | 0);
+    const stopOnStable = opts.stopOnStable !== false;
+    const startTick = sim.tickCount();
+    const rep = JSON.parse(__flow.simWaitForSolid(
+      sim.id,
+      JSON.stringify(box),
+      maxTicks,
+      stableTicks,
+      stopOnStable
+    ));
+    return {
+      reached: Boolean(rep.reached),
+      ticks: rep.ticks,
+      firstTick: rep.firstClearTick,
+      stableSolidTick: rep.stableClearTick,
+      elapsed: sim.tickCount() - startTick,
+      quiescent: sim.quiescent(),
+      refusal: rep.refusal || null,
+      final: sim.region(box),
+    };
+  },
+
+  waitUntilQuiet(sim, opts = {}) {
+    const maxTicks = Math.max(1, Number(opts.maxTicks ?? 3000) | 0);
+    const quietWindow = Math.max(1, Number(opts.quietWindow ?? 120) | 0);
+    return JSON.parse(__flow.simWaitForBlockQuiet(sim.id, maxTicks, quietWindow));
+  },
+
+  runCycles(sim, inputPos, opts = {}) {
+    const [ix, iy, iz] = Array.isArray(inputPos) ? inputPos : [inputPos.x, inputPos.y, inputPos.z];
+    const cycles = Math.max(1, Number(opts.cycles ?? 2) | 0);
+    const settleBudget = Math.max(1, Number(opts.settleBudget ?? 200) | 0);
+    const quietWindow = Math.max(1, Number(opts.quietWindow ?? 60) | 0);
+    const startMap = __snapshotMap(sim);
+    const returnedToStart = [];
+    const diffsPerCycle = [];
+    const phaseATicks = [];
+    const phaseBTicks = [];
+
+    for (let c = 0; c < cycles; c++) {
+      const t0 = sim.tickCount();
+      sim.use(ix, iy, iz);
+      JSON.parse(__flow.simWaitForBlockQuiet(sim.id, settleBudget, quietWindow));
+      phaseATicks.push(sim.tickCount() - t0);
+
+      const t1 = sim.tickCount();
+      sim.use(ix, iy, iz);
+      JSON.parse(__flow.simWaitForBlockQuiet(sim.id, settleBudget, quietWindow));
+      phaseBTicks.push(sim.tickCount() - t1);
+
+      const curMap = __snapshotMap(sim);
+      const diffs = __snapshotDiffCount(startMap, curMap);
+      diffsPerCycle.push(diffs);
+      returnedToStart.push(diffs === 0 && sim.movingBlocks().length === 0);
+    }
+
+    return {
+      cycles,
+      repeatable: returnedToStart.every(Boolean),
+      returnedToStart,
+      diffsPerCycle,
+      phaseATicks,
+      phaseBTicks,
+      quiescent: sim.quiescent(),
+    };
+  },
+
+  detectOpening(sim, inputPos, opts = {}) {
+    const [ix, iy, iz] = Array.isArray(inputPos) ? inputPos : [inputPos.x, inputPos.y, inputPos.z];
+    const settleBudget = Math.max(1, Number(opts.settleBudget ?? 250) | 0);
+    const quietWindow = Math.max(1, Number(opts.quietWindow ?? 40) | 0);
+    const cp = sim.checkpoint();
+    const mapA = __snapshotMap(sim);
+    const colA = new Map();
+    for (const [k] of mapA.entries()) {
+      const [x, y, z] = k.split(",").map(Number);
+      colA.set(k, sim.hasBlockCollision([x, y, z, x, y, z]));
+    }
+
+    sim.use(ix, iy, iz);
+    try {
+      JSON.parse(__flow.simWaitForBlockQuiet(sim.id, settleBudget, quietWindow));
+    } catch (e) {
+      sim.restore(cp);
+      throw e;
+    }
+    const mapB = __snapshotMap(sim);
+    const colB = new Map();
+    for (const [k] of mapB.entries()) {
+      const [x, y, z] = k.split(",").map(Number);
+      colB.set(k, sim.hasBlockCollision([x, y, z, x, y, z]));
+    }
+
+    sim.restore(cp);
+
+    const MECHANICAL_KINDS = new Set([
+      "minecraft:piston_base",
+      "minecraft:piston_head",
+      "minecraft:moving_piston",
+      "minecraft:slime",
+      "minecraft:honey",
+      "minecraft:powered",
+      "minecraft:observer",
+      "minecraft:dropper",
+      "minecraft:dispenser",
+      "minecraft:hopper",
+      "minecraft:comparator",
+      "minecraft:repeater",
+      "minecraft:redstone_wire",
+      "minecraft:redstone_lamp",
+      "minecraft:target",
+    ]);
+
+    const allKeys = new Set([...mapA.keys(), ...mapB.keys()]);
+    const openedAll = [];
+    const closedAll = [];
+    const openedPanel = [];
+    const closedPanel = [];
+    const infoCache = new Map();
+    const getKind = (base) => {
+      if (!infoCache.has(base)) {
+        const f = Blocks.info(base);
+        infoCache.set(base, f ? f.kind : null);
+      }
+      return infoCache.get(base);
+    };
+    for (const k of allKeys) {
+      const solidA = Boolean(colA.get(k));
+      const solidB = Boolean(colB.get(k));
+      if (solidA && !solidB) {
+        const [x, y, z] = k.split(",").map(Number);
+        const base = (mapA.get(k) || "minecraft:air").split("[")[0];
+        openedAll.push([x, y, z, base]);
+        if (!MECHANICAL_KINDS.has(getKind(base))) openedPanel.push([x, y, z, base]);
+      } else if (!solidA && solidB) {
+        const [x, y, z] = k.split(",").map(Number);
+        const base = (mapB.get(k) || "minecraft:air").split("[")[0];
+        closedAll.push([x, y, z, base]);
+        if (!MECHANICAL_KINDS.has(getKind(base))) closedPanel.push([x, y, z, base]);
+      }
+    }
+
+    const pickBest = (cells) => {
+      if (cells.length === 0) return null;
+      let best = null;
+      const tryList = (subset, uniformBonus) => {
+        const byZ = new Map();
+        const byX = new Map();
+        const byY = new Map();
+        for (const [x, y, z] of subset) {
+          if (!byZ.has(z)) byZ.set(z, []);
+          byZ.get(z).push([x, y]);
+          if (!byX.has(x)) byX.set(x, []);
+          byX.get(x).push([z, y]);
+          if (!byY.has(y)) byY.set(y, []);
+          byY.get(y).push([x, z]);
+        }
+        for (const [z, pts] of byZ.entries()) {
+          const r = __largestRectOnGrid(pts);
+          if (r) {
+            const rank = r.area * 10000 + uniformBonus + 100 - Math.abs(r.w - r.h);
+            if (!best || rank > best.rank) {
+              best = { rank, area: r.area, width: r.w, height: r.h, axis: "z", box: [r.u0, r.v0, z, r.u1, r.v1, z] };
+            }
+          }
+        }
+        for (const [x, pts] of byX.entries()) {
+          const r = __largestRectOnGrid(pts);
+          if (r) {
+            const rank = r.area * 10000 + uniformBonus + 100 - Math.abs(r.w - r.h);
+            if (!best || rank > best.rank) {
+              best = { rank, area: r.area, width: r.w, height: r.h, axis: "x", box: [x, r.v0, r.u0, x, r.v1, r.u1] };
+            }
+          }
+        }
+        for (const [y, pts] of byY.entries()) {
+          const r = __largestRectOnGrid(pts);
+          if (r) {
+            const rank = r.area * 10000 + uniformBonus - Math.abs(r.w - r.h);
+            if (!best || rank > best.rank) {
+              best = { rank, area: r.area, width: r.w, height: r.h, axis: "y", box: [r.u0, y, r.v0, r.u1, y, r.v1] };
+            }
+          }
+        }
+      };
+
+      // Group by material first so a uniform panel (quartz/glass/planks) wins over mixed shapes.
+      const byBlock = new Map();
+      for (const c of cells) {
+        if (!byBlock.has(c[3])) byBlock.set(c[3], []);
+        byBlock.get(c[3]).push(c);
+      }
+      for (const subset of byBlock.values()) {
+        tryList(subset, 500);
+      }
+      tryList(cells, 0);
+      return best;
+    };
+
+    const bestOpened = pickBest(openedPanel) || pickBest(openedAll);
+    const bestClosed = pickBest(closedPanel) || pickBest(closedAll);
+
+    let best = null;
+    let initialState = null;
+    let toggledCells = 0;
+    if (bestOpened && (!bestClosed || bestOpened.rank >= bestClosed.rank)) {
+      best = bestOpened;
+      initialState = "closed";
+      toggledCells = openedAll.length;
+    } else if (bestClosed) {
+      best = bestClosed;
+      initialState = "open";
+      toggledCells = closedAll.length;
+    }
+
+    if (!best) {
+      return { found: false, box: null, width: 0, height: 0, axis: null, initialState: null, toggledCells: 0 };
+    }
+    return {
+      found: true,
+      box: best.box,
+      width: best.width,
+      height: best.height,
+      axis: best.axis,
+      initialState,
+      toggledCells,
+    };
+  },
+};
 
 class BuildAnimation {
   constructor(id) { this.__handleId = id; this.__handleKind = "animation"; this.id = id; }
@@ -396,6 +868,9 @@ class Image {
   }
   static create(width, height) { return new Image(width, height); }
   static blank(width = 1, height = 1) { return new Image(Math.max(1, width), Math.max(1, height)); }
+  static measureText(str, opts = {}) {
+    return JSON.parse(__flow.imageMeasureText(String(str ?? ""), JSON.stringify(opts ?? {})));
+  }
   static palettes() { return Object.keys(__IMAGE_PALETTES); }
   static ramp(stops, t) {
     if (!stops || stops.length === 0) return [0, 0, 0];
@@ -470,6 +945,30 @@ class Image {
       }
     }
     return this;
+  }
+  text(x, y, str, opts = {}) {
+    __flow.imageDrawText(
+      this.data,
+      String(str ?? ""),
+      JSON.stringify({ width: this.width, height: this.height, x: Number(x) || 0, y: Number(y) || 0, opts: opts ?? {} })
+    );
+    return this;
+  }
+  blit(src, x = 0, y = 0, opts = {}) {
+    if (!src || !src.data) return this;
+    const ow = opts && opts.width ? Number(opts.width) | 0 : 0;
+    const oh = opts && opts.height ? Number(opts.height) | 0 : 0;
+    __flow.imageBlit(
+      this.data,
+      src.data,
+      JSON.stringify([this.width | 0, this.height | 0, src.width | 0, src.height | 0, Math.round(Number(x) || 0), Math.round(Number(y) || 0), ow, oh])
+    );
+    return this;
+  }
+  drawBlock(x, y, size, blockId, opts = {}) {
+    const s = Math.max(4, Math.min(256, Math.round(Number(size) || 32)));
+    const icon = Blocks.icon(blockId, s, opts);
+    return this.blit(icon, x, y);
   }
 }
 
@@ -630,6 +1129,20 @@ const Blocks = {
     const bid = build instanceof Build ? build.id : (build && typeof build === "object" && typeof build.id === "string" ? build.id : String(build));
     return JSON.parse(__flow.blocksMeasure(bid));
   },
+  info(block) {
+    if (block == null || block === "") return null;
+    return JSON.parse(__flow.blocksInfo(String(block)));
+  },
+  materials(build) {
+    const bid = build instanceof Build ? build.id : (build && typeof build === "object" && typeof build.id === "string" ? build.id : String(build));
+    return JSON.parse(__flow.blocksMaterials(bid));
+  },
+  icon(blockId, size = 32, opts = {}) {
+    const s = Math.max(4, Math.min(256, Math.round(Number(size) || 32)));
+    const packRaw = opts && opts.pack ? Bytes.read(opts.pack) : null;
+    const rgba = __flow.blocksIcon(String(blockId ?? ""), s, packRaw);
+    return new Image(s, s, rgba);
+  },
   export(build, format = "schem") {
     const bid = build instanceof Build ? build.id : (build && typeof build === "object" && typeof build.id === "string" ? build.id : String(build));
     const res = __flow.blocksExport(bid, String(format ?? "schem"));
@@ -707,6 +1220,112 @@ class McfunctionBuilder {
 }
 const Mcfunction = { builder: () => new McfunctionBuilder() };
 
+function __requireNonEmptyString(val, label) {
+  if (typeof val !== "string" || !val.trim()) {
+    throw new TypeError(label + " must be a non-empty string");
+  }
+  return val.trim();
+}
+function __clonePlainJson(val) {
+  return val === undefined ? undefined : JSON.parse(JSON.stringify(val));
+}
+class EffectsBuilder {
+  constructor() { this._items = []; }
+  setField(field, value, opts) {
+    const f = __requireNonEmptyString(field, "effects.setField(field)");
+    const entry = { type: "set_field", field: f, value: __clonePlainJson(value === undefined ? null : value) };
+    if (opts && typeof opts === "object") {
+      if (opts.measured !== undefined) entry.measured = Boolean(opts.measured);
+      if (typeof opts.note === "string" && opts.note.trim()) entry.note = opts.note.trim();
+    }
+    this._items.push(entry);
+    return this;
+  }
+  addTag(tag, opts) {
+    const t = __requireNonEmptyString(tag, "effects.addTag(tag)");
+    const entry = { type: "add_tag", tag: t };
+    if (opts && typeof opts === "object" && typeof opts.reason === "string" && opts.reason.trim()) {
+      entry.reason = opts.reason.trim();
+    }
+    this._items.push(entry);
+    return this;
+  }
+  removeTag(tag, opts) {
+    const t = __requireNonEmptyString(tag, "effects.removeTag(tag)");
+    const entry = { type: "remove_tag", tag: t };
+    if (opts && typeof opts === "object" && typeof opts.reason === "string" && opts.reason.trim()) {
+      entry.reason = opts.reason.trim();
+    }
+    this._items.push(entry);
+    return this;
+  }
+  applyAction(action, opts) {
+    const a = __requireNonEmptyString(action, "effects.applyAction(action)");
+    const entry = { type: "apply_action", action: a };
+    if (opts && typeof opts === "object") {
+      if (opts.params !== undefined) entry.params = __clonePlainJson(opts.params);
+      if (typeof opts.reason === "string" && opts.reason.trim()) entry.reason = opts.reason.trim();
+    }
+    this._items.push(entry);
+    return this;
+  }
+  signOff(action, opts) {
+    const a = __requireNonEmptyString(action, "effects.signOff(action)");
+    const entry = {
+      type: "sign_off",
+      action: a,
+      approved: opts && typeof opts === "object" && opts.approved !== undefined ? Boolean(opts.approved) : true,
+    };
+    if (opts && typeof opts === "object" && typeof opts.reason === "string" && opts.reason.trim()) {
+      entry.reason = opts.reason.trim();
+    }
+    this._items.push(entry);
+    return this;
+  }
+  fire(event, payload) {
+    const ev = __requireNonEmptyString(event, "effects.fire(event)");
+    const entry = { type: "fire_event", event: ev };
+    if (payload !== undefined) entry.payload = __clonePlainJson(payload);
+    this._items.push(entry);
+    return this;
+  }
+  note(message, opts) {
+    const msg = __requireNonEmptyString(message, "effects.note(message)");
+    let visibility = "staff";
+    if (opts && typeof opts === "object" && opts.visibility !== undefined) {
+      const v = String(opts.visibility);
+      if (v !== "staff" && v !== "owner" && v !== "public") {
+        throw new TypeError("effects.note visibility must be 'staff', 'owner', or 'public'");
+      }
+      visibility = v;
+    }
+    this._items.push({ type: "note", message: msg, visibility });
+    return this;
+  }
+  size() { return this._items.length; }
+  clear() { this._items = []; return this; }
+  toJSON() { return __clonePlainJson(this._items); }
+}
+const Effects = { create: () => new EffectsBuilder() };
+
+function __normalizeEvent(raw) {
+  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const defs = src.definitions && typeof src.definitions === "object" && !Array.isArray(src.definitions) ? src.definitions : {};
+  return {
+    ...src,
+    type: typeof src.type === "string" ? src.type : "",
+    item: src.item && typeof src.item === "object" && !Array.isArray(src.item) ? src.item : null,
+    tags: Array.isArray(src.tags) ? src.tags.map(String) : [],
+    fields: src.fields && typeof src.fields === "object" && !Array.isArray(src.fields) ? src.fields : {},
+    actor: src.actor && typeof src.actor === "object" && !Array.isArray(src.actor) ? src.actor : null,
+    definitions: {
+      ...defs,
+      tags: defs.tags !== undefined ? defs.tags : {},
+      fields: defs.fields !== undefined ? defs.fields : {},
+    },
+  };
+}
+
 function __isDomainInstance(v) {
   return (
     v instanceof Build ||
@@ -717,7 +1336,8 @@ function __isDomainInstance(v) {
     v instanceof Sim ||
     v instanceof BuildAnimation ||
     v instanceof Image ||
-    v instanceof McfunctionBuilder
+    v instanceof McfunctionBuilder ||
+    v instanceof EffectsBuilder
   );
 }
 
@@ -736,15 +1356,17 @@ function __normalizeScriptReturn(v) {
   __flushValueTree(v);
   if (v === undefined || v === null) return { output: v };
   if (v instanceof McfunctionBuilder) return { output: v.toString() };
+  if (v instanceof EffectsBuilder) return { effects: v.toJSON() };
   if (typeof v !== "object" || Array.isArray(v) || v instanceof Uint8Array || __isDomainInstance(v)) {
     return { output: v };
   }
   if (("width" in v && "height" in v && "data" in v) || ("format" in v && ("data" in v || "base64" in v))) {
     return { output: v };
   }
-  // Convert any nested McfunctionBuilder properties to strings
+  // Convert any nested McfunctionBuilder / EffectsBuilder properties to plain values
   for (const k of Object.keys(v)) {
     if (v[k] instanceof McfunctionBuilder) v[k] = v[k].toString();
+    else if (v[k] instanceof EffectsBuilder) v[k] = v[k].toJSON();
   }
   return v;
 }
@@ -805,6 +1427,13 @@ function __makeInput(raw) {
     image(name) { return has(name) ? bag[name] : null; },
     any(name, def = null) { return has(name) ? bag[name] : def; },
     object(name, def = {}) { return has(name) && bag[name] && typeof bag[name] === "object" ? bag[name] : def; },
+    event(name = "event", def) {
+      if (name && typeof name === "object" && !Array.isArray(name)) {
+        return __normalizeEvent(has("event") ? bag["event"] : name);
+      }
+      const key = typeof name === "string" && name ? name : "event";
+      return __normalizeEvent(has(key) ? bag[key] : def);
+    },
   };
 }
 

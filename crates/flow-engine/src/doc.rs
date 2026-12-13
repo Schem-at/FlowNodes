@@ -925,6 +925,28 @@ fn try_record_input_call(call: &CallExpression<'_>, out: &mut IndexMap<String, F
     if obj.name.as_str() != "input" {
         return;
     }
+    let method = mem.property.name.as_str();
+    if method == "event" {
+        let first = call.arguments.first();
+        let (name, default) = match first {
+            Some(Argument::StringLiteral(name_lit)) => (
+                name_lit.value.display().to_string(),
+                arg_to_json(call.arguments.get(1)),
+            ),
+            Some(_) => ("event".to_owned(), arg_to_json(first)),
+            None => ("event".to_owned(), None),
+        };
+        if !out.contains_key(&name) {
+            out.insert(
+                name,
+                FlowType::Object {
+                    fields: IndexMap::new(),
+                    default,
+                },
+            );
+        }
+        return;
+    }
     let Some(first_arg) = call.arguments.first() else {
         return;
     };
@@ -937,7 +959,6 @@ fn try_record_input_call(call: &CallExpression<'_>, out: &mut IndexMap<String, F
     }
     let second = call.arguments.get(1);
     let third = call.arguments.get(2);
-    let method = mem.property.name.as_str();
     let ft = match method {
         "slider" => {
             let min = arg_opt_prop(second, "min").and_then(|v| v.as_f64());

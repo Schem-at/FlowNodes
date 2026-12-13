@@ -232,9 +232,9 @@ pub fn compile_node_source(source: &str) -> Result<CompiledNodeCode, String> {
             let (js, map) = strip_typescript_with_map(source, source, 0)?;
             let js = strip_export_keywords(&js);
             let wrapped = format!(
-                "(async function(__rawInputs) {{\nconst __inputs = __rawInputs || {{}};\n{js}\nconst __res = await generate(__inputs);\nreturn __normalizeScriptReturn(__res);\n}})"
+                "(async function(__rawInputs) {{\nconst __inputs = __rawInputs || {{}};\nconst effects = Effects.create();\n{js}\nconst __res = await generate(__inputs);\nreturn __normalizeScriptReturn(__res);\n}})"
             );
-            (wrapped, 2u32, 0u32, map)
+            (wrapped, 3u32, 0u32, map)
         }
         CodeEntryKind::GeneratePositional { params, .. } => {
             let (js, map) = strip_typescript_with_map(source, source, 0)?;
@@ -245,19 +245,19 @@ pub fn compile_node_source(source: &str) -> Result<CompiledNodeCode, String> {
                 .collect::<Vec<_>>()
                 .join(", ");
             let wrapped = format!(
-                "(async function(__rawInputs) {{\nconst __inputs = __rawInputs || {{}};\n{js}\nconst __res = await generate({args});\nreturn __normalizeScriptReturn(__res);\n}})"
+                "(async function(__rawInputs) {{\nconst __inputs = __rawInputs || {{}};\nconst effects = Effects.create();\n{js}\nconst __res = await generate({args});\nreturn __normalizeScriptReturn(__res);\n}})"
             );
-            (wrapped, 2u32, 0u32, map)
+            (wrapped, 3u32, 0u32, map)
         }
         CodeEntryKind::SimpleScript => {
             // Wrap inside an async function BEFORE TS parsing so top-level `return` & `await` are legal TS!
-            const HEADER: &str = "async function __flow_script__(input: any, inputs: any) {\n";
+            const HEADER: &str = "async function __flow_script__(input: any, inputs: any, effects: any) {\n";
             let wrapped_ts = format!("{HEADER}{source}\n}}");
             let (js, map) = strip_typescript_with_map(&wrapped_ts, source, HEADER.len())?;
             let wrapped = format!(
-                "(async function(__rawInputs) {{\nconst __bag = __rawInputs || {{}};\nconst __inputApi = __makeInput(__bag);\n{js}\nconst __res = await __flow_script__(__inputApi, __bag);\nreturn __normalizeScriptReturn(__res);\n}})"
+                "(async function(__rawInputs) {{\nconst __bag = __rawInputs || {{}};\nconst __inputApi = __makeInput(__bag);\nconst __effectsApi = Effects.create();\n{js}\nconst __res = await __flow_script__(__inputApi, __bag, __effectsApi);\nreturn __normalizeScriptReturn(__res);\n}})"
             );
-            (wrapped, 3u32, 1u32, map)
+            (wrapped, 4u32, 1u32, map)
         }
     };
 
