@@ -666,3 +666,76 @@ fn optional_unset_schematic_input_does_not_block_run() {
     session.dispatch(WorkspaceCommand::RequestRun);
     assert_eq!(session.runner.requests.len(), 1);
 }
+
+#[test]
+fn opening_contractless_flow_preserves_document_cleanly_and_handles_input_file_reset() {
+    let raw = r#"{
+        "format": 3,
+        "id": "materials-kit",
+        "name": "Materials kit",
+        "nodes": [
+            {
+                "id": "file",
+                "type": "input",
+                "position": { "x": 0, "y": 0 },
+                "data": { "field": { "name": "file", "label": "Schematic", "type": { "kind": "file" }, "required": true } }
+            },
+            {
+                "id": "kit",
+                "type": "code",
+                "position": { "x": 400, "y": 0 },
+                "data": {
+                    "label": "Materials kit",
+                    "code": "const file = input.file('file');\nreturn { kit: Build.create('Kit') };"
+                }
+            }
+        ],
+        "edges": [
+            { "id": "e1", "source": "file", "target": "kit", "sourceHandle": "output", "targetHandle": "file" }
+        ]
+    }"#;
+    let doc = FlowDocument::from_json_str(raw).expect("parse contract-less doc");
+    let before = serde_json::to_value(&doc).unwrap();
+    let mut session = WorkspaceSession::with_fakes();
+    session
+        .store
+        .insert(stored_flow_json("materials-kit", "Materials kit", raw));
+    session.open("materials-kit").unwrap();
+
+    // Opening must NEVER mutate the stored document or mark it dirty (automations pin revisions).
+    assert!(
+        !session.workspace.is_dirty(),
+        "opening contract-less flow must not mark dirty"
+    );
+    assert!(
+        session
+            .workspace
+            .document
+            .find_node("kit")
+            .unwrap()
+            .data
+            .get("contract")
+            .is_none(),
+        "opening must not synthesize stored data.contract"
+    );
+    assert_eq!(
+        serde_json::to_value(&session.workspace.document).unwrap(),
+        before
+    );
+
+    // Derived ports are immediately available for graph wiring & inspection.
+    let ports = flow_workspace::flow_editor_core::flow_doc::extract_node_ports(
+        session.workspace.document.find_node("kit").unwrap(),
+    );
+    assert!(ports.inputs.iter().any(|p| p.id == "file"));
+    assert!(ports.outputs.iter().any(|p| p.id == "kit"));
+
+    // Setting and resetting a file on a `"type": "input"` file node behaves identically to `"file_input"`.
+    session.dispatch(WorkspaceCommand::SetInputFile {
+        node_id: "file".into(),
+        file_path: Some("demo.schem".into()),
+    });
+    assert!(session.workspace.missing_required_inputs().is_empty());
+    session.dispatch(WorkspaceCommand::ResetInputs);
+    assert_eq!(session.workspace.missing_required_inputs().len(), 1);
+}

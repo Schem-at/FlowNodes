@@ -404,7 +404,16 @@ impl FlowWorkspace {
                     if !node.is_field_node() {
                         continue;
                     }
-                    if node.node_type == "file_input" {
+                    let is_file_node = node.node_type == "file_input"
+                        || node.field().is_some_and(|f| {
+                            matches!(
+                                f.field_type,
+                                FlowType::File { .. }
+                                    | FlowType::Schematic { .. }
+                                    | FlowType::Image { .. }
+                            )
+                        });
+                    if is_file_node {
                         if let Some(obj) = node.data.as_object_mut() {
                             if obj.remove("file").is_some() {
                                 any_changed = true;

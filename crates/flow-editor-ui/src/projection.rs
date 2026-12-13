@@ -491,9 +491,10 @@ pub fn project_flow_to_graph_with_run(
         });
     }
 
-    // 4. Project edges (rewiring folded member nodes onto their derived section card rows)
+    // 4. Project edges (rewiring folded member nodes onto their derived section card rows,
+    //    and resolving single-port handle aliases such as `output` node `targetHandle: "value"`).
     for edge in &flow.edges {
-        let (src_node, src_port) =
+        let (src_node, mut src_port) =
             if let Some((sec_id, false)) = map.member_to_section.get(&edge.source) {
                 (sec_id.clone(), edge.source.clone())
             } else {
@@ -505,7 +506,7 @@ pub fn project_flow_to_graph_with_run(
                 )
             };
 
-        let (dst_node, dst_port) =
+        let (dst_node, mut dst_port) =
             if let Some((sec_id, true)) = map.member_to_section.get(&edge.target) {
                 (sec_id.clone(), edge.target.clone())
             } else {
@@ -516,6 +517,19 @@ pub fn project_flow_to_graph_with_run(
                         .unwrap_or_else(|| "input".to_owned()),
                 )
             };
+
+        if let Some(gnode) = graph.nodes.get(&NodeId::new(&src_node))
+            && !gnode.outputs.iter().any(|p| p.id.as_str() == src_port)
+            && gnode.outputs.len() == 1
+        {
+            src_port = gnode.outputs[0].id.as_str().to_owned();
+        }
+        if let Some(gnode) = graph.nodes.get(&NodeId::new(&dst_node))
+            && !gnode.inputs.iter().any(|p| p.id.as_str() == dst_port)
+            && gnode.inputs.len() == 1
+        {
+            dst_port = gnode.inputs[0].id.as_str().to_owned();
+        }
 
         // Keep wires neutral hairline line-work; port sockets carry the type colour markers.
         let g_edge = GraphEdge::new(
@@ -1382,6 +1396,116 @@ mod tests {
             assert!(
                 iface.inputs.is_empty(),
                 "deleted input node must be pruned from flow.interface"
+            );
+        }
+    }
+
+    #[test]
+    fn contractless_flow_edges_attach_to_derived_code_ports_and_output_handle_aliases() {
+        // 1. Contract-less MaterialKit-style flow: `"input"` file node -> `{ code, label }` code node.
+        let mk_flow = FlowDocument::from_json_str(
+            r#"{
+                "format": 3,
+                "id": "materials-kit",
+                "name": "Materials kit",
+                "nodes": [
+                    {
+                        "id": "file",
+                        "type": "input",
+                        "position": { "x": 0, "y": 0 },
+                        "data": { "field": { "name": "file", "label": "Schematic", "type": { "kind": "file" }, "required": true } }
+                    },
+                    {
+                        "id": "kit",
+                        "type": "code",
+                        "position": { "x": 400, "y": 0 },
+                        "data": {
+                            "label": "Materials kit",
+                            "code": "const file = input.file('file');\nconst kit = Build.create('Kit');\nreturn { kit, total_items: 1 };"
+                        }
+                    }
+                ],
+                "edges": [
+                    { "id": "e1", "source": "file", "target": "kit", "sourceHandle": "output", "targetHandle": "file" }
+                ]
+            }"#,
+        )
+        .expect("parse mk_flow");
+
+        let (graph, _map) = project_flow_to_graph(&mk_flow);
+        assert_eq!(graph.edges.len(), 1);
+        let edge = graph.edges.values().next().unwrap();
+        let src_node = graph.nodes.get(&edge.source.node).expect("source node");
+        let dst_node = graph.nodes.get(&edge.target.node).expect("target node");
+        assert!(
+            src_node.outputs.iter().any(|p| p.id == edge.source.port),
+            "source port {:?} must exist on {:?}",
+            edge.source.port,
+            src_node.outputs
+        );
+        assert!(
+            dst_node.inputs.iter().any(|p| p.id == edge.target.port),
+            "target port {:?} must exist on {:?}",
+            edge.target.port,
+            dst_node.inputs
+        );
+
+        // 2. Starter Sphere (`bXO7xmGD9HI`) shape: `data.inputs`/`data.outputs` arrays and
+        //    `output` node targeted via `targetHandle: "value"` instead of `"input"`.
+        let sphere_flow = FlowDocument::from_json_str(
+            r#"{
+                "format": 3,
+                "id": "starter-sphere",
+                "name": "Starter Sphere",
+                "nodes": [
+                    {
+                        "id": "in-radius",
+                        "type": "input",
+                        "position": { "x": 60, "y": 140 },
+                        "data": { "field": { "name": "radius", "type": { "kind": "number", "default": 10 }, "label": "Sphere radius" } }
+                    },
+                    {
+                        "id": "code-build",
+                        "type": "code",
+                        "position": { "x": 360, "y": 140 },
+                        "data": {
+                            "label": "Build sphere",
+                            "code": "return { schematic: Build.create('S') };",
+                            "inputs": [{ "name": "radius", "type": { "kind": "number" } }],
+                            "outputs": [{ "name": "schematic", "type": { "kind": "schematic" } }]
+                        }
+                    },
+                    {
+                        "id": "out-schematic",
+                        "type": "output",
+                        "position": { "x": 760, "y": 170 },
+                        "data": { "label": "schematic", "field": { "name": "schematic", "type": { "kind": "schematic" } } }
+                    }
+                ],
+                "edges": [
+                    { "id": "e-rad", "source": "in-radius", "target": "code-build", "sourceHandle": "output", "targetHandle": "radius" },
+                    { "id": "e-out", "source": "code-build", "target": "out-schematic", "sourceHandle": "schematic", "targetHandle": "value" }
+                ]
+            }"#,
+        )
+        .expect("parse sphere_flow");
+
+        let (sgraph, _smap) = project_flow_to_graph(&sphere_flow);
+        assert_eq!(sgraph.edges.len(), 2);
+        for edge in sgraph.edges.values() {
+            let snode = sgraph.nodes.get(&edge.source.node).expect("src");
+            let dnode = sgraph.nodes.get(&edge.target.node).expect("dst");
+            assert!(
+                snode.outputs.iter().any(|p| p.id == edge.source.port),
+                "source port {:?} missing on {}",
+                edge.source.port,
+                edge.source.node
+            );
+            assert!(
+                dnode.inputs.iter().any(|p| p.id == edge.target.port),
+                "target port {:?} missing on {}",
+                edge.target.port,
+                edge.target.node
             );
         }
     }

@@ -255,11 +255,18 @@ impl FlowNode {
 
     pub fn code_input_default(&self, port_name: &str) -> Option<Value> {
         self.data
-            .get("contract")?
-            .get("inputs")?
-            .get(port_name)?
-            .get("default")
+            .get("contract")
+            .and_then(|c| c.get("inputs"))
+            .and_then(|i| i.get(port_name))
+            .and_then(|p| p.get("default"))
             .cloned()
+            .or_else(|| {
+                extract_node_ports(self)
+                    .inputs
+                    .into_iter()
+                    .find(|p| p.id == port_name)
+                    .and_then(|p| p.flow_type.default_value())
+            })
     }
 
     pub fn set_code_input_default(&mut self, port_name: &str, value: Value) -> bool {
@@ -1812,6 +1819,20 @@ fn infer_expr_flow_type(
             widget: None,
         };
     }
+    if e.starts_with("Table.toCsv(") {
+        return FlowType::String {
+            default: None,
+            multiline: None,
+            required: None,
+        };
+    }
+    if e.starts_with("Blocks.materials(") || e.ends_with(".counts(") {
+        return FlowType::List {
+            of: Box::new(FlowType::Unknown),
+            length: None,
+            default: None,
+        };
+    }
     if e.starts_with("Build.")
         || e.starts_with("Schematic.")
         || e.starts_with("new Schematic")
@@ -2882,7 +2903,7 @@ fn sync_code_node_outputs_only(node: &mut FlowNode) -> usize {
     let Some(src) = node.code().map(|s| s.to_owned()) else {
         return 0;
     };
-    let existing = extract_node_ports(node);
+    let existing = extract_stored_code_ports(node);
     let existing_out: HashMap<String, FlowType> = existing
         .outputs
         .into_iter()
@@ -2910,67 +2931,482 @@ fn sync_code_node_outputs_only(node: &mut FlowNode) -> usize {
     synced_out
 }
 
+/// Find the byte index of the last top-level `return {` statement outside comments and strings
+/// (falling back to depth-1 `return {` for `function generate(...) { ... return { ... }; }`).
+fn find_last_return_object_brace(src: &str) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut brace_depth = 0i32;
+    let mut best_top: Option<usize> = None;
+    let mut best_nested: Option<usize> = None;
+
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            brace_depth = (brace_depth - 1).max(0);
+            i += 1;
+            continue;
+        }
+        if (brace_depth == 0 || brace_depth == 1)
+            && src[i..].starts_with("return")
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && (i + 6 == len || !is_ident_byte(bytes[i + 6]))
+        {
+            let mut p = i + 6;
+            while p < len && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p < len && bytes[p] == b'{' {
+                if brace_depth == 0 {
+                    best_top = Some(p);
+                } else {
+                    best_nested = Some(p);
+                }
+            }
+            i += 6;
+            continue;
+        }
+        i += 1;
+    }
+    best_top.or(best_nested)
+}
+
+fn is_valid_output_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && !key.starts_with('.')
+        && !key.ends_with('.')
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
 fn discover_return_outputs(
     src: &str,
     var_types: &HashMap<String, FlowType>,
 ) -> Vec<(String, FlowType)> {
     let mut discovered_out: Vec<(String, FlowType)> = Vec::new();
-    if let Some(ret_idx) = src.rfind("return") {
-        let after_ret = src[ret_idx + 6..].trim_start();
-        if let Some(after_brace) = after_ret.strip_prefix('{') {
-            let mut depth = 1i32;
-            let mut end_idx = after_brace.len();
-            for (pos, ch) in after_brace.char_indices() {
-                match ch {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end_idx = pos;
-                            break;
-                        }
-                    }
-                    _ => {}
+    let Some(open_brace) = find_last_return_object_brace(src) else {
+        return discovered_out;
+    };
+    let after_brace = &src[open_brace + 1..];
+    let bytes = after_brace.as_bytes();
+    let len = bytes.len();
+    let mut depth = 1i32;
+    let mut end_idx = len;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => quote = Some(b),
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end_idx = i;
+                    break;
                 }
             }
-            let body = &after_brace[..end_idx];
-            let mut cur = String::new();
-            let mut nested = 0i32;
-            let mut entries = Vec::new();
-            for ch in body.chars() {
-                match ch {
-                    '{' | '(' | '[' => {
-                        nested += 1;
-                        cur.push(ch);
-                    }
-                    '}' | ')' | ']' => {
-                        nested -= 1;
-                        cur.push(ch);
-                    }
-                    ',' if nested == 0 => {
-                        entries.push(std::mem::take(&mut cur));
-                    }
-                    _ => cur.push(ch),
-                }
-            }
-            if !cur.trim().is_empty() {
-                entries.push(cur);
-            }
-            for entry in entries {
-                let trimmed = entry.trim();
-                let (key, expr) = if let Some((k, v)) = trimmed.split_once(':') {
-                    (k.trim(), v.trim())
-                } else {
-                    (trimmed, trimmed)
-                };
-                if is_valid_field_name(key) && !discovered_out.iter().any(|(k, _)| k == key) {
-                    let inferred = infer_expr_flow_type(expr, var_types, key);
-                    discovered_out.push((key.to_owned(), inferred));
-                }
-            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let body = &after_brace[..end_idx];
+    let entries = split_top_level_args(body);
+    for entry in entries {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() || trimmed.starts_with("...") {
+            continue;
+        }
+        let (raw_key, expr) = if let Some((k, v)) = trimmed.split_once(':') {
+            (k.trim(), v.trim())
+        } else {
+            (trimmed, trimmed)
+        };
+        let key = parse_js_string_literal(raw_key).unwrap_or_else(|| raw_key.to_owned());
+        if is_valid_output_key(&key) && !discovered_out.iter().any(|(k, _)| k == &key) {
+            let inferred = infer_expr_flow_type(expr, var_types, &key);
+            discovered_out.push((key, inferred));
         }
     }
     discovered_out
+}
+
+/// Detect whether `src` invokes `input.event(...)` outside comments and string literals,
+/// returning the port name (`"event"` for zero-arg calls or the string literal first arg).
+fn detect_input_event_port(src: &str) -> Option<String> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if src[i..].starts_with("input.event")
+            && (i == 0 || (!is_ident_byte(bytes[i - 1]) && bytes[i - 1] != b'.'))
+        {
+            let mut p = i + "input.event".len();
+            while p < len && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p < len && bytes[p] == b'(' {
+                let mut k = p + 1;
+                let mut depth = 1i32;
+                let mut inner_q: Option<u8> = None;
+                while k < len && depth > 0 {
+                    let cb = bytes[k];
+                    if let Some(q) = inner_q {
+                        if cb == b'\\' && k + 1 < len {
+                            k += 2;
+                            continue;
+                        }
+                        if cb == q {
+                            inner_q = None;
+                        }
+                        k += 1;
+                        continue;
+                    }
+                    match cb {
+                        b'\'' | b'"' | b'`' => inner_q = Some(cb),
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                if depth == 0 {
+                    let args_str = &src[p + 1..k - 1];
+                    let args = split_top_level_args(args_str);
+                    if let Some(first) = args.first()
+                        && let Some(name) = parse_js_string_literal(first)
+                        && is_valid_field_name(&name)
+                    {
+                        return Some(name);
+                    }
+                    return Some("event".to_owned());
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parse a TypeScript `type Inputs = { ... }` / `interface Inputs { ... }` (or `Outputs`) block
+/// from `src` when present (matching `flow-engine/src/doc.rs` Convention A).
+fn parse_ts_contract_block(src: &str, type_name: &str) -> Vec<NodePortDef> {
+    let mut out = Vec::new();
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+
+        let kw = if src[i..].starts_with("type")
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && i + 4 < len
+            && bytes[i + 4].is_ascii_whitespace()
+        {
+            Some(4)
+        } else if src[i..].starts_with("interface")
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && i + 9 < len
+            && bytes[i + 9].is_ascii_whitespace()
+        {
+            Some(9)
+        } else {
+            None
+        };
+
+        if let Some(kw_len) = kw {
+            let mut p = i + kw_len;
+            while p < len && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if src[p..].starts_with(type_name)
+                && (p + type_name.len() == len || !is_ident_byte(bytes[p + type_name.len()]))
+            {
+                p += type_name.len();
+                while p < len && bytes[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                if p < len && bytes[p] == b'=' {
+                    p += 1;
+                    while p < len && bytes[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                }
+                if p < len && bytes[p] == b'{' {
+                    let body_start = p + 1;
+                    let mut depth = 1i32;
+                    let mut k = body_start;
+                    while k < len && depth > 0 {
+                        match bytes[k] {
+                            b'{' => depth += 1,
+                            b'}' => depth -= 1,
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    if depth == 0 {
+                        let body = &src[body_start..k - 1];
+                        for raw_entry in body.split([';', '\n']) {
+                            let entry = raw_entry.trim().trim_end_matches(',');
+                            if entry.is_empty() || entry.starts_with("//") {
+                                continue;
+                            }
+                            let Some((raw_k, raw_ty)) = entry.split_once(':') else {
+                                continue;
+                            };
+                            let key = raw_k.trim().trim_end_matches('?').trim();
+                            let key = parse_js_string_literal(key).unwrap_or_else(|| key.to_owned());
+                            if !is_valid_output_key(&key) || out.iter().any(|p: &NodePortDef| p.id == key) {
+                                continue;
+                            }
+                            let ft = ts_type_name_to_flow_type(raw_ty.trim());
+                            out.push(NodePortDef {
+                                id: key.clone(),
+                                label: key,
+                                flow_type: ft,
+                            });
+                        }
+                        return out;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn ts_type_name_to_flow_type(ty: &str) -> FlowType {
+    match ty {
+        "number" => FlowType::Number {
+            min: None,
+            max: None,
+            step: None,
+            integer: None,
+            default: None,
+            widget: None,
+        },
+        "Slider" => FlowType::Number {
+            min: None,
+            max: None,
+            step: None,
+            integer: None,
+            default: None,
+            widget: Some("slider".to_owned()),
+        },
+        "string" | "TextField" => FlowType::String {
+            default: None,
+            multiline: None,
+            required: None,
+        },
+        "boolean" | "Toggle" => FlowType::Boolean { default: None },
+        "Build" | "Schematic" => FlowType::Schematic { default: None },
+        "Image" => FlowType::Image { default: None },
+        "Field" | "RustField" => FlowType::Native {
+            class_name: "Field".to_owned(),
+        },
+        "Grid" | "Grid2D" | "RustGrid" => FlowType::Native {
+            class_name: "Grid".to_owned(),
+        },
+        "Material" => FlowType::Native {
+            class_name: "Material".to_owned(),
+        },
+        "Palette" => FlowType::Palette {
+            default: None,
+            presets: None,
+        },
+        "Block" => FlowType::Block {
+            default: None,
+            tag: None,
+            block_kind: None,
+        },
+        "Vec3" => FlowType::Vec3 { default: None },
+        "File" => FlowType::File {
+            accept: None,
+            max_bytes: None,
+            default: None,
+        },
+        _ => FlowType::Unknown,
+    }
+}
+
+/// Derive read-only input/output ports from a code node's JS/TS source without mutating the node,
+/// matching `flow-engine/src/doc.rs::extract_script_contract` + `discover_return_outputs`.
+pub fn derive_code_node_ports_from_source(src: &str) -> NodePorts {
+    let mut ports = NodePorts::default();
+
+    // Convention A: `type Inputs = { ... }` / `interface Inputs { ... }`
+    let ts_inputs = parse_ts_contract_block(src, "Inputs");
+    if !ts_inputs.is_empty() {
+        ports.inputs = ts_inputs;
+    } else {
+        // Convention B: `input.<kind>('name', ...)` + `input.event(...)`
+        for decl in parse_script_input_declarations(src) {
+            if !ports.inputs.iter().any(|p| p.id == decl.name) {
+                ports.inputs.push(NodePortDef {
+                    id: decl.name.clone(),
+                    label: decl.name,
+                    flow_type: decl.field_type,
+                });
+            }
+        }
+        if let Some(ev_name) = detect_input_event_port(src)
+            && !ports.inputs.iter().any(|p| p.id == ev_name)
+        {
+            ports.inputs.push(NodePortDef {
+                id: ev_name.clone(),
+                label: ev_name,
+                flow_type: flow_type_from_port_tag("object"),
+            });
+        }
+    }
+
+    // Outputs: Convention A (`type Outputs = { ... }`) or final top-level `return { ... }`
+    let ts_outputs = parse_ts_contract_block(src, "Outputs");
+    if !ts_outputs.is_empty() {
+        ports.outputs = ts_outputs;
+    } else {
+        let var_types = infer_script_var_flow_types(src);
+        for (name, ft) in discover_return_outputs(src, &var_types) {
+            ports.outputs.push(NodePortDef {
+                id: name.clone(),
+                label: name,
+                flow_type: ft,
+            });
+        }
+    }
+
+    ports
 }
 
 /// type that differs from the current contract.
@@ -2980,7 +3416,7 @@ pub fn sync_code_node_ports_from_source(node: &mut FlowNode) -> (usize, usize) {
     let Some(src) = node.code().map(|s| s.to_owned()) else {
         return (0, 0);
     };
-    let existing = extract_node_ports(node);
+    let existing = extract_stored_code_ports(node);
     let existing_in: HashMap<String, FlowType> = existing
         .inputs
         .into_iter()
@@ -3664,6 +4100,88 @@ pub struct NodePorts {
     pub outputs: Vec<NodePortDef>,
 }
 
+/// Read only the explicitly stored ports (`data.contract`, legacy `data.io`, or direct
+/// `data.inputs`/`data.outputs`) of a `code` node, without falling back to source derivation.
+fn extract_stored_code_ports(node: &FlowNode) -> NodePorts {
+    let mut ports = NodePorts::default();
+    let push_port_map_or_array = |val: &Value, target: &mut Vec<NodePortDef>| {
+        if let Some(obj) = val.as_object() {
+            for (k, v) in obj {
+                let ft = serde_json::from_value::<FlowType>(v.clone())
+                    .or_else(|_| {
+                        v.get("type")
+                            .and_then(|t| serde_json::from_value::<FlowType>(t.clone()).ok())
+                            .ok_or(())
+                    })
+                    .unwrap_or_else(|_| {
+                        v.get("type")
+                            .and_then(|t| t.as_str())
+                            .map(FlowType::from_legacy_tag)
+                            .unwrap_or(FlowType::Unknown)
+                    });
+                target.push(NodePortDef {
+                    id: k.clone(),
+                    label: k.clone(),
+                    flow_type: ft,
+                });
+            }
+        } else if let Some(arr) = val.as_array() {
+            for item in arr {
+                let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let ft = item
+                    .get("type")
+                    .and_then(|t| {
+                        serde_json::from_value::<FlowType>(t.clone())
+                            .ok()
+                            .or_else(|| t.as_str().map(FlowType::from_legacy_tag))
+                    })
+                    .unwrap_or(FlowType::Unknown);
+                let label = item
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(name)
+                    .to_owned();
+                target.push(NodePortDef {
+                    id: name.to_owned(),
+                    label,
+                    flow_type: ft,
+                });
+            }
+        }
+    };
+
+    if let Some(contract) = node.data.get("contract") {
+        if let Some(inputs) = contract.get("inputs") {
+            push_port_map_or_array(inputs, &mut ports.inputs);
+        }
+        if let Some(outputs) = contract.get("outputs") {
+            push_port_map_or_array(outputs, &mut ports.outputs);
+        }
+    }
+    if ports.inputs.is_empty()
+        && ports.outputs.is_empty()
+        && let Some(io) = node.data.get("io")
+    {
+        if let Some(inputs) = io.get("inputs") {
+            push_port_map_or_array(inputs, &mut ports.inputs);
+        }
+        if let Some(outputs) = io.get("outputs") {
+            push_port_map_or_array(outputs, &mut ports.outputs);
+        }
+    }
+    if ports.inputs.is_empty() && ports.outputs.is_empty() {
+        if let Some(inputs) = node.data.get("inputs") {
+            push_port_map_or_array(inputs, &mut ports.inputs);
+        }
+        if let Some(outputs) = node.data.get("outputs") {
+            push_port_map_or_array(outputs, &mut ports.outputs);
+        }
+    }
+    ports
+}
+
 /// Extract canonical input/output ports for every Flow format-3 node type:
 /// `input`, `file_input`, `code`, `output`, `constant`, `bundle`, `unbundle`,
 /// `group`, `switch`, `map`, `branch`, `repeat`, `export`, `asset`.
@@ -3692,6 +4210,12 @@ pub fn extract_node_ports(node: &FlowNode) -> NodePorts {
                 .and_then(|v| serde_json::from_value::<FlowType>(v.clone()).ok())
                 .or_else(|| {
                     node.data
+                        .get("field")
+                        .and_then(|f| f.get("type"))
+                        .and_then(|v| serde_json::from_value::<FlowType>(v.clone()).ok())
+                })
+                .or_else(|| {
+                    node.data
                         .get("dataType")
                         .and_then(|v| v.as_str())
                         .map(FlowType::from_legacy_tag)
@@ -3704,50 +4228,15 @@ pub fn extract_node_ports(node: &FlowNode) -> NodePorts {
             });
         }
         "code" => {
-            if let Some(contract) = node.data.get("contract") {
-                if let Some(inputs) = contract.get("inputs").and_then(|v| v.as_object()) {
-                    for (k, v) in inputs {
-                        let ft = serde_json::from_value::<FlowType>(v.clone())
-                            .unwrap_or(FlowType::Unknown);
-                        ports.inputs.push(NodePortDef {
-                            id: k.clone(),
-                            label: k.clone(),
-                            flow_type: ft,
-                        });
-                    }
-                }
-                if let Some(outputs) = contract.get("outputs").and_then(|v| v.as_object()) {
-                    for (k, v) in outputs {
-                        let ft = serde_json::from_value::<FlowType>(v.clone())
-                            .unwrap_or(FlowType::Unknown);
-                        ports.outputs.push(NodePortDef {
-                            id: k.clone(),
-                            label: k.clone(),
-                            flow_type: ft,
-                        });
-                    }
-                }
-            } else if let Some(io) = node.data.get("io") {
-                if let Some(inputs) = io.get("inputs").and_then(|v| v.as_object()) {
-                    for (k, v) in inputs {
-                        let tag = v.get("type").and_then(|t| t.as_str()).unwrap_or("unknown");
-                        ports.inputs.push(NodePortDef {
-                            id: k.clone(),
-                            label: k.clone(),
-                            flow_type: FlowType::from_legacy_tag(tag),
-                        });
-                    }
-                }
-                if let Some(outputs) = io.get("outputs").and_then(|v| v.as_object()) {
-                    for (k, v) in outputs {
-                        let tag = v.get("type").and_then(|t| t.as_str()).unwrap_or("unknown");
-                        ports.outputs.push(NodePortDef {
-                            id: k.clone(),
-                            label: k.clone(),
-                            flow_type: FlowType::from_legacy_tag(tag),
-                        });
-                    }
-                }
+            ports = extract_stored_code_ports(node);
+            // Contract-less code nodes (e.g. agent-authored Format 3 flows with only `{ code, label }`):
+            // derive ports read-only from the JS/TS source, matching `flow-engine/src/doc.rs`.
+            if ports.inputs.is_empty()
+                && ports.outputs.is_empty()
+                && let Some(code) = node.code()
+                && !code.trim().is_empty()
+            {
+                ports = derive_code_node_ports_from_source(code);
             }
         }
         "constant" => {
@@ -4342,5 +4831,107 @@ mod tests {
         let reloaded = FlowDocument::from_json_str(&saved_json).unwrap();
         assert_eq!(reloaded.nodes.iter().filter(|n| n.is_field_node()).count(), 1);
         assert!(matches!(reloaded.find_node("height").unwrap().field().unwrap().field_type, FlowType::Schematic { .. }));
+    }
+
+    #[test]
+    fn contractless_code_nodes_derive_ports_from_source_without_mutating_node() {
+        // 1. Agent-authored single-script flow (like MaterialKit / MeasureDoor): `{ code, label }` only,
+        //    plus `"input"` (not `"file_input"`) with `type: { kind: "file" }`.
+        let doc = FlowDocument::from_json_str(
+            r#"{
+                "format": 3,
+                "id": "materials-kit",
+                "name": "Materials kit",
+                "nodes": [
+                    {
+                        "id": "file",
+                        "type": "input",
+                        "position": { "x": 0, "y": 0 },
+                        "data": { "field": { "name": "file", "label": "Schematic", "type": { "kind": "file" }, "required": true } }
+                    },
+                    {
+                        "id": "kit",
+                        "type": "code",
+                        "position": { "x": 400, "y": 0 },
+                        "data": {
+                            "label": "Materials kit",
+                            "code": "const ev = input.event();\nconst file = input.file('file');\nconst kit = Build.create('Kit');\nconst chart = Image.create(10, 10);\nreturn { kit, chart, 'materials.csv': Table.toCsv([]), total_items: 42 };"
+                        }
+                    }
+                ],
+                "edges": [
+                    { "id": "e1", "source": "file", "target": "kit", "sourceHandle": "output", "targetHandle": "file" }
+                ]
+            }"#,
+        )
+        .expect("parse contract-less doc");
+
+        let file_node = doc.find_node("file").unwrap();
+        let file_ports = extract_node_ports(file_node);
+        assert_eq!(file_ports.outputs.len(), 1);
+        assert_eq!(file_ports.outputs[0].id, "output");
+        assert!(matches!(file_ports.outputs[0].flow_type, FlowType::File { .. }));
+
+        let kit_node = doc.find_node("kit").unwrap();
+        assert!(kit_node.data.get("contract").is_none(), "read-only open must not add contract");
+        let kit_ports = extract_node_ports(kit_node);
+        let in_ids: Vec<&str> = kit_ports.inputs.iter().map(|p| p.id.as_str()).collect();
+        let out_ids: Vec<&str> = kit_ports.outputs.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(in_ids, vec!["file", "event"]);
+        assert!(matches!(kit_ports.inputs[0].flow_type, FlowType::File { .. }));
+        assert_eq!(out_ids, vec!["kit", "chart", "materials.csv", "total_items"]);
+        assert!(matches!(kit_ports.outputs[0].flow_type, FlowType::Schematic { .. }));
+        assert!(matches!(kit_ports.outputs[1].flow_type, FlowType::Image { .. }));
+        assert!(matches!(kit_ports.outputs[2].flow_type, FlowType::String { .. }));
+
+        // 2. Direct `data.inputs` / `data.outputs` arrays (Starter Sphere `bXO7xmGD9HI` shape)
+        //    and `output` node with `data.field.type`.
+        let sphere_doc = FlowDocument::from_json_str(
+            r#"{
+                "format": 3,
+                "id": "starter-sphere",
+                "name": "Starter Sphere",
+                "nodes": [
+                    {
+                        "id": "code-build",
+                        "type": "code",
+                        "position": { "x": 300, "y": 0 },
+                        "data": {
+                            "label": "Build sphere",
+                            "code": "const r = Number(radius ?? 10); return { schematic: Build.create('S') };",
+                            "inputs": [
+                                { "name": "radius", "type": { "kind": "number" } },
+                                { "name": "block", "type": { "kind": "block" } }
+                            ],
+                            "outputs": [
+                                { "name": "schematic", "type": { "kind": "schematic" } }
+                            ]
+                        }
+                    },
+                    {
+                        "id": "out-schematic",
+                        "type": "output",
+                        "position": { "x": 640, "y": 0 },
+                        "data": { "label": "schematic", "field": { "name": "schematic", "type": { "kind": "schematic" } } }
+                    }
+                ],
+                "edges": [
+                    { "id": "e-out", "source": "code-build", "target": "out-schematic", "sourceHandle": "schematic", "targetHandle": "value" }
+                ]
+            }"#,
+        )
+        .expect("parse starter sphere");
+        let sp_ports = extract_node_ports(sphere_doc.find_node("code-build").unwrap());
+        assert_eq!(
+            sp_ports.inputs.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["radius", "block"]
+        );
+        assert_eq!(
+            sp_ports.outputs.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["schematic"]
+        );
+        let out_ports = extract_node_ports(sphere_doc.find_node("out-schematic").unwrap());
+        assert_eq!(out_ports.inputs.len(), 1);
+        assert!(matches!(out_ports.inputs[0].flow_type, FlowType::Schematic { .. }));
     }
 }
