@@ -1814,11 +1814,11 @@ checksum = "8ce81f49ae8a0482e4c55ea62ebbd7e5a686af544c00b9d090bba3ff9be97b3d"
 
 [[package]]
 name = "flow-api-spec"
-version = "0.4.0"
+version = "0.4.1"
 
 [[package]]
 name = "flow-editor-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1832,7 +1832,7 @@ dependencies = [
 
 [[package]]
 name = "flow-editor-ui"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "flow-api-spec",
@@ -1853,7 +1853,7 @@ dependencies = [
 
 [[package]]
 name = "flow-engine"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -1881,7 +1881,7 @@ dependencies = [
 
 [[package]]
 name = "flow-studio"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1917,7 +1917,7 @@ dependencies = [
 
 [[package]]
 name = "flow-workspace"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "flow-editor-core",
  "indexmap",
@@ -2464,7 +2464,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-graph"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "gpui-pre",
  "indexmap",
